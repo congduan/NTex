@@ -507,6 +507,15 @@ pub fn find_tfm(name: &str) -> Option<std::path::PathBuf> {
             return Some(p);
         }
     }
+    // 仓库自带 TFM（assets/tfm/）：保证测试/CI 不依赖宿主 TeX 安装。
+    // 编译期定位 crate 目录 → ../../assets/tfm（仓库根 assets/tfm）。
+    // 这是测试自包含的关键：CI 无 kpsewhich/TeX Live 时仍能拿到真实度量。
+    let repo_tfm = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../assets/tfm")
+        .join(&file);
+    if repo_tfm.exists() {
+        return Some(repo_tfm);
+    }
     // CM 字体常见安装位置（texlive texmf-dist / texmf）
     const ROOTS: [&str; 3] = [
         "/usr/local/texlive/2024basic",
