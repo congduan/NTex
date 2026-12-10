@@ -341,10 +341,23 @@ impl Expander {
     /// "restore inside \displ@y"）在每个对齐单元组内清空 `\everycr`，
     /// 依赖组结束恢复 `\displ@y` 的值；此前裸字段赋值永久生效。
     fn set_every_scoped(&mut self, kind: u8, v: Vec<Token>) {
-        if !self.is_global() {
+        // tex.web `eq_define`（L5992-5997）：仅 `cur_level > level_one`（组内）才
+        // `eq_save`；顶层赋值直接替换、不压栈。此前缺此守卫——LaTeX 内核在顶层
+        // 反复给 `\everypar` 赋值（ltpara 段落钩子），每条都留下一个 level=0 的
+        // `EveryToks` 存档，`end_group` 只弹与组层同级的条目，顶层条目永不回收：
+        // 存档表随段落数单调增长，`boundary_is_clean` 恒 false（增量复用被全量
+        // 禁用），且每文档泄漏 O(段落数) 条目。
+        let global = self.is_global();
+        if global {
+            // 组内 `\global\every*`：既有组前存档全部失效（tex.web unsave 的
+            // retaining 分支——全局赋值把 eqtb 层级打回 level_one，组末不得用
+            // 陈旧值覆盖；GT 实测 `\begingroup\everypar{B}\global\everypar{C}
+            // \endgroup` → C）。
+            self.invalidate_saved_every(kind);
+        } else if self.group_level > 0 {
             let prev = self.every_field(kind).clone();
             self.save_stack
-                .push((self.group_level, SavedValue::EveryToks { kind, prev }));
+                .push((self.group_level, SavedValue::EveryToks { kind, prev, retained: false }));
         }
         self.set_every_field(kind, v);
     }

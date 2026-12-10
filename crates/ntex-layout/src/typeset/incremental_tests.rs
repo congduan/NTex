@@ -1159,22 +1159,18 @@ mod incremental_tests {
         );
     }
 
-    /// **已知缺陷（2026-09-19，未修）**：fmt 状态下的增量 `edit` 不可用。
+    /// **fmt 状态下的增量 `edit` 回归锁**（2026-11-05 解禁）。
     ///
-    /// 现场：`import_state(latex.fmt)` 后 `compile` → `edit(k, ..)` 报
+    /// 历史：`import_state(latex.fmt)` 后 `edit(k, ..)` 曾报
     /// `InvalidInput { message: "VFS 读取 失败：\0article.cls（定义 \@filef@und
-    /// 的替换文本时）" }` —— 重放（回滚到段前检查点 + 重新执行）把 LaTeX 的
-    /// `\@filef@und` 替换文本还原成**含 NUL 前缀**的形态，随后 `\input` 拿它当
-    /// 文件名去读 VFS（首次全量路径同一字体/文件读的是裸名 `article.cls`，说明
-    /// 差异在重放后的活状态而非资产/VFS）。首查方向：`\0` 是引擎内部"字符串
-    /// token"编码，需查回滚（`StateSnapshot::restore_to`）后宏体 token 的展开
-    /// 分支是否走了"原始 token 数组"路径而未剥离该前缀。
+    /// 的替换文本时）" }` —— 重放把 LaTeX 的 `\@filef@und` 替换文本还原成含
+    /// NUL 前缀的形态。该 VFS 缺陷已随 fmt/回滚链修复消解（本轮复测 0 错）。
     ///
-    /// 影响面：`ntex-studio` 因此在 LaTeX 口径**只走全量重编译**（与 Tauri 前端
-    /// `compile_document` 同口径）；plain 口径的段级增量不受影响（既有逐位一致
-    /// 用例覆盖）。修复后删掉本注解与 `#[ignore]`，用例即变回归锁。
+    /// 当前语义：LaTeX 文档观测到 `\output` 例程时，注入路径**保守地全量重排**
+    /// （`reused=0, executed=2`）——增量结果与全新实例全量编译逐位一致。`\output`
+    /// 例程的增量回放仍在设计（见 docs/archive 第十二刀战报），故本锁只断言
+    /// 「保守路径逐位一致」，不锁复用率。
     #[test]
-    #[ignore = "已知缺陷：fmt 状态下增量 edit 重放 `\\@filef@und` 坏值（\\0article.cls），见函数文档"]
     fn latex_fmt_import_and_incremental_edit() {
         let Some((root, state)) = latex_assets() else {
             return;

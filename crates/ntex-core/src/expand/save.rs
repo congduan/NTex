@@ -103,6 +103,27 @@ impl Expander {
         }
     }
 
+    /// 全局 `\every*` 赋值使同 kind 旧保存项失效（tex.web `unsave` 的
+    /// retaining 分支：eqtb 层级回到 level_one 后，组末不得用陈旧值覆盖）。
+    fn invalidate_saved_every(&mut self, kind: u8) {
+        for (_, saved) in &mut self.save_stack {
+            if let SavedValue::EveryToks { kind: old, retained, .. } = saved {
+                if *old == kind {
+                    *retained = true;
+                }
+            }
+        }
+    }
+
+    /// 全局 `\output` 赋值使旧保存项失效（同上，`\output` 亦是 eqtb toks 槽）。
+    fn invalidate_saved_output(&mut self) {
+        for (_, saved) in &mut self.save_stack {
+            if let SavedValue::Output { retained, .. } = saved {
+                *retained = true;
+            }
+        }
+    }
+
     /// 寄存器赋值压栈（tex.web eq_word_define 同构）：组内局部 → 保存旧值；
     /// 全局 → 先使同槽旧条目失效（retaining）。
     fn save_register_for_assign(&mut self, kind: RegKind, idx: usize, global: bool) {
@@ -302,11 +323,14 @@ impl Expander {
     /// 通知排版器：fire_up 改道 box255 + 待执行；组内局部、可 `\global`。
     fn assign_output(&mut self, val: TokenArray) {
         let global = self.is_global();
-        if !global && self.group_level > 0 {
+        if global {
+            self.invalidate_saved_output();
+        } else if self.group_level > 0 {
             self.save_stack.push((
                 self.group_level,
                 SavedValue::Output {
                     prev: self.output_toks.clone(),
+                    retained: false,
                 },
             ));
         }
@@ -1062,6 +1086,8 @@ impl Expander {
             SavedValue::Eqtb { csid, .. } => self.eqtb.level(*csid) == 0,
             SavedValue::Param { retained, .. } => *retained,
             SavedValue::Register { retained, .. } => *retained,
+            SavedValue::EveryToks { retained, .. } => *retained,
+            SavedValue::Output { retained, .. } => *retained,
             _ => false,
         };
         // \tracingrestores>0：恢复动作输出 `{restoring ...}` / `{retaining ...}`
@@ -1141,9 +1167,13 @@ impl Expander {
                 self.sfcodes[byte as usize] = prev;
                 let _ = self.sink.sfcode_changed(byte, prev);
             }
-            SavedValue::Output { prev } => {
-                self.output_toks = prev;
-                let _ = self.sink.output_defined(self.output_toks.is_some());
+            SavedValue::Output { prev, retained } => {
+                // 组内已有 `\global\output` 时，陈旧存档不覆盖全局值
+                //（tex.web unsave retaining，GT `\global\output{OC}` 出组仍 OC）。
+                if !retained {
+                    self.output_toks = prev;
+                    let _ = self.sink.output_defined(self.output_toks.is_some());
+                }
             }
             // 当前字体回滚（tex.web cur_font_loc 是 eqtb 字，随组恢复）。
             // 只改 expander 镜像：排版侧 NodeBuilder 有自己的 font_stack
@@ -1168,19 +1198,24 @@ impl Expander {
             },
             SavedValue::LcCode { byte, prev } => self.lccodes[byte as usize] = prev,
             SavedValue::UcCode { byte, prev } => self.uccodes[byte as usize] = prev,
-            SavedValue::EveryToks { kind, prev } => {
-                *match kind {
-                    0 => &mut self.everypar_toks,
-                    1 => &mut self.everyhbox_toks,
-                    2 => &mut self.everyvbox_toks,
-                    3 => &mut self.everycr_toks,
-                    4 => &mut self.errhelp_toks,
-                    5 => &mut self.everydisplay_toks,
-                    // beamer/hyperref 内部 toks 参数（set_every_scoped kind 7/8）
-                    7 => &mut self.pdf_page_attr_toks,
-                    8 => &mut self.pdf_pages_attr_toks,
-                    _ => &mut self.everymath,
-                } = prev;
+            SavedValue::EveryToks { kind, prev, retained } => {
+                // 组内后续 `\global\every*` 已生效时保留全局值（tex.web unsave：
+                // eq_level==level_one → retaining；GT 实测
+                // `\begingroup\everypar{B}\global\everypar{C}\endgroup` → C）。
+                if !retained {
+                    *match kind {
+                        0 => &mut self.everypar_toks,
+                        1 => &mut self.everyhbox_toks,
+                        2 => &mut self.everyvbox_toks,
+                        3 => &mut self.everycr_toks,
+                        4 => &mut self.errhelp_toks,
+                        5 => &mut self.everydisplay_toks,
+                        // beamer/hyperref 内部 toks 参数（set_every_scoped kind 7/8）
+                        7 => &mut self.pdf_page_attr_toks,
+                        8 => &mut self.pdf_pages_attr_toks,
+                        _ => &mut self.everymath,
+                    } = prev;
+                }
             }
             SavedValue::PenaltyArray { kind, prev } => {
                 if (kind as usize) < self.penalty_arrays.len() {
@@ -1235,7 +1270,7 @@ impl Expander {
                 )
             }
             SavedValue::Sfcode { byte, prev } => format!("{}{}={}", self.esc("sfcode"), byte, prev),
-            SavedValue::Output { prev } => match prev {
+            SavedValue::Output { prev, .. } => match prev {
                 Some(t) => format!("{}={{{}}}", self.esc("output"), self.show_toks(t)),
                 None => format!("{}=", self.esc("output")),
             },

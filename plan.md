@@ -438,7 +438,7 @@ Missing number 与 R17 归因表逐条吻合，全部为 TRIP 折磨构造（`\s
 | 主线：LaTeX/expl3 兼容 | ✅ 主墙已越（2026-10-02 口径刷新）；`\documentclass` 最小闭环已通；余长尾见 §0.1/§5 |
 | 输出例程战 | ✅ 刀 1–5 全落（`\outputpenalty`/box255/insert 分配/`\newinsert`/页号链） |
 | 格式预载（G 线） | ✅ G0–G3；剩 G4/G5 |
-| M5 增量计算 | 🟡 阶段一~五完成 + 阶段六刀 1–4、7–11（最新：restore_dirty 撤销活脏键+影子表重放，SegmentEngine 场景 A 再 ~5.4×；见 §2 M5 阶段六注） |
+| M5 增量计算 | 🟡 阶段一~五完成 + 阶段六刀 1–4、7–12（最新：第十二刀 `\every*` 顶层赋值不入存档，`boundary_is_clean` 恢复；见 §2 M5 阶段六注） |
 | M9 中文 | 🟡 刀 1–6 全落（`\char` 扩位 + `\utfinputmode` + 宿主端端到端 + CJK 断点/断字/标点挤压 + 中文粗斜体）；遗留见 §5 P1 |
 | 宏包生态 | 🟡 `ntex-pkg` 解析/契约/取料①② + `--auto-pkg` 引擎接线；13 包 CI 回归 **13/13**（基线 [docs/pkg-regression-baseline.md](docs/pkg-regression-baseline.md)） |
 | M2 字节码 | 🟡 双轨等价全绿；吞吐 **1.01x**，≥2x 结构性不可达 → 转 M7 `.fmt` v2 |
@@ -798,6 +798,22 @@ tripos 750B/12 页逐字节一致 / 宏包 13/13。见
 回归锁两把（fresh_replay 等价 + 影子表整体替换）。Codex review（只读，次轮补做）
 结论可继续无必修项。见
 [战报](docs/archive/m5-stage6-blade11-restore-dirty-2026-11-05.md)。
+
+**阶段六第十二刀 ✅（2026-12-10，`\every*` 顶层赋值不入存档 + 组内 `\global` retaining）**：
+`set_every_scoped` 此前对**任何非全局赋值**都压 `save_stack` 存档；tex.web
+`eq_define`（L5992-5997）只在 `cur_level > level_one`（组内）才 `eq_save`。现代
+LaTeX（ltpara）在顶层按段给 `\everypar` 赋值，**每段 2 条 level=0 存档永不回收**
+（60 段文档实测 120 条）——`save_stack` 随段落数增长，`boundary_is_clean()` 恒
+false，增量段复用的第一道闸对所有后续段一律拒绝。修 A = 存档条件补
+`&& self.group_level > 0`；review P1 修 B = 对齐 tex.web `unsave` 的 retaining
+臂（同一组内局部→`\global` 赋值出组保留全局值；`\every*` 与 `\output` 的存档
+加 `retained` 标记、`\global` 赋值路径失效既有存档）——GT 六行 R1–R6 实测
+（`tex` 通道），回归锁 5 把。附带解禁陈旧 `#[ignore]` 用例
+`latex_fmt_import_and_incremental_edit`（复测通过；LaTeX `\output` 保守全量路径
+仍 `reused=0`，本刀不宣称复用率提升——清掉的是前置污染源）。门禁：
+core 624 + layout 363 全绿 / clippy 0 / trip 251B golden + tripos 750B/12 页逐字节
+一致 / 宏包 13/13。见
+[战报](docs/archive/m5-stage6-blade12-everypar-save-scope-2026-12-10.md)。
 
 **阶段六待办**（= M5 全部剩余项）：
 

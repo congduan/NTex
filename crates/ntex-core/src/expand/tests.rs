@@ -101,6 +101,100 @@ mod tests {
             .collect())
     }
 
+    /// M5 阶段六第十二刀回归锁：顶层 `\everypar` 反复赋值不得在 `save_stack`
+    /// 留下条目。tex.web `eq_define`（L5992-5997）仅在 `cur_level > level_one`
+    /// （组内）才 `eq_save`；顶层赋值直接替换、不压栈。此前缺此守卫时 LaTeX
+    /// ltpara 段落钩子在顶层按段反复给 `\everypar` 赋值，每条都压一个 level=0
+    /// 的 `EveryToks` 存档——`end_group` 只弹与组层同级条目，顶层存档永不回收，
+    /// 存档表随段落数单调增长，`boundary_is_clean` 恒 false（增量复用被全量
+    /// 禁用），且每文档泄漏 O(段落数) 条目。
+    #[test]
+    fn toplevel_everypar_assignment_does_not_leak_save_stack() {
+        let mut e = Expander::new();
+        for _ in 0..64 {
+            e.run_source("\\everypar={}").unwrap();
+        }
+        assert!(
+            e.boundary_is_clean(),
+            "顶层 \\everypar 反复赋值后边界仍应干净（泄漏 = save_stack 残留 level=0 EveryToks 条目）"
+        );
+    }
+
+    /// 上一条守卫只豁免**顶层**；组内赋值仍须存档并在 `end_group` 恢复
+    /// （tex.web `eq_define` 的 `cur_level > level_one` 另一侧）。防止守卫写宽成
+    /// 「永不存档」把组局部 `\everypar`（`\displ@y` 类用法）一并废掉。
+    #[test]
+    fn group_scoped_everypar_still_restores() {
+        assert_eq!(
+            expand("\\everypar={A}\\begingroup\\everypar={B}\\endgroup\\the\\everypar")
+                .unwrap(),
+            "A"
+        );
+    }
+
+    /// 组内「局部 → 全局」赋值：出组保留全局值（tex.web `unsave` 的
+    /// retaining 分支——`\global` 把 eqtb 层级打回 level_one，陈旧存档
+    /// 不得覆盖）。GT（`tex` 差分，R1/R6）实测组内 `\global\everypar{C}`
+    /// 出组后 `\the\everypar` = C，而非组前 A。
+    #[test]
+    fn group_global_everypar_is_retained_after_endgroup() {
+        assert_eq!(
+            expand(
+                "\\everypar{A}\\begingroup\\everypar{B}\
+                 \\global\\everypar{C}\\endgroup\\the\\everypar"
+            )
+            .unwrap(),
+            "C"
+        );
+        // 全局赋值后再来一次局部赋值：组末逐层恢复，最终仍回到全局值 C
+        //（GT R2=[C]）。
+        assert_eq!(
+            expand(
+                "\\everypar{A}\\begingroup\\global\\everypar{C}\
+                 \\everypar{D}\\endgroup\\the\\everypar"
+            )
+            .unwrap(),
+            "C"
+        );
+    }
+
+    /// `\globaldefs` 两臂对 `\every*` 同样生效：>0 隐式全局（出组保留）、
+    /// <0 取消显式 `\global`（按局部恢复）。GT R3=[E] / R5=[A]。
+    #[test]
+    fn globaldefs_modulates_everypar_scope() {
+        assert_eq!(
+            expand(
+                "\\everypar{A}\\begingroup\\globaldefs=1\
+                 \\everypar{E}\\endgroup\\the\\everypar"
+            )
+            .unwrap(),
+            "E"
+        );
+        assert_eq!(
+            expand(
+                "\\everypar{A}\\begingroup\\globaldefs=-1\
+                 \\global\\everypar{F}\\endgroup\\the\\everypar"
+            )
+            .unwrap(),
+            "A"
+        );
+    }
+
+    /// `\output` 与 `\every*` 同为 eqtb toks 槽，retaining 规则一致：组内
+    /// `\global\output{OC}` 出组后保留 OC（GT R4 实测，旧实现恢复成组前 OA）。
+    #[test]
+    fn global_output_is_retained_after_endgroup() {
+        let out = expand(
+            "\\output{OA}\\begingroup\\output{OB}\
+             \\global\\output{OC}\\endgroup\\the\\output",
+        )
+        .unwrap();
+        assert!(
+            out.contains("OC") && !out.contains("OA"),
+            "组内 \\global\\output 出组应保留 OC（实际 {out:?}）"
+        );
+    }
+
     // ─── 原语表三向一致性（枚举 ↔ builtins 注册表 ↔ from_u16 编号）─────────
     // 枚举与 from_u16 由 `define_primitives!` 宏生成；这两个测试锁死"新增原语
     // 必须在 builtins 注册、编号连续无空洞"的契约，防止三处再次脱节。

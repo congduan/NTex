@@ -310,6 +310,9 @@ pub(crate) enum SavedValue {
     /// `\output`：输出例程 token 列表（M3-5-3）。
     Output {
         prev: Option<TokenArray>,
+        /// 组内后续 `\global` 赋值已使本条目失效（tex.web retaining）：
+        /// unsave 时 eqtb 层级为 level_one → 丢弃陈旧的组前值。
+        retained: bool,
     },
     /// 当前字体（tex.web `cur_font_loc`，它**是 eqtb 字**：`define(cur_font_loc,…)`
     /// 随组保存/恢复）。
@@ -359,6 +362,10 @@ pub(crate) enum SavedValue {
     EveryToks {
         kind: u8,
         prev: Vec<Token>,
+        /// 组内后续 `\global` 赋值已使本条目失效（tex.web retaining，同
+        /// `SavedValue::Register`）：`\everypar` 等是 eqtb toks 槽，
+        /// unsave 时若当前层级为 level_one 则保留全局值、丢弃陈旧存档。
+        retained: bool,
     },
     /// ETRIP 第二波：e-TeX 惩罚数组（\interlinepenalties 等；组内局部保存）。
     /// `kind`：0=interline/1=club/2=widow/3=displaywidow。
