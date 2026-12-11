@@ -435,7 +435,17 @@ struct SegmentCache {
     record_exp: std::rc::Rc<StateSnapshot>,
     record_post: std::rc::Rc<StateSnapshot>,
     deps: SegmentDeps,
+    /// 执行前后 `ValueState` + 输出可见控制态一致。
     state_neutral: bool,
+    /// 执行前后排版副作用字段（[`SideEffects`]）一致。输出例程文档的复用
+    /// 额外要求本项：跳过执行时不能靠回写旧副作用对齐（例程可能新点火）。
+    side_neutral: bool,
+    /// **录制时**的段前排版副作用快照（`\output` 文档才捕获）。复用判定
+    /// 必须与它比较，而不是与 `bounds[j].side`：后者在重放中已被前段的
+    /// `capture_boundary` 刷成本轮活状态，比较恒真（2026-12-11 Codex review
+    /// B1）。缓存节点流按录制时的上下文（字体/参数/marks/盒子/页号链）烘焙，
+    /// 上下文漂移即不能注入。
+    side_pre: Option<SideEffects>,
 }
 
 /// 缓存段复用判定通过的通道。
@@ -447,6 +457,10 @@ enum ReuseVerdict {
     /// 依赖判定通过：状态有偏差，但该段读/写依赖不触及变化槽、段状态中性、
     /// 排版上下文未漂移 → 复用后 expand 状态原地不动（不还原旧 post）。
     DepsCleared,
+    /// 定义了 `\output` 的文档：同步态 + 值状态中性 + 排版副作用中性。段内
+    /// 录制时没有例程点火，注入若触发断页则按全量语义执行例程（活状态权威，
+    /// 不回写旧 post）。
+    OutputSynced,
 }
 
 /// 增量统计（基准与验证用）。
@@ -464,6 +478,9 @@ pub struct IncrementalStats {
     /// M6：投机执行后**作废**（非双重 neutral / taint / 出错）的段数——这些段
     /// 由主线程顺序执行（窗口终止）。
     pub spec_rejected: usize,
+    /// 段内 `\output` 点火导致回退执行路径的次数（输出例程路径，正常为 0；
+    /// 非 0 说明有段的断点被编辑推进到复用段内部，该段改走全量执行）。
+    pub restarts: usize,
 }
 
 /// 端到端增量编译结果：已 shipout 页面 + 字体表快照（DVI 输入）。
@@ -821,6 +838,8 @@ impl IncrementalTypesetter {
             .ok_or_else(|| {
                 Error::invalid_input("无段边界检查点：请先 compile() 全文编译")
             })?;
+        self.segments[index] = new_text.to_owned();
+        let mut restarts = 0usize;
         self.stats = IncrementalStats::default();
         self.rejects = vec![None; n];
         // 1) 回滚到段 start 前（expand 检查点整体还原 + 排版状态整体还原 +
@@ -839,7 +858,6 @@ impl IncrementalTypesetter {
         // plain 预载**不**在 edit 重跑：它属于 compile 建立的初始状态，重跑会
         // 把宏重复定义进已被检查点引用的状态。
         self.apply_utf8_input();
-        self.segments[index] = new_text.to_owned();
         // 2) 从 start 起重放。链偏差随重放推进（expand 层 SegmentEngine 同款，
         //    阶段五）：入口回滚后活状态即旧链上"段 start 前"的状态，先对
         //    `record_exp(start)` 捕获一次；此后**只在执行段之后**重算——
@@ -857,11 +875,16 @@ impl IncrementalTypesetter {
         // 一次，正确性优先）。
         let mut prev_post: Option<std::rc::Rc<StateSnapshot>> = None;
         for j in start..n {
-            // 判定：被编辑段 / 观测到输出例程 / 无缓存 → 必算；其余按复用判定。
+            // 判定：被编辑段 / 无缓存 → 必算；定义了 `\output` 的文档只有
+            // 值状态与排版副作用**双中性**的段可复用（注入后执行例程，见下）；
+            // 其余按复用判定。
             let outcome: std::result::Result<ReuseVerdict, &'static str> = if j == index {
                 Err("被编辑段（必算）")
             } else if self.output_routine {
-                Err("观测到 \\output 例程（注入路径不执行例程，保守重排）")
+                match delta.as_ref() {
+                    Some(d) => incr_timed!(7, self.output_reuse_verdict(j, d)),
+                    None => Err("无链偏差基准（此前各段无旧缓存，保守重算）"),
+                }
             } else if self.cache[j].is_none() {
                 Err("无缓存（合并段 / 前轮执行止于此段之前）")
             } else {
@@ -912,56 +935,138 @@ impl IncrementalTypesetter {
             self.rejects[j] = None;
             // 复用 = 缓存节点流重新注入（行盒免重排）+ 页面装配重跑。
             let contrib = self.cache[j].as_ref().expect("已判可复用").contrib.clone();
+            // `\output` 复用：注入前留 builder 守卫——页面可能在段**中途**填满
+            // （录制时该段无点火，编辑改变页高后可能跨页），检出即回退到守卫并
+            // 改走执行路径。注入只动 builder、不动 expander，守卫是一次 `Clone`
+            // （深字段 Rc/Arc 共享，页面 ≤1 页）。
+            let guard = (verdict == ReuseVerdict::OutputSynced)
+                .then(|| sink_builder(&mut self.expander).clone());
+            let mut mid_segment_fire = false;
             {
                 let b = sink_builder(&mut self.expander);
-                for node in contrib {
+                let total = contrib.len();
+                for (i, node) in contrib.into_iter().enumerate() {
                     b.append(node);
+                    // `\output` 文档：该段录制时无页面点火（`side_neutral` 前提），
+                    // 注入时编辑已改变页高——若页面在本段节点流**中途**填满，剩余
+                    // 节点是在例程未执行的状态下产出的；全量语义会先执行例程再产出
+                    // 后续 token。检出即回退（见下）。
+                    if verdict == ReuseVerdict::OutputSynced
+                        && i + 1 < total
+                        && !b.page_state.pending_pages.is_empty()
+                    {
+                        mid_segment_fire = true;
+                        break;
+                    }
                 }
                 // 排版副作用字段对齐到该段执行后的样子（主列表/页面构建器/
-                // shipped 保留注入重算的结果）。
-                let side = &self
-                    .bounds
-                    .get(j + 1)
-                    .and_then(|b| b.as_ref())
-                    .ok_or_else(|| Error::invalid_input("无段后排版边界检查点"))?
-                    .side;
-                b.restore_side_effects(side);
-                if verdict == ReuseVerdict::Synced {
-                    // 同步态：活状态与录制时段前状态精确一致 → 执行必然复现，推进
-                    // 到**录制时**的段后状态。段状态中性（pre ≈ post，执行本不改
-                    // 状态——含对输出可见的控制态）时活状态已是对的状态，整体还原
-                    // 是纯开销——expand 层同款短路。链偏差随之归零（活状态 == 旧链
-                    // 下一段的段前状态）。
-                    //
-                    // 中性口径必须覆盖控制态（P1-1）：只比值状态 + eqtb 时，
-                    // `\tracingcommands` 改 `shown_trace_mode` 的段会被判中性 →
-                    // 不还原 → 活控制态停在旧值，而下方 `exp_hint` 仍把旧
-                    // `record_post` 塞进回滚点，下一轮 edit 回滚即恢复旧段的转录
-                    // 模式记忆。纳入控制态后，此类段非中性 → 这里把活状态整体
-                    // 还原成 post（控制态一并推进），回滚点共享才是精确的。
-                    let (neutral, post) = {
-                        let c = self.cache[j].as_ref().expect("已判可复用");
-                        (c.state_neutral, &c.record_post)
-                    };
-                    if !neutral {
-                        post.clone().restore_to(&mut self.expander);
-                        // 活状态此刻 == 该段旧 post：下一执行段的 pre 直接共享它
-                        // （中性段不还原，活状态本就未变，`prev_post` 继续成立）。
-                        prev_post = Some(std::rc::Rc::clone(post));
+                // shipped 保留注入重算的结果）。输出例程路径例外：段内本无例程
+                // 点火（双中性前提），注入可能新点火例程，活副作用即权威。
+                if verdict != ReuseVerdict::OutputSynced {
+                    let side = &self
+                        .bounds
+                        .get(j + 1)
+                        .and_then(|b| b.as_ref())
+                        .ok_or_else(|| Error::invalid_input("无段后排版边界检查点"))?
+                        .side;
+                    b.restore_side_effects(side);
+                }
+            }
+            if mid_segment_fire {
+                // 段内中途点火：回退到段前 builder，改走执行路径重新产出该段。
+                // **不重放前段**——前段执行的 `\write`/`\message` 已落到 VFS/转录，
+                // 重放会重复写出（Codex review P1-2）；expand 状态未被注入触碰，
+                // `prev_post` 仍是本段合法的段前快照。
+                *sink_builder(&mut self.expander) = guard.expect("OutputSynced 已留守卫");
+                self.rejects[j] = Some("段内输出例程点火（回退执行路径）");
+                restarts += 1;
+                let old_neutral = self.cache[j].as_ref().is_some_and(|c| c.state_neutral);
+                let reference = self.cache[j]
+                    .as_ref()
+                    .map(|c| c.record_post.clone())
+                    .or_else(|| {
+                        self.cache
+                            .get(j + 1)
+                            .and_then(|c| c.as_ref())
+                            .map(|c| c.record_exp.clone())
+                    });
+                match self.execute_segment_with(j, prev_post.take()) {
+                    Ok(post) => prev_post = Some(post),
+                    Err(e) => {
+                        self.invalidate_rollback_after(j);
+                        return Err(e);
                     }
-                    // `ChainDelta::empty` 是 ntex-core 的 crate 内构造器；这里按
-                    // 公开字段直接构造零偏差（值状态一致 + 无变化槽 + 输出可见
-                    // 控制态一致）。
-                    delta = Some(ChainDelta {
-                        value_differs: false,
-                        slots: std::collections::HashSet::new(),
-                        control_differs: false,
+                }
+                if !(old_neutral
+                    && self.cache[j].as_ref().is_some_and(|c| c.state_neutral)
+                    && delta.is_some())
+                {
+                    delta = reference.as_ref().map(|r| {
+                        incr_timed!(8, ChainDelta::capture(&self.expander, r))
                     });
                 }
-                // 偏差路径（依赖判定通过）：段状态中性（判定已闸）→ 执行本不改
-                // expand 状态，活状态即该段执行后的正确状态，**链偏差不变**；
-                // **不能**还原旧 post——会把偏差槽（被改宏体）的新值冲掉。
+                continue;
             }
+            if verdict == ReuseVerdict::OutputSynced {
+                // 注入完成：若页面填满（编辑把断点前移/后移都可能），按全量语义
+                // 执行输出例程——`\output` 改动的页号链/寄存器是这一轮的**新**
+                // 事实，不能回写录制时的旧 post。链偏差按与旧 post 的实差重建：
+                // 例程未改状态则仍为空（后续段照常同步复用），改了就收紧后续闸。
+                if let Err(e) = self.expander.run_pending_output() {
+                    self.invalidate_rollback_after(j);
+                    return Err(e);
+                }
+                let post = self.cache[j]
+                    .as_ref()
+                    .expect("已判可复用")
+                    .record_post
+                    .clone();
+                let d = incr_timed!(8, ChainDelta::capture(&self.expander, &post));
+                if d.is_empty() {
+                    // 活状态 == 旧 post：下一执行段的 pre 直接共享该快照。
+                    prev_post = Some(post);
+                } else {
+                    // 例程按本轮内容改过状态：活状态没有对应快照，下一执行段
+                    // 只能自行捕获（陈旧 hint 会把错的 pre 写进缓存）。
+                    prev_post = None;
+                }
+                delta = Some(d);
+            }
+            if verdict == ReuseVerdict::Synced {
+                // 同步态：活状态与录制时段前状态精确一致 → 执行必然复现，推进
+                // 到**录制时**的段后状态。段状态中性（pre ≈ post，执行本不改
+                // 状态——含对输出可见的控制态）时活状态已是对的状态，整体还原
+                // 是纯开销——expand 层同款短路。链偏差随之归零（活状态 == 旧链
+                // 下一段的段前状态）。
+                //
+                // 中性口径必须覆盖控制态（P1-1）：只比值状态 + eqtb 时，
+                // `\tracingcommands` 改 `shown_trace_mode` 的段会被判中性 →
+                // 不还原 → 活控制态停在旧值，而下方 `exp_hint` 仍把旧
+                // `record_post` 塞进回滚点，下一轮 edit 回滚即恢复旧段的转录
+                // 模式记忆。纳入控制态后，此类段非中性 → 这里把活状态整体
+                // 还原成 post（控制态一并推进），回滚点共享才是精确的。
+                let (neutral, post) = {
+                    let c = self.cache[j].as_ref().expect("已判可复用");
+                    (c.state_neutral, &c.record_post)
+                };
+                if !neutral {
+                    post.clone().restore_to(&mut self.expander);
+                    // 活状态此刻 == 该段旧 post：下一执行段的 pre 直接共享它
+                    // （中性段不还原，活状态本就未变，`prev_post` 继续成立）。
+                    prev_post = Some(std::rc::Rc::clone(post));
+                }
+                // `ChainDelta::empty` 是 ntex-core 的 crate 内构造器；这里按
+                // 公开字段直接构造零偏差（值状态一致 + 无变化槽 + 输出可见
+                // 控制态一致）。
+                delta = Some(ChainDelta {
+                    value_differs: false,
+                    slots: std::collections::HashSet::new(),
+                    control_differs: false,
+                });
+            }
+            // 偏差路径（依赖判定通过）：段状态中性（判定已闸）→ 执行本不改
+            // expand 状态，活状态即该段执行后的正确状态，**链偏差不变**；
+            // **不能**还原旧 post——会把偏差槽（被改宏体）的新值冲掉。
             // 段后边界刷新为活状态：排版半边断页点已变；偏差路径下 expand 半边
             // 也随活状态走——旧链快照不再是当前文档状态，后续 `edit` 回滚到它
             // 会丢掉偏差槽新值（回滚点按间隔稀疏化，见 [`DocBoundary`]）。
@@ -982,6 +1087,7 @@ impl IncrementalTypesetter {
             self.stats.reused += 1;
         }
         let out = self.finish_doc()?;
+        self.stats.restarts = restarts;
         Ok(out)
     }
 
@@ -1072,6 +1178,12 @@ impl IncrementalTypesetter {
             return Err("排版器非干净段边界（进行中段落/盒子/数学/组）");
         }
         let cache = self.cache[j].as_ref().expect("调用方已判 Some");
+        // 外部 I/O 段不复用（第十三刀 Codex review P1-1/P1-2）：`\immediate\write`
+        // 直写 VFS、`\input` 读文件内容——注入缓存节点流不会重放执行期 I/O；
+        // 中间接（宏体）调用同样由闭包闸拦下。
+        if self.deps_touch_external_io(&cache.deps) {
+            return Err("段触及外部 I/O（\\input/\\write 族，缓存节点流不重放 VFS 读写）");
+        }
         if delta.is_empty() {
             self.entry_ctx_verdict(j)?;
             return Ok(ReuseVerdict::Synced);
@@ -1103,18 +1215,201 @@ impl IncrementalTypesetter {
             return Err("段有状态副作用（有偏差时跳过不还原 post，不能跳过执行）");
         }
         {
-            let pre = &self
-                .bounds
-                .get(j)
-                .and_then(|b| b.as_ref())
-                .ok_or("无段前排版边界")?
-                .side;
+            // 与**录制时**的段前上下文比（`cache.side_pre`），不是 `bounds[j].side`
+            // ——后者在重放中已被前段的 `capture_boundary` 刷成本轮活状态，比较
+            // 恒真（Codex review B1：`\topmark` 等装配状态读取会漏过）。
+            let pre = match cache.side_pre.as_ref() {
+                Some(p) => p,
+                None => return Err("无录制时段前排版上下文（投机采纳段，保守执行）"),
+            };
             if !pre.matches(sink_builder(&mut self.expander)) {
-                return Err("排版副作用字段偏离段前边界（字体/参数/marks/盒子/断字表）");
+                return Err("排版上下文偏离录制时段前状态（字体/参数/marks/盒子/页号链/断字表）");
             }
         }
         self.entry_ctx_verdict(j)?;
         Ok(ReuseVerdict::DepsCleared)
+    }
+
+    /// 读依赖**闭包**（段文本引用 → 当前宏体 / `\let` 别名，逐层）是否触及
+    /// `names` 中的任一控制序列。
+    ///
+    /// `lex_deps` 只词法扫段文本（不展开）：段调用 `\foo`、`\foo` 的宏体才读
+    /// `\pagetotal`/`\input` 时，表层依赖里只有 `foo`——不递归就漏闸（Codex
+    /// review P1-2）。遍历口径与 [`reads_touch_slots`] 一致（沿**当前**宏体/别名，
+    /// visited 去环）；宏体含 `\csname` 时运行期可构造任意 cs 名（含表中的原语）
+    /// → 保守命中。
+    fn deps_touch_cs(&self, deps: &SegmentDeps, names: &[&str]) -> bool {
+        if deps.dynamic_cs {
+            return true;
+        }
+        let intern = self.expander.intern();
+        let slots = self.expander.eqtb().slots();
+        let csname = intern.lookup("csname");
+        let mut wanted: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        // 原语额外按**值**匹配：`\let\writer=\write` 把原语含义**复制**进新槽
+        // （`EqSlot::Primitive`，不是 `EqSlot::Alias`）——只按 cs 名匹配会漏掉
+        // 别名段，该段被判可复用即丢写/用旧输入（Codex review 终审 P1）。
+        let mut wanted_prims: std::collections::HashSet<u16> = std::collections::HashSet::new();
+        for n in names {
+            if let Some(id) = intern.lookup(n) {
+                wanted.insert(id);
+                if let Some(ntex_core::eqtb::EqSlot::Primitive(p)) = slots.get(id as usize) {
+                    wanted_prims.insert(*p as u16);
+                }
+            }
+        }
+        let mut visited: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut queue: Vec<u32> = deps
+            .read_cs
+            .iter()
+            .filter_map(|n| intern.lookup(n))
+            .collect();
+        while let Some(csid) = queue.pop() {
+            if !visited.insert(csid) {
+                continue;
+            }
+            if wanted.contains(&csid) {
+                return true;
+            }
+            match slots.get(csid as usize) {
+                // 原语复制（`\let` 别名、`\futurelet` 等）与直接引用等价。
+                Some(ntex_core::eqtb::EqSlot::Primitive(p)) => {
+                    if wanted_prims.contains(&(*p as u16)) {
+                        return true;
+                    }
+                }
+                Some(ntex_core::eqtb::EqSlot::Macro(v)) => {
+                    if let Some(csn) = csname {
+                        if v.value.body.iter().any(|t| t.csid() == Some(csn)) {
+                            return true;
+                        }
+                    }
+                    for t in v.value.body.iter() {
+                        if let Some(c) = t.csid() {
+                            queue.push(c);
+                        }
+                    }
+                }
+                // `\let\a\b`：读 `\a` 即读 `\b` 的当前含义。
+                Some(ntex_core::eqtb::EqSlot::Alias(target)) => queue.push(*target),
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// 段读依赖闭包是否触及装配状态原语（[`ASSEMBLY_READ_CS`]）。
+    fn deps_read_assembly_state(&self, deps: &SegmentDeps) -> bool {
+        self.deps_touch_cs(deps, ASSEMBLY_READ_CS)
+    }
+
+    /// 段读依赖闭包是否触及外部 I/O 原语（[`EXTERNAL_IO_CS`]）：`\immediate\write`
+    /// 直写 VFS、`\input` 读文件内容——缓存节点流都不重放这些执行期副作用。
+    fn deps_touch_external_io(&self, deps: &SegmentDeps) -> bool {
+        self.deps_touch_cs(deps, EXTERNAL_IO_CS)
+    }
+
+    /// `\output` 文档的复用判定：**段状态中性 + 排版副作用中性**，且链偏差
+    /// 不触及该段的读/写依赖。
+    ///
+    /// 与顺序路径的差别只有一处：跳过执行后**不能回写录制的 post**——例程可能
+    /// 已按本轮页面内容点火，录制的旧副作用/页号链会把新值冲掉。因此这里比
+    /// 顺序路径更严：段执行必须「不改 expand 状态」（`state_neutral`）且「不改
+    /// 排版副作用」（`side_neutral`），跳过才与执行等价；链偏差则按顺序路径的
+    /// 四闸判（值状态/控制态偏差、`\csname`、读依赖触槽、写集触槽）。
+    ///
+    /// 注入缓存节点流后若页面填满，调用方按全量语义执行输出例程
+    /// （`edit` 的 `OutputSynced` 分支），例程产生的**新**副作用即权威结果。
+    fn output_reuse_verdict(
+        &mut self,
+        j: usize,
+        delta: &ChainDelta,
+    ) -> std::result::Result<ReuseVerdict, &'static str> {
+        if !self.expander.boundary_is_clean() {
+            return Err("expand 段边界不干净（跨段构造：未闭合组/条件/数学）");
+        }
+        if !self.builder_shaped() {
+            return Err("排版器非干净段边界（进行中段落/盒子/数学/组）");
+        }
+        let (state_neutral, side_neutral) = match self.cache[j].as_ref() {
+            Some(c) => (c.state_neutral, c.side_neutral),
+            None => return Err("无缓存（合并段 / 前轮执行止于此段之前）"),
+        };
+        if self.deps_read_assembly_state(&self.cache[j].as_ref().expect("已判 Some").deps) {
+            // 段内（直接或经宏体间接）读装配状态（`\pagetotal`/`\lastskip`/marks…）：
+            // 读值不进 `ValueState`/`SideEffects`，注入的缓存节点流会嵌入**录制时**
+            // 的页累计量/主列表尾部——前段编辑改变断页后读值即陈旧（Codex review
+            // P1-1）。词法引用只是入口，宏体内的读取必须沿当前宏体/`\let` 别名
+            // 递归才健全（Codex review P1-2）。这类段保守执行。
+            return Err("段读装配状态（页累计量/主列表尾部/marks，缓存嵌入录制时读值）");
+        }
+        if self.deps_touch_external_io(&self.cache[j].as_ref().expect("已判 Some").deps) {
+            // 外部 I/O（`\immediate\write` 直写 VFS / `\input` 读文件）：注入缓存
+            // 节点流不重放这些执行期副作用，跳过即丢写/用旧内容（Codex review
+            // P1-1/P1-2）。与顺序路径同一闭包闸。
+            return Err("段触及外部 I/O（\\input/\\write 族，缓存节点流不重放 VFS 读写）");
+        }
+        if !delta.is_empty() {
+            if delta.value_differs {
+                return Err("值状态变化（寄存器/参数/catcode/编码表/流，未做槽级归因）");
+            }
+            if delta.control_differs {
+                return Err("输出可见控制态变化（\\tracingcommands 等转录模式，未做段级归因）");
+            }
+            let (dynamic_cs, read_touch, write_touch) = {
+                let c = self.cache[j].as_ref().expect("调用方已判 Some");
+                (
+                    c.deps.dynamic_cs,
+                    reads_touch_slots(
+                        self.expander.intern(),
+                        self.expander.eqtb().slots(),
+                        &c.deps,
+                        &delta.slots,
+                    ),
+                    writes_touch_slots(self.expander.intern(), &c.deps.write_cs, &delta.slots),
+                )
+            };
+            if dynamic_cs {
+                return Err("段含 \\csname（动态 cs 名，保守失效）");
+            }
+            if read_touch {
+                return Err("读依赖闭包触及变化槽（该段引用的宏被改动）");
+            }
+            if write_touch {
+                return Err("写集触及变化槽（跳过会让本应重写的值停留在被改值）");
+            }
+        }
+        if !state_neutral {
+            return Err("段状态非中性（\\output 文档跳过执行不还原旧 post，只有「执行也不改状态」才健全）");
+        }
+        if !side_neutral {
+            return Err("段排版副作用非中性（\\output 文档跳过执行需副作用不变）");
+        }
+        // 活排版上下文必须仍等于该段**录制时**的段前上下文（缓存节点流按旧上下文
+        // 烘焙）。比较对象是 `cache.side_pre` 而非 `bounds[j].side`：后者在重放中
+        // 已被前段的 `capture_boundary` 刷成本轮活状态，比较恒真（Codex review B1
+        // 指出的空洞——`\topmark` 类装配状态读取可以「宏槽/寄存器全不变、本段双
+        // 中性」却因断页变化而输出不同）。
+        {
+            let pre = match self.cache[j].as_ref().and_then(|c| c.side_pre.as_ref()) {
+                Some(p) => p,
+                None => return Err("无录制时段前排版上下文（投机采纳段，保守执行）"),
+            };
+            if !pre.matches(sink_builder(&mut self.expander)) {
+                return Err("排版上下文偏离录制时段前状态（字体/参数/marks/盒子/页号链/断字表）");
+            }
+        }
+        // 段前遗留待执行页面：全量路径在下一 token 边界先执行例程再产出本段
+        // 节点；注入路径先注入节点，顺序不一致，保守拒绝交给执行路径。
+        if !sink_builder(&mut self.expander)
+            .page_state
+            .pending_pages
+            .is_empty()
+        {
+            return Err("段前有待执行的输出页（注入顺序与全量不一致）");
+        }
+        self.entry_ctx_verdict(j)?;
+        Ok(ReuseVerdict::OutputSynced)
     }
 
     /// 主列表垂直上下文是否与录制时一致（见 [`Self::reuse_verdict`] 条件 5）。
@@ -1191,6 +1486,11 @@ impl IncrementalTypesetter {
         // 合并段的缓存作废，杜绝后续 `edit` 复用错位缓存（M5 阶段三测试锁定：
         // 还原编辑必须回到基线）。
         let dirty_entry = !self.builder_shaped();
+        // 段前排版上下文快照：①`side_neutral`（`\output` 文档的复用闸）用它比
+        // 执行前后；②缓存保存它作复用判定的**录制时**上下文基准——`bounds[j].side`
+        // 会在重放中被前段 `capture_boundary` 刷成本轮活状态，与它比较恒真
+        // （Codex review B1）。`side_effects()` ~1µs/段，相对段执行毫秒级可忽略。
+        let side_before = Some(sink_builder(&mut self.expander).side_effects());
         let entry_ctx = main_above_depth(sink_builder(&mut self.expander));
         let record_exp = pre_hint.unwrap_or_else(|| {
             incr_timed!(0, std::rc::Rc::new(StateSnapshot::capture(&self.expander)))
@@ -1212,6 +1512,9 @@ impl IncrementalTypesetter {
         // 状态中性 = 执行前后 expand 状态语义一致（捕获时算一次，判定只查布尔；
         // 有链偏差时它是"跳过执行且不还原旧 post"的健全前提）。
         let state_neutral = incr_timed!(4, snapshot_states_equal(&record_exp, &record_post));
+        let side_neutral = side_before
+            .as_ref()
+            .is_some_and(|pre| *pre == sink_builder(&mut self.expander).side_effects());
         // 段后边界的 expand 半边复用该段 post（状态刚录到同一处，无需再捕获）。
         let exp_hint = std::rc::Rc::clone(&record_post);
         // 返回值：调用方用作下一执行段的 pre 共享源（`Rc` 克隆，非快照复制）。
@@ -1226,6 +1529,8 @@ impl IncrementalTypesetter {
                 record_post,
                 deps,
                 state_neutral,
+                side_neutral,
+                side_pre: side_before,
             })
         };
         self.capture_boundary(j + 1, false, Some(exp_hint));

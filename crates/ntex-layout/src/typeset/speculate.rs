@@ -54,16 +54,13 @@
 // 真并行（rayon 工作池 + 结果槽）需要 `Expander`/`NodeBuilder`/`Fonts` 的
 // `Send` 化（`Rc` → `Arc`、trait 加 `Send` 约束），是 M6-3 的范围。
 
-/// 投机窗口的静态黑名单（段的词法读依赖命中即不投机，RFC-5 §3.5 第 1 条）。
+/// 「读装配状态」原语：读的是**主列表尾部 / 页构建器累计量 / marks 轮转**。
 ///
-/// 判据：**neutral 判定覆盖不到**的读取面——这些原语读的是"窗口内前段造成的
-/// 装配上下文"（主列表尾部 / 页推进 / marks 轮转），而投机 builder 的上下文是
-/// 窗口起点 S0。运行时也有 taint 兜底（`NodeBuilder::mark_spec_taint`），本表
-/// 只是**预过滤**（省下一次无用的投机执行）。
-///
-/// **维护纪律**：新增"读装配状态"的原语时必须同步登记本表（AGENTS.md 新增原语
-/// 六步链路的第 6 步），并在 `spec_tests` 里补定向用例。
-const SPEC_BLACKLIST: &[&str] = &[
+/// 这些读取既不在 `ValueState` 也不在 `SideEffects` 覆盖面内（页构建器与主列表
+/// 内容不属于副作用字段），却会让**缓存节点流嵌入录制时的读值**——复用前必须
+/// 单独闸住。投机预过滤（[`SPEC_BLACKLIST`]）与 `\output` 文档的复用判定
+/// （`output_reuse_verdict`）共用本表。
+const ASSEMBLY_READ_CS: &[&str] = &[
     // 主列表尾部读取（窗口内前段的产出不在投机 builder 里）
     "lastbox",
     "unskip",
@@ -78,14 +75,23 @@ const SPEC_BLACKLIST: &[&str] = &[
     "pagegoal",
     "pagetotal",
     "prevdepth",
-    // marks 族（随断页轮转演化）
+    // marks 族（随断页轮转演化；单数读值 + 复数分类数组都要闸）
     "topmark",
     "firstmark",
     "botmark",
     "splitfirstmark",
     "splittopmark",
     "splitbotmark",
-    // 外部输入与全局设施（RFC-3：投机执行器装哨兵，命中即 taint）
+    "topmarks",
+    "firstmarks",
+    "botmarks",
+    "splitfirstmarks",
+    "splittopmarks",
+    "splitbotmarks",
+];
+
+/// 外部输入与全局设施（RFC-3：投机执行器装哨兵，命中即 taint）。
+const EXTERNAL_INPUT_CS: &[&str] = &[
     "input",
     "openin",
     "read",
@@ -95,6 +101,51 @@ const SPEC_BLACKLIST: &[&str] = &[
     // LaTeX class loading expands into file probes before reaching `\input`.
     "documentclass",
 ];
+
+/// 外部 I/O 原语：执行期直接**读写 VFS**，缓存节点流里没有可重放的等价物。
+///
+/// 复用闸（`IncrementalTypesetter::reuse_verdict` / `output_reuse_verdict`）沿
+/// 读依赖闭包查本表：
+///
+/// - **输入族**（`\input`/`\include`/`\read`/`\openin`/`\readline`/`\endinput`/
+///   `\documentclass`）：文件内容可被前段 `\immediate\write` 改写，而注入缓存
+///   节点流用的是**录制时**内容（2026-12-11 Codex review P1-1）。
+/// - **输出族**（`\write`/`\openout`/`\closeout`）：`\immediate\write` 直接
+///   `Vfs::append`（io.rs）——不产生节点、也不进 `ValueState`/`SideEffects`
+///   比较面，中性判定看不见它，跳过执行即丢写；`\immediate\openout` 建/截断
+///   文件、`\closeout` flush 同理（Codex review P1-2）。延迟 `\write` 的
+///   whatsit 虽可随节点流重放，但 `\immediate` 是前缀、词法层无法区分两种
+///   形态，统一保守拒绝该段。
+/// - 文件查询（`\pdffilemoddate` 等）按输入族处理。
+const EXTERNAL_IO_CS: &[&str] = &[
+    // 输入族
+    "input",
+    "include",
+    "openin",
+    "read",
+    "readline",
+    "endinput",
+    "documentclass",
+    "pdffilemoddate",
+    "pdffilesize",
+    "pdfmdfivesum",
+    // 输出族
+    "write",
+    "openout",
+    "closeout",
+];
+
+/// 投机窗口的静态黑名单（段的词法读依赖命中即不投机，RFC-5 §3.5 第 1 条）。
+///
+/// 判据：**neutral 判定覆盖不到**的读取面——装配状态读取（[`ASSEMBLY_READ_CS`]）
+/// 与外部输入（[`EXTERNAL_INPUT_CS`]）。运行时也有 taint 兜底
+/// （`NodeBuilder::mark_spec_taint`），本表只是**预过滤**（省下一次无用的投机执行）。
+///
+/// **维护纪律**：新增"读装配状态"的原语时必须同步登记 [`ASSEMBLY_READ_CS`]
+/// （AGENTS.md 新增原语六步链路的第 6 步），并在 `spec_tests` 里补定向用例。
+fn spec_blacklisted(name: &str) -> bool {
+    ASSEMBLY_READ_CS.contains(&name) || EXTERNAL_INPUT_CS.contains(&name)
+}
 
 /// 投机执行的 VFS 哨兵：任何文件访问都标记 taint（段作废），且**不接触**真实
 /// 后端（读写都作用在哨兵自身，无外部副作用）。
@@ -261,7 +312,7 @@ impl IncrementalTypesetter {
             && !deps
                 .read_cs
                 .iter()
-                .any(|n| SPEC_BLACKLIST.contains(&n.as_str()))
+                .any(|n| spec_blacklisted(n.as_str()))
     }
 
     /// 全量编译的投机窗口路径（RFC-5 §3.1）。
@@ -388,6 +439,13 @@ impl IncrementalTypesetter {
                 record_post: std::rc::Rc::clone(state),
                 deps,
                 state_neutral: true,
+                // 投机采纳段本身未在主线程执行任何 token（副作用由注入时的
+                // 页面装配按活状态产生，属实时结果），视为副作用中性。
+                side_neutral: true,
+                // 投机执行在 fork 的 builder 上进行（副作用随结果丢弃），没有
+                // 「主线程录制时段前上下文」可比——`\output` 文档复用闸据此拒绝
+                // 该缓存走执行路径（保守）。
+                side_pre: None,
             });
         } else {
             // 跨段构造（进入或退出时不干净）：不建立缓存（顺序路径同款判定）。

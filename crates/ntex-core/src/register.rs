@@ -151,6 +151,17 @@ pub struct Registers {
     /// 携带此表即可**精确**比较——未写入槽恒为零值，无需逐槽比对。
     /// 键 = (RegKind 编号, 槽下标)，BTreeMap 保证快照顺序确定（可相等比较）。
     dirty: BTreeMap<(u8, usize), RegisterValue>,
+    /// 导入基线（`.fmt` 装载的非零初值）：[`Self::restore_dirty`] 撤销"活脏键"
+    /// 时回落到这里而非零值。
+    ///
+    /// 为什么必须有：`import`（fmt 装载）直接写寄存器数组**不经** `set_*`，
+    /// 这些初值不在 `dirty` 里（"未写入槽恒为零值"的前提对 fmt 装载**不成立**）。
+    /// 回滚时若按零撤销，`\count10`/`\count11` 这些**分配器计数器**会归零，
+    /// 重放段从 0 重新分配寄存器号（`\newcount` 直接 `\advance\count10`），
+    /// 与首次运行的 276 号错位——快照比对判「值状态变化」全局失效，增量复用
+    /// 对所有后续段一律拒绝（LaTeX 文档编辑退化成全量重排）。
+    /// 装载后不再变化，故只在 `import` 时建一次。
+    baseline: BTreeMap<(u8, usize), RegisterValue>,
 }
 
 /// 寄存器槽的值（M5 增量影子表用；与槽类型一一对应）。
@@ -179,6 +190,7 @@ impl Registers {
             muskip: vec![Glue::ZERO; REGISTER_COUNT].into_boxed_slice(),
             toks: vec![Arc::from([]); REGISTER_COUNT].into_boxed_slice(),
             dirty: BTreeMap::new(),
+            baseline: BTreeMap::new(),
         }
     }
 
@@ -235,31 +247,28 @@ impl Registers {
     /// 从影子表还原（M5 阶段二段级回滚）：撤销活脏槽，再按快照重放。
     ///
     /// 寄存器文件 32768×5 槽整份入快照 ~3MB 不可行，快照只携带 [`Self::dirty`]；
-    /// 未写入槽恒为零值（`ValueState` 比较口径的前提），且影子表只在此处整体
-    /// 替换：活脏键覆盖所有可能非零的槽。先把这些槽归零，再替换影子表并直接
-    /// 重放快照值，等价于从全零寄存器重建，开销只随脏键数增长。类别号与上方
-    /// `set_*` 的 insert 键一致（0=count/1=dimen/2=skip/3=muskip/4=toks）。
+    /// 影子表只在此处整体替换：活脏键覆盖所有可能非零的槽。先把这些槽回落到
+    /// **基线**（[`Self::baseline`]——`.fmt` 装载的非零初值；未装载/未写过的槽
+    /// 基线与零值等价），再替换影子表并直接重放快照值，开销只随脏键数增长。
+    /// 类别号与上方 `set_*` 的 insert 键一致（0=count/1=dimen/2=skip/3=muskip/4=toks）。
     pub fn restore_dirty(&mut self, dirty: &BTreeMap<(u8, usize), RegisterValue>) {
-        for &(kind, idx) in self.dirty.keys() {
-            match kind {
-                0 => self.counts[idx] = 0,
-                1 => self.dimens[idx] = 0,
-                2 => self.skips[idx] = Glue::ZERO,
-                3 => self.muskip[idx] = Glue::ZERO,
-                4 => self.toks[idx] = Arc::from([]),
-                _ => {} // 类别号与影子表同源产生，不可达
-            }
+        // 1) 撤销"活脏键"：回到**基线**（fmt 装载值）而非零——见 `baseline`
+        //    字段注释（分配器计数器归零会让重放段重新分配寄存器号）。目标表
+        //    里已有的键跳过（下一步按快照重放覆盖）。
+        for key in self
+            .dirty
+            .keys()
+            .copied()
+            .filter(|k| !dirty.contains_key(k))
+            .collect::<Vec<_>>()
+        {
+            let base = self.baseline.get(&key).cloned();
+            self.write_slot(key, base.as_ref());
         }
+        // 2) 影子表整体替换 + 重放。
         self.dirty = dirty.clone();
-        for (&(kind, idx), value) in dirty {
-            match (kind, value) {
-                (0, RegisterValue::Int(v)) => self.counts[idx] = *v,
-                (1, RegisterValue::Int(v)) => self.dimens[idx] = *v,
-                (2, RegisterValue::Glue(v)) => self.skips[idx] = *v,
-                (3, RegisterValue::Glue(v)) => self.muskip[idx] = *v,
-                (4, RegisterValue::Toks(v)) => self.toks[idx] = v.clone(),
-                _ => {} // 类别号与影子表同源产生，不可达
-            }
+        for (&key, value) in dirty {
+            self.write_slot(key, Some(value));
         }
     }
 }
@@ -310,7 +319,76 @@ impl Registers {
         for (i, t) in state.toks {
             r.toks[i] = t;
         }
+        r.baseline = r.capture_non_zero();
         r
+    }
+
+    /// 当前数组里的非零槽 → 基线表（`import` 用）。
+    fn capture_non_zero(&self) -> BTreeMap<(u8, usize), RegisterValue> {
+        let mut out = BTreeMap::new();
+        for (i, &v) in self.counts.iter().enumerate() {
+            if v != 0 {
+                out.insert((0, i), RegisterValue::Int(v));
+            }
+        }
+        for (i, &v) in self.dimens.iter().enumerate() {
+            if v != 0 {
+                out.insert((1, i), RegisterValue::Int(v));
+            }
+        }
+        for (i, &v) in self.skips.iter().enumerate() {
+            if v != Glue::ZERO {
+                out.insert((2, i), RegisterValue::Glue(v));
+            }
+        }
+        for (i, &v) in self.muskip.iter().enumerate() {
+            if v != Glue::ZERO {
+                out.insert((3, i), RegisterValue::Glue(v));
+            }
+        }
+        for (i, t) in self.toks.iter().enumerate() {
+            if !t.is_empty() {
+                out.insert((4, i), RegisterValue::Toks(t.clone()));
+            }
+        }
+        out
+    }
+
+    /// 单槽写入；`None` = 回到零值（`\toks` 回空表）。
+    fn write_slot(&mut self, (kind, idx): (u8, usize), value: Option<&RegisterValue>) {
+        match kind {
+            0 => {
+                self.counts[idx] = match value {
+                    Some(RegisterValue::Int(v)) => *v,
+                    _ => 0,
+                }
+            }
+            1 => {
+                self.dimens[idx] = match value {
+                    Some(RegisterValue::Int(v)) => *v,
+                    _ => 0,
+                }
+            }
+            2 => {
+                self.skips[idx] = match value {
+                    Some(RegisterValue::Glue(v)) => *v,
+                    _ => Glue::ZERO,
+                }
+            }
+            3 => {
+                self.muskip[idx] = match value {
+                    Some(RegisterValue::Glue(v)) => *v,
+                    _ => Glue::ZERO,
+                }
+            }
+            4 => {
+                self.toks[idx] = match value {
+                    Some(RegisterValue::Toks(t)) => t.clone(),
+                    _ => Arc::from([]),
+                }
+            }
+            _ => {} // 类别号与影子表同源产生，不可达
+        }
     }
 }
 
@@ -466,6 +544,42 @@ mod tests {
         assert_eq!(r.dimen(3), 0);
         assert_eq!(r.skip(5), Glue::ZERO);
         assert!(r.toks(7).is_empty());
+    }
+
+    /// **`.fmt` 装载值必须可回滚（M5 阶段六第十三刀回归锁）**：`import` 直接
+    /// 写寄存器数组**不经** `set_*`（不进 `dirty`），回滚若按零撤销会把分配器
+    /// 计数器（`\count10`/`\count11`）归零 → 重放段从 0 重新分配寄存器号，与
+    /// 首次运行错位（LaTeX 文档增量复用全灭的真根因）。锁：装载值在回滚后回到
+    /// **装载值**，而不是零；未装载的槽仍回零。
+    #[test]
+    fn registers_restore_dirty_falls_back_to_import_baseline() {
+        // 模拟 fmt 装载：`\count10`（分配器）276、`\dimen150`（bibindent）24pt，
+        // 其余为零。装载后 `dirty` 为空（与真实 `import` 一致）。
+        let mut base = Registers::new();
+        base.set_count(10, 276);
+        base.set_dimen(150, 24 * 65_536);
+        let state = base.export();
+        let mut r = Registers::import(state);
+        assert!(r.dirty().is_empty(), "装载不进影子表");
+
+        // 段执行：分配一个新 count（`\advance\count10`）+ 一个 bibindent 写入 → 脏。
+        r.set_count(10, 277);
+        r.set_count(277, 0);
+        r.set_dimen(150, 30 * 65_536);
+        assert_eq!(r.count(10), 277);
+
+        // 回滚到装载后状态（空影子表）：活脏键回落基线。
+        r.restore_dirty(&BTreeMap::new());
+        assert_eq!(r.count(10), 276, "分配器计数器必须回到装载值，不能归零");
+        assert_eq!(r.dimen(150), 24 * 65_536, "装载值必须可回滚");
+        assert_eq!(r.count(277), 0, "装载后新分配的槽回零");
+        assert!(r.dirty().is_empty());
+
+        // 纯 `new()`（未装载）引擎行为不变：脏键仍回零。
+        let mut plain = Registers::new();
+        plain.set_count(10, 5);
+        plain.restore_dirty(&BTreeMap::new());
+        assert_eq!(plain.count(10), 0);
     }
 
     #[test]

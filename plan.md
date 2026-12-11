@@ -438,7 +438,7 @@ Missing number 与 R17 归因表逐条吻合，全部为 TRIP 折磨构造（`\s
 | 主线：LaTeX/expl3 兼容 | ✅ 主墙已越（2026-10-02 口径刷新）；`\documentclass` 最小闭环已通；余长尾见 §0.1/§5 |
 | 输出例程战 | ✅ 刀 1–5 全落（`\outputpenalty`/box255/insert 分配/`\newinsert`/页号链） |
 | 格式预载（G 线） | ✅ G0–G3；剩 G4/G5 |
-| M5 增量计算 | 🟡 阶段一~五完成 + 阶段六刀 1–4、7–12（最新：第十二刀 `\every*` 顶层赋值不入存档，`boundary_is_clean` 恢复；见 §2 M5 阶段六注） |
+| M5 增量计算 | 🟡 阶段一~五完成 + 阶段六刀 1–4、7–13（最新：第十三刀 `\output` 文档中性段复用 + fmt 寄存器回滚基线 + 段内断页重放，LaTeX 编辑 8x 级（release 8.1–8.7x；dev 11–12x）；见 §2 M5 阶段六注） |
 | M9 中文 | 🟡 刀 1–6 全落（`\char` 扩位 + `\utfinputmode` + 宿主端端到端 + CJK 断点/断字/标点挤压 + 中文粗斜体）；遗留见 §5 P1 |
 | 宏包生态 | 🟡 `ntex-pkg` 解析/契约/取料①② + `--auto-pkg` 引擎接线；13 包 CI 回归 **13/13**（基线 [docs/pkg-regression-baseline.md](docs/pkg-regression-baseline.md)） |
 | M2 字节码 | 🟡 双轨等价全绿；吞吐 **1.01x**，≥2x 结构性不可达 → 转 M7 `.fmt` v2 |
@@ -815,6 +815,38 @@ core 624 + layout 363 全绿 / clippy 0 / trip 251B golden + tripos 750B/12 页�
 一致 / 宏包 13/13。见
 [战报](docs/archive/m5-stage6-blade12-everypar-save-scope-2026-12-10.md)。
 
+**阶段六第十三刀 ✅（2026-12-11，`\output` 文档中性段复用 + fmt 寄存器回滚基线）**：
+真 LaTeX 文档（`latex.fmt` 恒定义 `\output`）此前**一律保守全量重排**（`reused=0`），
+增量收益在真实文档上完全拿不到。两处根因：①`Registers::restore_dirty` 撤销活脏键时
+按**零值**回滚，而 `import`（fmt 装载）直接写寄存器数组不经 `set_*`——装载初值不在
+影子表，回滚把 `\count10`/`\count11` 分配器计数器归零，重放段重新分配寄存器号 →
+`ValueState` 判「值状态变化」→ 后续段全灭。修 = `import` 时建 `baseline`
+（`capture_non_zero`），回滚回落基线（未装载仍回零，行为不变）；②新增
+`ReuseVerdict::OutputSynced`：同步态 + 值/控制状态中性 + **排版副作用中性**
+（`side_neutral`，仅 `\output` 文档付一次捕获）+ 链偏差不触四闸 + 段前排版边界吻合 +
+段前无待执行页面才复用；注入后按全量语义 `run_pending_output()` 执行例程，
+`ChainDelta::capture` 重建链偏差（非空则 `prev_post=None` 防陈旧 hint 进缓存）——
+例程新副作用即本轮权威，**不回写旧 post**；另加装配状态读取闸（`ASSEMBLY_READ_CS`：
+`\pagetotal`/marks 等读值不进 `SideEffects`，缓存会把录制时读值固化）。注入逐节点
+append 时若页面在段**中途**填满，段剩余缓存节点是「例程未执行」状态下录制的 →
+恢复注入前的 builder 守卫并**只重执行该段**（`stats.restarts` 记录；**不重放前段**
+——前段 `\write`/`\message` 已落 VFS，重放会重复写出）；恰在段末填满则按正常路径
+执行例程。`A/B（真 latex.fmt，
+41 段/2 页）`：全量 1208ms vs 增量 101ms = **11.96x**（dev；release 同场景 8.1–8.7x），
+复用 21/41，修复前恒 1.00x。
+回归锁（layout 8 把）：`latex_output_routine_reuses_neutral_segments`（两轮编辑逐位一致 +
+`reused>=5`）、`latex_output_routine_mid_segment_break_falls_back`（段中途断页回退执行）、
+`latex_output_routine_assembly_read_not_reused` 与 `latex_output_routine_indirect_assembly_read_not_reused`
+（直接/宏体间接读装配状态都被拒）、`assembly_read_table_covers_page_state_and_marks`
+（24 个装配读取原语表项）、`external_io_table_covers_input_and_write_families` 与
+`segment_with_external_io_is_not_reused`、`let_aliased_primitive_is_not_reused`
+（`\input`/`\immediate\write` 族闸 + `\let` 复制的原语别名同闸）；
+core 1 把 `registers_restore_dirty_falls_back_to_import_baseline`。
+门禁：core 625 + layout 371
+全绿 / clippy 0 / trip 177B + tripos 750B/12 页 / 宏包 13/13。余项：`\write` 流内容 /
+`\input` VFS 注入 / marks 语义仍保守闸；`SegmentEngine` 内联旧中性判据待独立小刀。见
+[战报](docs/archive/m5-stage6-blade13-output-routine-reuse-2026-12-11.md)。
+
 **阶段六待办**（= M5 全部剩余项）：
 
 1. ~~检查点捕获增量维护~~ → 首刀已落（InsertRegs CoW，加速比 4.3x/1.1x →
@@ -827,8 +859,9 @@ core 624 + layout 363 全绿 / clippy 0 / trip 251B golden + tripos 750B/12 页�
    digest 剩余成分（五 HashMap 逐项哈希 / parshape / penalty_arrays / 流状态——
    fontdimens 大表 clone 换哈希可能反亏，建议脏标记或 CoW+ptr_eq 路线），
    与 record_post 恒真捕获；
-2. **副作用边界** —— `\output` 例程回放 / `\write` 流内容 / `\input` VFS 注入 /
-   marks 语义（当前观测到即保守全量重排）；
+2. **副作用边界** —— ~~`\output` 例程回放~~ → 第十三刀已落（中性同步段可复用，注入后按
+   全量语义执行例程；LaTeX 编辑 11.96x，浮动区间 11.6–12.3x）；`\write` 流内容 / `\input` VFS 注入 /
+   marks 语义（当前观测到即保守全量重排）为余项；
 3. `Expand(source, snapshot)` **纯函数化**收尾；
 4. 寄存器/参数**槽级归因**（消除偏差全局失效）；
 5. **随机编辑模糊测试进 CI**（增量 vs 全量 diff 常驻，闭环本里程碑风险项）；
@@ -996,7 +1029,7 @@ CLI `ntex-pkg`（`index`/`provide`/`resolve`/`lock`/`check`/`local`/**`vendor`**
 |---|---|---|---|
 | ① 什么文档都能排 | 任意文本即开即排 | plain TeX 子集；`\documentclass` 未通 | LaTeX 战役（§0.1）；`\halign` 精化 / `\insert` / 数学矩阵（§5 P1） |
 | ② 打开快（冷启动） | ~0ms | plain 毫秒级；latex.ltx 未加载，`.fmt` v1 不含字体表 | M7 `.fmt` v2（§2 M7）；字体按需备料 + 项目级缓存 |
-| ③ 改字快（增量） | 全文重排无感（<16ms） | 改正文 7.9x / 改宏体 ~1.2x（目标 100x）；预览端仍是 250ms 防抖全量重排 | M5 阶段六全部（§2 M5）；预览三端接线（§2 M8）；M6 并行 |
+| ③ 改字快（增量） | 全文重排无感（<16ms） | 改正文 7.9x / 改宏体 ~1.2x / LaTeX `\output` 文档 8x 级（release 8.1–8.7x，dev 11–12x；目标 100x）；预览端仍是 250ms 防抖全量重排 | M5 阶段六全部（§2 M5）；预览三端接线（§2 M8）；M6 并行 |
 | ④ 出错不糊 + 零安装 | 语法错误不挡渲染；零环境依赖 | 单点错误终止全文档；目标机需 TeX Live 备料 | M1-13 错误恢复（§5 P0）；SyncTeX（§2 M8）；panic 审计；宏包管理（§2 M9） |
 
 **关键路径**：

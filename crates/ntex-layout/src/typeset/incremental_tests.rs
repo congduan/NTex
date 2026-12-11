@@ -1200,6 +1200,409 @@ mod incremental_tests {
         assert_doc_eq(&inv, &reference, "LaTeX fmt 增量 edit".to_owned());
     }
 
+    /// **LaTeX `\output` 文档的段复用（M5 阶段六第十三刀回归锁）**：
+    /// 定义了 `\output` 的文档（`latex.fmt` 恒定义）此前**一律保守全量重排**；
+    /// 现在「值状态中性 + 排版副作用中性」的同步段可复用——注入缓存节点流后按
+    /// 全量语义执行输出例程。锁两件事：①编辑两轮后增量结果与全新实例全量编译
+    /// **节点级逐位一致**（含字体表）；②复用的确是尾段（不是退化成全量）。
+    #[test]
+    fn latex_output_routine_reuses_neutral_segments() {
+        let Some((root, state)) = latex_assets() else {
+            return;
+        };
+        let mut src = String::from("\\documentclass{article}\n\\begin{document}\n");
+        for i in 0..34 {
+            src.push_str(&format!(
+                "Paragraph {i} carries enough ordinary body text to fill several lines and \
+                 exercise page breaking in the measure.\n\n"
+            ));
+        }
+        src.push_str("\\end{document}\n");
+        let mut inc = latex_inc(&root, state.clone());
+        let out = inc.compile(&src).expect("LaTeX 口径编译");
+        assert!(out.pages.len() >= 2, "文档应跨页，实际 {} 页", out.pages.len());
+
+        // 第一轮：编辑一段早期正文（加长），断页位置前移——复用段注入时点火
+        // 输出例程，例程副作用按本轮页面内容重建。
+        let segs = inc.segments().to_vec();
+        let k = segs
+            .iter()
+            .position(|s| s.contains("Paragraph 2 carries"))
+            .expect("段列表应含 Paragraph 2");
+        let new_text = segs[k].replace(
+            "carries enough ordinary body text",
+            "now carries a considerably longer stretch of ordinary body text with extra words",
+        );
+        let mut edited = replace_segment(&src, &segs, k, &new_text);
+        let inv = inc.edit(k, &new_text).expect("增量编辑（\\output 文档）");
+        let mut fresh = latex_inc(&root, state.clone());
+        let reference = fresh.compile(&edited).expect("参考全量编译");
+        assert_doc_eq(
+            &inv,
+            &(reference.pages, reference.fonts),
+            "LaTeX \\output 增量（第一轮）".to_owned(),
+        );
+        let reused_after_first = inc.stats().reused;
+        assert!(
+            reused_after_first >= 5,
+            "尾段应复用（\\output 路径放行中性同步段），实际复用 {reused_after_first}"
+        );
+
+        // 第二轮：再改另一段（回滚到更早的回滚点重放）——锁 OutputSynced 边界
+        // 的快照/链偏差不会把上一轮例程副作用带歪。
+        let segs = inc.segments().to_vec();
+        let k2 = segs
+            .iter()
+            .position(|s| s.contains("Paragraph 20 carries"))
+            .expect("段列表应含 Paragraph 20");
+        let new2 = segs[k2].replace("Paragraph 20 carries", "Paragraph 20 additionally carries");
+        edited = replace_segment(&edited, &segs, k2, &new2);
+        let inv2 = inc.edit(k2, &new2).expect("增量编辑（第二轮）");
+        let mut fresh2 = latex_inc(&root, state);
+        let reference2 = fresh2.compile(&edited).expect("参考全量编译（第二轮）");
+        assert_doc_eq(
+            &inv2,
+            &(reference2.pages, reference2.fonts),
+            "LaTeX \\\\output 增量（第二轮）".to_owned(),
+        );
+    }
+
+    /// **段内断页回退（M5 阶段六第十三刀回归锁）**：编辑把断点前移后，复用段的
+    /// 缓存节点流可能在注入**中途**填满页面——该段剩余节点是在例程未执行的状态
+    /// 下录制的，与全量语义（先跑例程再吐后续 token）分叉。锁：回退到段前 builder
+    /// 并改走执行路径（`restarts >= 1`），且最终结果仍与全新全量编译逐位一致。
+    #[test]
+    fn latex_output_routine_mid_segment_break_falls_back() {
+        let Some((root, state)) = latex_assets() else {
+            return;
+        };
+        // 段高不齐（每段 1~3 句）→ 早期加长把断点推进到某复用段中途。
+        let mut src = String::from("\\documentclass{article}\n\\begin{document}\n");
+        for i in 0..48 {
+            let reps = 1 + i % 3;
+            src.push_str(&format!("Paragraph {i} "));
+            for _ in 0..reps {
+                src.push_str("carries ordinary body text that wraps across the measure. ");
+            }
+            src.push_str("\n\n");
+        }
+        src.push_str("\\end{document}\n");
+        let mut inc = latex_inc(&root, state.clone());
+        let out = inc.compile(&src).expect("LaTeX 口径编译");
+        assert!(out.pages.len() >= 2, "文档应跨页，实际 {} 页", out.pages.len());
+
+        let segs = inc.segments().to_vec();
+        let k = segs
+            .iter()
+            .position(|s| s.contains("Paragraph 2 "))
+            .expect("段列表应含 Paragraph 2");
+        let new_text = segs[k].replace(
+            "carries ordinary body text",
+            "carries an extra stretch of ordinary body text that pushes content down",
+        );
+        let edited = replace_segment(&src, &segs, k, &new_text);
+        let inv = inc.edit(k, &new_text).expect("增量编辑（段中途断页）");
+        let mut fresh = latex_inc(&root, state);
+        let reference = fresh.compile(&edited).expect("参考全量编译");
+        assert_doc_eq(
+            &inv,
+            &(reference.pages, reference.fonts),
+            "LaTeX \\\\output 段中途断页".to_owned(),
+        );
+        assert!(
+            inc.stats().restarts >= 1,
+            "注入中途断页应触发回退执行，实际 restarts={}",
+            inc.stats().restarts
+        );
+    }
+
+    /// **段内读装配状态不复用（M5 阶段六第十三刀回归锁 / Codex review P1-1）**：
+    /// 段里 `\the\pagetotal` 的输出被烘进缓存节点流，而页累计量不在
+    /// `SideEffects` 面内——编辑前段改变断页后，注入的旧节点会印出**录制时**的
+    /// 页累计量。锁：这类段被装配状态闸拒绝复用、改走执行路径，增量结果与全新
+    /// 全量编译逐位一致（旧实现复用该段 → 印出陈旧数值）。
+    #[test]
+    fn latex_output_routine_assembly_read_not_reused() {
+        let Some((root, state)) = latex_assets() else {
+            return;
+        };
+        let mut src = String::from("\\documentclass{article}\n\\begin{document}\n");
+        for i in 0..40 {
+            src.push_str(&format!(
+                "Paragraph {i} carries enough ordinary body text to fill several lines and \
+                 exercise page breaking in the measure.\n\n"
+            ));
+            if i == 24 {
+                // 装配状态读取：页累计量印成正文（节点流里固化）。
+                src.push_str("Running total: \\the\\pagetotal.\\par\n\n");
+            }
+        }
+        src.push_str("\\end{document}\n");
+        let mut inc = latex_inc(&root, state.clone());
+        let out = inc.compile(&src).expect("LaTeX 口径编译");
+        assert!(out.pages.len() >= 2, "文档应跨页，实际 {} 页", out.pages.len());
+
+        // 编辑早期段加长：断页位置变化 → 后段读到的页累计量改变。
+        let segs = inc.segments().to_vec();
+        let k = segs
+            .iter()
+            .position(|s| s.contains("Paragraph 2 carries"))
+            .expect("段列表应含 Paragraph 2");
+        let new_text = segs[k].replace(
+            "carries enough ordinary body text",
+            "now carries a considerably longer stretch of ordinary body text with extra words",
+        );
+        let edited = replace_segment(&src, &segs, k, &new_text);
+        let inv = inc.edit(k, &new_text).expect("增量编辑（装配状态读取段）");
+        let mut fresh = latex_inc(&root, state);
+        let reference = fresh.compile(&edited).expect("参考全量编译");
+        assert_doc_eq(
+            &inv,
+            &(reference.pages, reference.fonts),
+            "LaTeX \\\\output 装配状态读取段".to_owned(),
+        );
+        // 闸生效的直接证据：读 `\pagetotal` 的那一段必须出现在拒绝清单里
+        // （定位到段下标——只查「任一拒绝理由含装配状态」会被其它段误满足）。
+        let segs = inc.segments().to_vec();
+        let read_idx = segs
+            .iter()
+            .position(|s| s.contains("\\the\\pagetotal"))
+            .expect("段列表应含读 \\pagetotal 的段");
+        let rejected_assembly = inc
+            .last_rejects()
+            .get(read_idx)
+            .is_some_and(|r| r.is_some_and(|m| m.contains("装配状态")));
+        assert!(
+            rejected_assembly,
+            "读装配状态的段应被拒绝复用，该段拒绝理由：{:?}",
+            inc.last_rejects().get(read_idx)
+        );
+    }
+
+    /// **装配读取表覆盖（M5 阶段六第十三刀 / Codex review P1-1 复审）**：
+    /// marks 的**复数分类数组**原语（`\topmarks` 等）读的是随断页轮转的分类
+    /// marks，与单数三兄弟同等危险；表漏一个即漏闸。锁表项，防新增原语只登记
+    /// 单数形态。
+    #[test]
+    fn assembly_read_table_covers_page_state_and_marks() {
+        for name in [
+            "lastbox",
+            "unskip",
+            "unpenalty",
+            "unkern",
+            "lastnodetype",
+            "lastpenalty",
+            "lastskip",
+            "lastkern",
+            "insertpenalties",
+            "pagegoal",
+            "pagetotal",
+            "prevdepth",
+            "topmark",
+            "firstmark",
+            "botmark",
+            "splitfirstmark",
+            "splittopmark",
+            "splitbotmark",
+            "topmarks",
+            "firstmarks",
+            "botmarks",
+            "splitfirstmarks",
+            "splittopmarks",
+            "splitbotmarks",
+        ] {
+            assert!(
+                crate::typeset::ASSEMBLY_READ_CS.contains(&name),
+                "装配读取表缺 \\{name}（读装配上下文，复用会把录制时读值固化）"
+            );
+        }
+    }
+
+    /// **宏体间接读装配状态不复用（Codex review P1-2）**：`lex_deps` 只扫段文本，
+    /// 段调用 `\showtotal`（宏体读 `\the\pagetotal`）时表层依赖里只有 `showtotal`
+    /// ——闸必须沿当前宏体递归才看得到读取。锁：该段被拒绝（拒绝理由含「装配
+    /// 状态」），增量结果与全新全量编译逐位一致。
+    #[test]
+    fn latex_output_routine_indirect_assembly_read_not_reused() {
+        let Some((root, state)) = latex_assets() else {
+            return;
+        };
+        let mut src = String::from(
+            "\\documentclass{article}\n\
+             \\newcommand{\\showtotal}{running total: \\the\\pagetotal.\\par}\n\
+             \\begin{document}\n",
+        );
+        for i in 0..40 {
+            src.push_str(&format!(
+                "Paragraph {i} carries enough ordinary body text to fill several lines and \
+                 exercise page breaking in the measure.\n\n"
+            ));
+            if i == 24 {
+                // 间接读取：段文本只有 `\showtotal`，读取藏在宏体里。
+                src.push_str("\\showtotal\n\n");
+            }
+        }
+        src.push_str("\\end{document}\n");
+        let mut inc = latex_inc(&root, state.clone());
+        let out = inc.compile(&src).expect("LaTeX 口径编译");
+        assert!(out.pages.len() >= 2, "文档应跨页，实际 {} 页", out.pages.len());
+
+        let segs = inc.segments().to_vec();
+        let k = segs
+            .iter()
+            .position(|s| s.contains("Paragraph 2 carries"))
+            .expect("段列表应含 Paragraph 2");
+        let new_text = segs[k].replace(
+            "carries enough ordinary body text",
+            "now carries a considerably longer stretch of ordinary body text with extra words",
+        );
+        let edited = replace_segment(&src, &segs, k, &new_text);
+        let inv = inc.edit(k, &new_text).expect("增量编辑（间接装配状态读取段）");
+        let mut fresh = latex_inc(&root, state);
+        let reference = fresh.compile(&edited).expect("参考全量编译");
+        assert_doc_eq(
+            &inv,
+            &(reference.pages, reference.fonts),
+            "LaTeX \\\\output 宏体间接装配状态读取段".to_owned(),
+        );
+        // 闸生效的直接证据：调用 `\showtotal` 的那一段（宏体读 `\pagetotal`）
+        // 必须出现在拒绝清单里——定位到段下标，别让其它段的拒绝理由误满足。
+        let segs = inc.segments().to_vec();
+        let read_idx = segs
+            .iter()
+            .rposition(|s| s.contains("\\showtotal") && !s.contains("\\newcommand"))
+            .expect("段列表应含调用 \\showtotal 的段");
+        let rejected_assembly = inc
+            .last_rejects()
+            .get(read_idx)
+            .is_some_and(|r| r.is_some_and(|m| m.contains("装配状态")));
+        assert!(
+            rejected_assembly,
+            "宏体间接读装配状态的段应被拒绝复用，该段拒绝理由：{:?}",
+            inc.last_rejects().get(read_idx)
+        );
+    }
+
+    /// **外部 I/O 表覆盖（M5 阶段六第十三刀 / Codex review P1）**：复用闸沿读依赖
+    /// 闭包查 [`EXTERNAL_IO_CS`]——输入族（`\input`/`\read`…）与输出族
+    /// （`\immediate\write` 直写 VFS）都不能由注入节点流重放。表漏一项即漏闸。
+    #[test]
+    fn external_io_table_covers_input_and_write_families() {
+        for name in [
+            "input",
+            "include",
+            "openin",
+            "read",
+            "readline",
+            "endinput",
+            "documentclass",
+            "pdffilemoddate",
+            "write",
+            "openout",
+            "closeout",
+        ] {
+            assert!(
+                crate::typeset::EXTERNAL_IO_CS.contains(&name),
+                "外部 I/O 表缺 \\{name}（执行期 VFS 读写，缓存节点流不重放）"
+            );
+        }
+    }
+
+    /// **外部 I/O 段不复用（第十三刀 Codex review P1-1/P1-2）**：
+    /// `\immediate\write16` 直接写转录/VFS——不产生节点，也不进
+    /// `ValueState`/`SideEffects` 比较面；`\input` 读文件内容。注入缓存节点流不会
+    /// 重放这些执行期副作用。锁：经宏体**间接**调用（段文本只有 `\writer`）也被
+    /// 闭包闸拒绝，且增量结果与全新全量编译逐位一致。
+    #[test]
+    fn segment_with_external_io_is_not_reused() {
+        let mut doc = build_doc(20);
+        // 写入宏进导言；正文段只出现 `\writer`，`\write` 藏在宏体里。
+        doc = doc.replace(
+            "\\def\\topic#1",
+            "\\def\\writer{\\immediate\\write16{PROBE-W}}\n\\def\\topic#1",
+        );
+        doc.push_str("\\writer\\par\n");
+        let (mut it, dvi0) = pipeline_compile(&doc);
+        assert_eq!(dvi0, full_path(&doc), "口径 3：管线全量 != 引擎全量");
+
+        let segments = it.segments().to_vec();
+        let io_idx = segments
+            .iter()
+            .position(|s| s.contains("\\writer") && !s.contains("\\def"))
+            .expect("段列表应含调用 \\writer 的段");
+        // 编辑一个普通正文段：后续段重放，`\writer` 段有缓存但必须被外部 I/O 闸拒绝。
+        let marker: String = body(2, false).chars().take(16).collect();
+        let k = segments
+            .iter()
+            .position(|s| s.contains(&marker))
+            .expect("段列表应含正文段");
+        let new_text = format!("{}\n", body(2, true));
+        let edited = replace_segment(&doc, &segments, k, &new_text);
+        let inv = it.edit(k, &new_text).expect("增量编辑（外部 I/O 文档）");
+        let mut fresh = IncrementalTypesetter::with_tfm_paginated();
+        let reference = fresh.compile(&edited).expect("参考全量编译");
+        assert_doc_eq(
+            &inv,
+            &(reference.pages, reference.fonts),
+            "外部 I/O 段拒绝复用".to_owned(),
+        );
+        let rejected_io = it
+            .last_rejects()
+            .get(io_idx)
+            .is_some_and(|r| r.is_some_and(|m| m.contains("外部 I/O")));
+        assert!(
+            rejected_io,
+            "经宏体写 VFS 的段应被拒绝复用，该段拒绝理由：{:?}",
+            it.last_rejects().get(io_idx)
+        );
+    }
+
+    /// **`\let` 复制的原语别名也要过外部 I/O 闸（M5 阶段六第十三刀 / Codex review 终审 P1）**：
+    /// `\let\wri=\write` 把原语含义**复制**进新槽（`EqSlot::Primitive`，不是
+    /// `EqSlot::Alias`）——按 cs 名匹配 `EXTERNAL_IO_CS` 会漏，该段被判可复用即
+    /// **丢写**（注入缓存节点流不重放 `\immediate\write` 的 VFS 副作用）。
+    /// 同一闸按「原语值」匹配后，别名与直接调用等价被拒。
+    #[test]
+    fn let_aliased_primitive_is_not_reused() {
+        let mut doc = build_doc(20);
+        // 导言区 `\let\wri=\write`；正文段只出现 `\wri16`（别名，不是 `\write`）。
+        doc = doc.replace("\\def\\topic#1", "\\let\\wri=\\write\n\\def\\topic#1");
+        doc.push_str("\\wri16{PROBE-LET-W}\\par\n");
+        let (mut it, dvi0) = pipeline_compile(&doc);
+        assert_eq!(dvi0, full_path(&doc), "口径 3：管线全量 != 引擎全量");
+
+        let segments = it.segments().to_vec();
+        let io_idx = segments
+            .iter()
+            .position(|s| s.contains("\\wri16"))
+            .expect("段列表应含 \\wri16 段");
+        // 编辑一个普通正文段：后续段重放，`\wri16` 段有缓存但必须被外部 I/O 闸拒绝。
+        let marker: String = body(2, false).chars().take(16).collect();
+        let k = segments
+            .iter()
+            .position(|s| s.contains(&marker))
+            .expect("段列表应含正文段");
+        let new_text = format!("{}\n", body(2, true));
+        let edited = replace_segment(&doc, &segments, k, &new_text);
+        let inv = it.edit(k, &new_text).expect("增量编辑（\\let 原语别名）");
+        let mut fresh = IncrementalTypesetter::with_tfm_paginated();
+        let reference = fresh.compile(&edited).expect("参考全量编译");
+        assert_doc_eq(
+            &inv,
+            &(reference.pages, reference.fonts),
+            "\\let 原语别名段拒绝复用".to_owned(),
+        );
+        let rejected = it
+            .last_rejects()
+            .get(io_idx)
+            .is_some_and(|r| r.is_some_and(|m| m.contains("外部 I/O")));
+        assert!(
+            rejected,
+            "\\let\\wri=\\write 后的 \\wri 段应被外部 I/O 闸拒绝，该段拒绝理由：{:?}",
+            it.last_rejects().get(io_idx)
+        );
+    }
+
     /// **LaTeX `tabular`/`array` 端到端（2026-09-19 新增回归锁）**：
     /// LaTeX 的表格全部建立在 `\ialign\bgroup`（`\@preamble`）与
     /// `\endtabular` 的 `\crcr\egroup…` 之上，preamble 里的 `#` 又是
@@ -1760,4 +2163,54 @@ mod incremental_tests {
             );
         }
     }
+
+    // ---------- LaTeX 口径基准（#[ignore]，与 bench_edit_paragraph_vs_full 同规） ----------
+    /// 真 `latex.fmt` 下的编辑加速比（`#[ignore]`：手动 `--ignored --nocapture` 运行）。
+    /// 第十三刀记录值：41 段 / 2 页 → 全量 1236ms、增量 101ms（**12.2x**，复用 21/41）。
+    #[test]
+    #[ignore]
+    fn bench_latex_fmt_edit_vs_full() {
+        let Some((root, state)) = latex_assets() else {
+            return;
+        };
+        let mut src = String::from("\\documentclass{article}\n\\begin{document}\n\\section{Bench}\n");
+        for i in 0..40 {
+            src.push_str(&format!(
+                "Paragraph {i} has some ordinary body text that wraps across a line or two in the measure.\n\n"
+            ));
+        }
+        src.push_str("\\end{document}\n");
+        let t = Instant::now();
+        let mut inc = latex_inc(&root, state.clone());
+        let out = inc.compile(&src).expect("LaTeX compile");
+        let full_compile = t.elapsed();
+        let segs = inc.segments().to_vec();
+        let k = segs.iter().position(|s| s.contains("Paragraph 20 ")).unwrap();
+        let new_text = segs[k].replace("Paragraph 20 has", "Paragraph 20 now has");
+        let edited = replace_segment(&src, &segs, k, &new_text);
+        let t = Instant::now();
+        let mut fresh = latex_inc(&root, state);
+        let reference = fresh.compile(&edited).expect("full ref");
+        let full = t.elapsed();
+        let t = Instant::now();
+        let inv = inc.edit(k, &new_text).expect("incr edit");
+        let incr = t.elapsed();
+        assert_eq!(inv.pages, reference.pages, "pages differ");
+        println!(
+            "-- LaTeX 场景（{} 段 / {} 页）",
+            segs.len(),
+            out.pages.len()
+        );
+        println!(
+            "初始 compile {:.1} ms；全量 {:.1} ms；增量 {:.1} ms；加速 {:.2}x 复用 {}/{} 执行 {}",
+            full_compile.as_secs_f64() * 1e3,
+            full.as_secs_f64() * 1e3,
+            incr.as_secs_f64() * 1e3,
+            full.as_secs_f64() / incr.as_secs_f64().max(1e-9),
+            inc.stats().reused,
+            segs.len(),
+            inc.stats().executed
+        );
+    }
+
 }
