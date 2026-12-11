@@ -103,8 +103,11 @@ minted、TikZ/PGFPlots、ctex、xeCJK、babel、fontspec、unicode-math。
 
 发行范围是依赖闭包的 `tex/**` 运行树，排除 `*-dev` 开发格式，不分发外部引擎、
 原生安装程序及字体集合。既有字体资产与 `latex.fmt` 继续使用原版本；15 个既有
-l3kernel/backend 文件与本次上游不同，以 `preserved` 策略保留并同时登记两份哈希。
-其他文件为 `upstream`，与已校验容器中的内容一致。不要直接 vendor 覆盖发行树。
+l3kernel/backend 文件与本次上游不同，以 `preserved` 策略保留并同时登记两份哈希；
+`tex/latex/graphics-cfg/graphics.cfg` 是发行定制（NTex 固定 `pdftex.def`、中和
+ctexbackend 注入的 dvipdfmx，commit `fdee2cb`），同样以 `preserved` 登记
+（`source_sha256` = 上游原件、`shipped_sha256` = 发行件）。其他文件为 `upstream`，
+与已校验容器中的内容一致。不要直接 vendor 覆盖发行树。
 
 校验及恢复：
 
