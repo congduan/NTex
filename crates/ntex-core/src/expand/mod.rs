@@ -1093,11 +1093,12 @@ pub struct Expander {
     /// `\hyphenchar` 覆盖表：font_id → 断字符码（无覆盖 = 字体默认 45）。
     hyphenchars: HashMap<u32, i64>,
     /// `\delcode` 表：字符码 → 定界符码（TeX delcode；无覆盖 = 0x500000 默认）。
-    delcodes: HashMap<u32, u32>,
+    /// 第十四刀：`Rc` 写时复制共享（捕获 O(1)、比较 ptr_eq 快路径）。
+    delcodes: SharedCodes,
     /// TRIP 冲刺：`\mathcode` 表：字符码 → 数学码（TeX initex 默认：
     /// 字母（cat 11）= 0x7100+码（fam 1 数学斜体）、其余 cat 11/12 =
-    /// 0x7000+码（fam 0）、非 11/12 = 0x8000 无效）。
-    mathcodes: HashMap<u32, u32>,
+    /// 0x7000+码（fam 0）、非 11/12 = 0x8000 无效）。第十四刀同 `delcodes`。
+    mathcodes: SharedCodes,
     /// `\lccode` 表：字符码 → 小写码（TeX 默认全 0；etrip 断字测试用）。
     lccodes: [i64; 256],
     /// TRIP 冲刺：`\uccode` 表：字符码 → 大写码（TeX 默认全 0；`\uppercase` 用）。
@@ -1289,12 +1290,12 @@ impl Expander {
             fontdimens: FontDimens::new(),
             protrusions: ProtrusionCodes::new(),
             hyphenchars: HashMap::new(),
-            delcodes: HashMap::new(),
+            delcodes: SharedCodes::new(),
             // TRIP 冲刺：initex 默认 mathcode（tex.web `init_math_codes`）：
             // 字母（cat 11）→ 0x7100+码（class 7 variable, family 1 数学斜体）、
             // 其余 letter/other_char（catcode 11/12）→ 0x7000+码（class 7
             // variable, family 0），其余 → 0x8000（无效，"Missing character"）。
-            mathcodes: default_mathcodes(),
+            mathcodes: SharedCodes::from_map(default_mathcodes()),
             // tex.web INITEX 初表（default_lccodes 文档）：全零会让
             // `\lowercase` 对字母失能，latex.ltx l.10734 `\rem@pt` 即死于
             // 该惯用法（第十刀收尾新阻塞点根因）。
@@ -1387,8 +1388,8 @@ impl Expander {
             font_loads: self.font_loads.clone(),
             font_cs_names: self.font_cs_names.clone(),
             current_font: self.cur_font, // 引擎镜像（FMF382）；Typesetter::export_state 曾从 NodeBuilder 填充
-            delcodes: self.delcodes.clone(),
-            mathcodes: self.mathcodes.clone(),
+            delcodes: self.delcodes.to_map(),
+            mathcodes: self.mathcodes.to_map(),
             lccodes: self.lccodes,
             uccodes: self.uccodes,
             fontdimens: self.fontdimens.to_vec(),
@@ -1518,8 +1519,8 @@ impl Expander {
         self.cur_font = state.current_font;
         // 四张 code 表随 v21 恢复（fontmath.ltx 在 fmt 生成期的 `\mathcode`/
         // `\delcode` 赋值此前全丢——非字母字符数学分派退回 INITEX 初表）
-        self.delcodes = state.delcodes;
-        self.mathcodes = state.mathcodes;
+        self.delcodes = SharedCodes::from_map(state.delcodes);
+        self.mathcodes = SharedCodes::from_map(state.mathcodes);
         self.lccodes = state.lccodes;
         self.uccodes = state.uccodes;
         // v22：fontdimen/hyphenchar 覆盖表随快照恢复（intarray 模拟字体的
@@ -2122,6 +2123,80 @@ impl Expander {
     }
 }
 
+/// 共享码表（M5 阶段六第十四刀）：`\mathcode`/`\delcode` 覆盖表的
+/// 写时复制句柄。
+///
+/// 为什么必须共享：段边界 `StateSnapshot::capture` 每段克隆这些表，LaTeX
+/// 文档 `\mathcode` 覆盖上百项，`runtime_digest` 的逐项哈希实测 ~48µs/段
+/// （占 post 捕获约一半）——`\output` 文档每执行段都要付。迁入 [`ValueState`]
+/// 后捕获 = 引用计数 +1（O(1)），比较走 `Rc::ptr_eq` 快路径（未改写的段
+/// O(1) 判等，改写后回落到内容比较）；写入经 `Rc::make_mut`（强引用 >1 时
+/// 才真正复制表）。与第十刀 `FontDimens`/`ProtrusionCodes` 同一模式。
+///
+/// 语义：`Rc<HashMap<K, V>>` 内容相等 + 指针相等快路径；`Clone` 为 Rc 克隆
+/// （**不是**表复制）——**不要**在需要独立副本的地方用 `clone()`，要独立副本
+/// 用 [`SharedCodes::to_map`]。
+#[derive(Debug, Clone, Default)]
+pub struct SharedCodes {
+    inner: std::rc::Rc<std::collections::HashMap<u32, u32>>,
+}
+
+impl SharedCodes {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_map(map: std::collections::HashMap<u32, u32>) -> Self {
+        Self {
+            inner: std::rc::Rc::new(map),
+        }
+    }
+
+    /// 独立副本（`FmtState` 导出等需要所有权的位置）。
+    pub fn to_map(&self) -> std::collections::HashMap<u32, u32> {
+        (*self.inner).clone()
+    }
+
+    pub fn get(&self, key: &u32) -> Option<&u32> {
+        self.inner.get(key)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&u32, &u32)> {
+        self.inner.iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    /// 写时复制写入：仅当快照仍持有本表时才复制（`Rc::make_mut`）。
+    pub fn insert(&mut self, key: u32, value: u32) -> Option<u32> {
+        std::rc::Rc::make_mut(&mut self.inner).insert(key, value)
+    }
+
+    pub fn remove(&mut self, key: &u32) -> Option<u32> {
+        std::rc::Rc::make_mut(&mut self.inner).remove(key)
+    }
+
+    /// 测试用：两份句柄是否指向同一分配（CoW 捕获 = 引用计数共享的实证）。
+    #[cfg(test)]
+    pub(crate) fn shares_allocation(&self, other: &Self) -> bool {
+        std::rc::Rc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
+impl PartialEq for SharedCodes {
+    fn eq(&self, other: &Self) -> bool {
+        std::rc::Rc::ptr_eq(&self.inner, &other.inner) || self.inner == other.inner
+    }
+}
+
+impl Eq for SharedCodes {}
+
 /// 段边界的"值状态"镜像（M5 增量，plan.md §7；`incremental::snapshot` 用）。
 ///
 /// `.fmt` 快照（[`FmtState`]）覆盖宏定义/寄存器/参数主干，但**不含**若干运行时
@@ -2148,6 +2223,11 @@ pub struct ValueState {
     pub uccodes: [i64; 256],
     /// `\output` 例程 token 列表（None = 未定义）。
     pub output_toks: Option<TokenArray>,
+    /// `\mathcode` 覆盖表（第十四刀：`Rc` 写时复制，捕获 = 引用计数，比较走
+    /// `Rc::ptr_eq` 快路径——此前在 `runtime_digest` 逐项哈希 ~48µs/段）。
+    pub mathcodes: SharedCodes,
+    /// `\delcode` 覆盖表（同上）。
+    pub delcodes: SharedCodes,
     /// 已写入寄存器槽的影子表（`Registers::dirty`；未写槽恒为零值 →
     /// 只比较此表即**精确**等于整份寄存器文件，且与引擎实例无关、可跨重建比较）。
     pub registers: BTreeMap<(u8, usize), RegisterValue>,
@@ -2297,6 +2377,9 @@ impl Expander {
             lccodes: self.lccodes,
             uccodes: self.uccodes,
             output_toks: self.output_toks.clone(),
+            // Rc 化后为引用计数 +1（~ns 级）；比较走 ptr_eq 快路径（第十四刀）。
+            mathcodes: self.mathcodes.clone(),
+            delcodes: self.delcodes.clone(),
             registers: self.registers.dirty().clone(),
             font_loads: self.font_loads.clone(),
             font_names: self.font_names.clone(),
@@ -2342,11 +2425,13 @@ impl Expander {
     /// 其余运行时状态的 FNV-1a 指纹（64 位）。
     ///
     /// 覆盖 `.fmt` 快照未含、但影响后续输出的字段：`\everypar` 等 token 列表、
-    /// mathcode/delcode、parshape、e-TeX 惩罚数组、`\hyphenchar`/`\skewchar`
+    /// parshape、e-TeX 惩罚数组、`\hyphenchar`/`\skewchar`
     /// 覆盖、读写流位置、dump/数学模式标志。内部参数、lccode/uccode 表、
-    /// 字体表与数学字体族、`\fontdimen`/凸出量表由 ValueState 精确比较
+    /// mathcode/delcode 覆盖表（第十四刀）、字体表与数学字体族、
+    /// `\fontdimen`/凸出量表由 ValueState 精确比较
     /// （第十刀：fontdimens 数万条时逐项哈希 ~80µs/段，是 post 捕获剩余
-    /// 大头；小表——mathcodes/hyphenchars/skewchars 实测 ~ns 级，留指纹）。
+    /// 大头；LaTeX 文档 mathcodes 上百条时逐项哈希实测 ~48µs/段，第十四刀
+    /// 迁精确比较；hyphenchars/skewchars 实测 ~ns 级，留指纹）。
     /// **不含**诊断性状态（`last_tok`/`error_anchor`/`output_trigger_line` 等
     /// 只影响错误消息位置，不影响输出 token）。
     fn runtime_digest(&self) -> u64 {
@@ -2365,21 +2450,9 @@ impl Expander {
         ] {
             digest_toks(&mut h, toks);
         }
-        // catcode/sfcode/lccode/uccode 表、内部参数、输出例程、字体表与数学字体族
-        // 由 ValueState 精确比较。
+        // catcode/sfcode/lccode/uccode 表、内部参数、输出例程、mathcode/delcode
+        // 覆盖表（第十四刀）、字体表与数学字体族由 ValueState 精确比较。
         // 此处无需重复混入指纹。
-        digest_pairs(
-            &mut h,
-            self.mathcodes
-                .iter()
-                .map(|(k, v)| (u64::from(*k), u64::from(*v))),
-        );
-        digest_pairs(
-            &mut h,
-            self.delcodes
-                .iter()
-                .map(|(k, v)| (u64::from(*k), u64::from(*v))),
-        );
         // \fontdimen 覆盖表与凸出量表：第十刀迁入 ValueState 精确比较
         // （Rc::ptr_eq 快路径），不再逐项哈希。
         digest_pairs(

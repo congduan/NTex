@@ -438,7 +438,7 @@ Missing number 与 R17 归因表逐条吻合，全部为 TRIP 折磨构造（`\s
 | 主线：LaTeX/expl3 兼容 | ✅ 主墙已越（2026-10-02 口径刷新）；`\documentclass` 最小闭环已通；余长尾见 §0.1/§5 |
 | 输出例程战 | ✅ 刀 1–5 全落（`\outputpenalty`/box255/insert 分配/`\newinsert`/页号链） |
 | 格式预载（G 线） | ✅ G0–G3；剩 G4/G5 |
-| M5 增量计算 | 🟡 阶段一~五完成 + 阶段六刀 1–4、7–13（最新：第十三刀 `\output` 文档中性段复用 + fmt 寄存器回滚基线 + 段内断页重放，LaTeX 编辑 8x 级（release 8.1–8.7x；dev 11–12x）；见 §2 M5 阶段六注） |
+| M5 增量计算 | 🟡 阶段一~五完成 + 阶段六刀 1–4、7–14（最新：第十四刀 `\mathcode`/`\delcode` 覆盖表迁 ValueState 精确比较 + Rc 写时复制，捕获成本与表规模解耦（3000 条 566µs→6.1µs，dev）；LaTeX 编辑 8x 级（release 8.1–8.7x；dev 11–12x）；见 §2 M5 阶段六注） |
 | M9 中文 | 🟡 刀 1–6 全落（`\char` 扩位 + `\utfinputmode` + 宿主端端到端 + CJK 断点/断字/标点挤压 + 中文粗斜体）；遗留见 §5 P1 |
 | 宏包生态 | 🟡 `ntex-pkg` 解析/契约/取料①② + `--auto-pkg` 引擎接线；13 包 CI 回归 **13/13**（基线 [docs/pkg-regression-baseline.md](docs/pkg-regression-baseline.md)） |
 | M2 字节码 | 🟡 双轨等价全绿；吞吐 **1.01x**，≥2x 结构性不可达 → 转 M7 `.fmt` v2 |
@@ -847,6 +847,26 @@ core 1 把 `registers_restore_dirty_falls_back_to_import_baseline`。
 `\input` VFS 注入 / marks 语义仍保守闸；`SegmentEngine` 内联旧中性判据待独立小刀。见
 [战报](docs/archive/m5-stage6-blade13-output-routine-reuse-2026-12-11.md)。
 
+**阶段六第十四刀 ✅（2026-12-12，`\mathcode`/`\delcode` 覆盖表迁 ValueState 精确比较 +
+Rc 写时复制）**：两表此前每执行段付两条全量路径——`runtime_digest()` 逐项哈希
+（LaTeX 文档 `fontmath.ltx` 给每个数学符号赋 `\mathcode`，上百条时实测 ~48µs/段）
++ `ValueExtras` 整表 `HashMap` 克隆（还原真值）。新增 `SharedCodes`
+（`Rc<HashMap<u32,u32>>`：`Clone` = 引用计数、写经 `Rc::make_mut`、`PartialEq` =
+`ptr_eq || 内容比较`）并迁入 `ValueState`；`runtime_digest` 摘两表、`ValueExtras`
+删两字段，还原改经 `cp.value`（Rc 共享，写侧自动分离）。`.fmt`（`FmtState`）保持
+owned 拷贝（`to_map`/`from_map`），格式与 VERSION 未动。**量化（dev，`capture_checkpoint`
+×500 取均值，基线 = `a19cda1` worktree 同探针）**：空表 51.48→**6.27µs**、
+3000 条 `\mathcode` 566.12→**6.14µs**（成本与表规模解耦，90×）；41 段真 `latex.fmt`
+edit-vs-full 基准 110.7ms vs 基线 111.3ms（噪声内无回退，复用 21/41 不变）——
+收益形态是「捕获不随表增长」，不是该场景加速比提升。回归锁
+`mathcodes_delcodes_compared_exactly_outside_runtime_digest`（指纹不变 + 比较面必变 +
+ptr_eq 共享 + 写后快照隔离 + 内容判等五段；review 后补 delcodes 隔离锁 +
+检查点重复还原锁，falsification 实测两锁去修复即红）。门禁：core **628** + layout **371** 全绿 /
+clippy 0 / fmt 通过 / trip 177B + tripos 750B/12 页（MD5 `92100387…` 逐字节一致）/
+宏包 13/13。起点为 cron 前轮半成品 WIP，主控接管补齐 `ValueState` 字段/还原路径/
+digest 摘除并补锁。见
+[战报](docs/archive/m5-stage6-blade14-mathcodes-cow-2026-12-12.md)。
+
 **阶段六待办**（= M5 全部剩余项）：
 
 1. ~~检查点捕获增量维护~~ → 首刀已落（InsertRegs CoW，加速比 4.3x/1.1x →
@@ -856,8 +876,8 @@ core 1 把 `registers_restore_dirty_falls_back_to_import_baseline`。
    → 第七刀已落（Rc CoW，post 45.1→42.1µs）；~~runtime_digest params/lcc/ucc
    Debug 串与表循环~~ → 第八刀已落（迁精确比较，基准 A 5.8x）；~~font_loads
    Debug 串/name 表/math_fonts~~ → 第九刀已落（迁精确比较）。**余项**：
-   digest 剩余成分（五 HashMap 逐项哈希 / parshape / penalty_arrays / 流状态——
-   fontdimens 大表 clone 换哈希可能反亏，建议脏标记或 CoW+ptr_eq 路线），
+   digest 剩余成分（hyphenchars/skewchars 小表逐项哈希实测 ~ns 级、parshape /
+   penalty_arrays / 流状态——mathcodes/delcodes 已由第十四刀迁出），
    与 record_post 恒真捕获；
 2. **副作用边界** —— ~~`\output` 例程回放~~ → 第十三刀已落（中性同步段可复用，注入后按
    全量语义执行例程；LaTeX 编辑 11.96x，浮动区间 11.6–12.3x）；`\write` 流内容 / `\input` VFS 注入 /

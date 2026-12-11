@@ -83,8 +83,6 @@ pub(crate) struct ValueExtras {
     pub(crate) pdf_pages_attr: Vec<Token>,
     pub(crate) lccodes: [i64; 256],
     pub(crate) uccodes: [i64; 256],
-    pub(crate) mathcodes: HashMap<u32, u32>,
-    pub(crate) delcodes: HashMap<u32, u32>,
     /// `\fontdimen` 覆盖表（第十刀 Rc 化：clone = 引用计数，restore 共享）。
     pub(crate) fontdimens: FontDimens,
     /// 刀H：\rpcode/\lpcode 凸出量表（赋值恒全局，与 fontdimens 同族）。
@@ -236,8 +234,6 @@ impl Expander {
                 pdf_pages_attr: self.pdf_pages_attr_toks.clone(),
                 lccodes: self.lccodes,
                 uccodes: self.uccodes,
-                mathcodes: self.mathcodes.clone(),
-                delcodes: self.delcodes.clone(),
                 fontdimens: self.fontdimens.clone(),
                 protrusions: self.protrusions.clone(),
                 hyphenchars: self.hyphenchars.clone(),
@@ -321,8 +317,10 @@ impl Expander {
         self.pdf_pages_attr_toks = x.pdf_pages_attr.clone();
         self.lccodes = x.lccodes;
         self.uccodes = x.uccodes;
-        self.mathcodes = x.mathcodes.clone();
-        self.delcodes = x.delcodes.clone();
+        // mathcode/delcode 覆盖表（第十四刀迁入 ValueState）：克隆 = 引用计数共享，
+        // 下次写经 `Rc::make_mut` 自动分离。
+        self.mathcodes = cp.value.mathcodes.clone();
+        self.delcodes = cp.value.delcodes.clone();
         self.fontdimens.replace_from(&x.fontdimens);
         self.protrusions.replace_from(&x.protrusions);
         self.hyphenchars = x.hyphenchars.clone();

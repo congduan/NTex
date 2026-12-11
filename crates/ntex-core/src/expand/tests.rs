@@ -74,6 +74,130 @@ mod tests {
         assert_eq!(f.value_state().fontdimens, g.value_state().fontdimens);
     }
 
+    /// 第十四刀迁移锁：`\mathcode`/`\delcode` 覆盖表迁入 `ValueState` 精确比较
+    /// ——写入**不进指纹**（`runtime_digest` 不变，削掉逐项哈希 ~48µs/段），
+    /// 但必被 `value_state` 精确比较看到（漏了即缓存错复用 = 正确性洞）。
+    /// 另钉 CoW 语义：段边界捕获 = 引用计数共享（ptr_eq），写入经
+    /// `Rc::make_mut` 隔离既有快照。
+    #[test]
+    fn mathcodes_delcodes_compared_exactly_outside_runtime_digest() {
+        let mut e = Expander::new();
+        let digest0 = e.runtime_digest();
+        let before = e.value_state();
+
+        // \mathcode 写入：指纹不变，精确比较面必变。
+        let _ = e.run_source("\\mathcode`x=1234");
+        assert_eq!(
+            e.runtime_digest(),
+            digest0,
+            "mathcodes 已迁出指纹（第十四刀）——退回逐项哈希即性能回退"
+        );
+        let after_mc = e.value_state();
+        assert_ne!(after_mc, before, "mathcodes 必须留在比较面");
+        assert_eq!(after_mc.mathcodes.get(&u32::from('x')), Some(&1234));
+
+        // \delcode 写入：同理（两张表同一迁移面，分别防回退）。
+        let _ = e.run_source("\\delcode`y=4321");
+        assert_eq!(
+            e.runtime_digest(),
+            digest0,
+            "delcodes 已迁出指纹（第十四刀）"
+        );
+        let after_dc = e.value_state();
+        assert_ne!(after_dc, after_mc, "delcodes 必须留在比较面");
+        assert_eq!(after_dc.delcodes.get(&u32::from('y')), Some(&4321));
+
+        // 捕获 = 引用计数共享：快照与活引擎指向同一张表（O(1) 捕获）。
+        let snap = e.value_state();
+        assert!(
+            snap.mathcodes.shares_allocation(&after_dc.mathcodes),
+            "捕获必须共享 mathcodes 分配（Rc::clone 而非深拷贝）"
+        );
+
+        // 写入走 Rc::make_mut：既有快照内容不被后续写改到（fork 隔离）。
+        let _ = e.run_source("\\mathcode`x=2222");
+        assert_eq!(
+            snap.mathcodes.get(&u32::from('x')),
+            Some(&1234),
+            "写后快照必须保旧值（CoW 隔离）"
+        );
+        assert_eq!(e.mathcodes.get(&u32::from('x')), Some(&2222));
+
+        // 深比较兜底：内容等价的两份独立分配仍判等（ptr_eq 只是快路径）。
+        let mut f = Expander::new();
+        let _ = f.run_source("\\mathcode`x=1234");
+        let mut g = Expander::new();
+        let _ = g.run_source("\\mathcode`x=1234");
+        assert_eq!(f.value_state().mathcodes, g.value_state().mathcodes);
+        assert_eq!(f.value_state().delcodes, g.value_state().delcodes);
+    }
+
+    /// 第十四刀 review 补锁（非阻塞建议）：`\delcode` 与 `\mathcode` 同表同语义
+    /// ——共享/写后隔离不能只测 mathcodes，否则 delcodes 的 `make_mut` 缺失
+    /// （例如误写成裸 `insert` 共享表）不会被抓到。
+    #[test]
+    fn delcodes_share_and_isolate_on_write_like_mathcodes() {
+        let mut e = Expander::new();
+        let _ = e.run_source("\\delcode`|=111");
+        let snap = e.value_state();
+        assert!(
+            snap.delcodes.shares_allocation(&e.value_state().delcodes),
+            "捕获必须共享 delcodes 分配（Rc::clone 而非深拷贝）"
+        );
+        let _ = e.run_source("\\delcode`|=222");
+        assert_eq!(
+            snap.delcodes.get(&u32::from('|')),
+            Some(&111),
+            "写后快照必须保旧 delcode（CoW 隔离）"
+        );
+        assert_eq!(e.delcodes.get(&u32::from('|')), Some(&222));
+    }
+
+    /// 第十四刀 review 补锁（非阻塞建议）：检查点**可重复还原**——同一
+    /// `EngineCheckpoint` 还原两次、中间经活引擎写入（触发 `make_mut` 分离）
+    /// 后再还原，仍必须回到捕获值。还原若归还了会被后续写污染的共享表，
+    /// 这里必红。
+    #[test]
+    fn checkpoint_repeated_restore_keeps_mathcode_snapshot() {
+        let mut e = Expander::new();
+        let _ = e.run_source("\\mathcode`x=1234 \\delcode`y=4321");
+        let cp = e.capture_checkpoint();
+        // 第一次还原后改写（make_mut 应分离，cp 不受影响）。
+        e.restore_checkpoint(&cp);
+        let _ = e.run_source("\\mathcode`x=9999 \\delcode`y=8888");
+        // 第二次还原必须回到捕获值。
+        e.restore_checkpoint(&cp);
+        assert_eq!(e.mathcodes.get(&u32::from('x')), Some(&1234));
+        assert_eq!(e.delcodes.get(&u32::from('y')), Some(&4321));
+        // 再次改写 + 第三次还原：cp 始终是权威旧值（未被前几次写污染）。
+        let _ = e.run_source("\\mathcode`x=1");
+        e.restore_checkpoint(&cp);
+        assert_eq!(e.mathcodes.get(&u32::from('x')), Some(&1234));
+    }
+
+    /// 第十四刀量化探针（`#[ignore]`，手工跑）：`capture_checkpoint` 的段成本
+    /// 是否与 `\mathcode` 表规模无关（迁出指纹前，每段要对全表逐项哈希）。
+    /// `cargo test -p ntex-core --lib bench_capture_with_large_mathcodes -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_capture_with_large_mathcodes() {
+        let time_capture = |entries: u32| -> f64 {
+            let mut e = Expander::new();
+            for c in 0..entries {
+                e.mathcodes.insert(0x4E00 + c, 0x7100 + c % 16);
+            }
+            let n = 500;
+            let t = std::time::Instant::now();
+            for _ in 0..n {
+                std::hint::black_box(e.capture_checkpoint());
+            }
+            t.elapsed().as_secs_f64() * 1e6 / f64::from(n)
+        };
+        let empty = time_capture(0);
+        let large = time_capture(3000);
+        println!("capture µs: 空表 {empty:.2} / 3000 条 mathcodes {large:.2}");
+    }
+
     /// 运行源码（**双轨等价**）：字节码与解释器轨道各跑一次并断言输出一致，
     /// 返回字节码轨道结果。全部用例自动覆盖 M2 双轨验证。
     fn expand(src: &str) -> Result<String> {
