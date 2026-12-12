@@ -2392,6 +2392,20 @@ impl Expander {
         }
     }
 
+    /// `run_pending_output()` 在**无待执行页面**时仍会做的收尾 housekeeping
+    /// 状态位（tex.web ship_out 语义：消费 ship_out 旗标、可能清 `\deadcycles`、
+    /// 把 `output_prev_count` 复位为 `usize::MAX`）。返回 `(\deadcycles,
+    /// output_prev_count)`。
+    ///
+    /// 用途（M5 阶段六第十五刀）：增量层要判断「注入缓存节点流后调用
+    /// `run_pending_output()` 是否真的改动了 expander 状态」。该方法的无页
+    /// 早退路径只写这两项 + sink 侧旗标，**不写任何 eqtb 槽**——一对廉价标量
+    /// 比对即可证明 expander 状态未变（值状态其余成分与输出可见控制态都不会动），
+    /// 不必付一次全量状态扫描。
+    pub fn output_housekeeping_state(&self) -> (i64, usize) {
+        (self.params.misc[DEAD_CYCLES_IDX], self.output_prev_count)
+    }
+
     /// 段边界是否干净：输入栈空、无未闭合组/条件/数学/对齐模板、无悬挂前缀。
     ///
     /// 不干净 = 有构造跨越段边界（未闭合 `{`、未闭合 `\if`、悬空 `$`、未写完的

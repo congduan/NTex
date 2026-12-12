@@ -438,7 +438,7 @@ Missing number 与 R17 归因表逐条吻合，全部为 TRIP 折磨构造（`\s
 | 主线：LaTeX/expl3 兼容 | ✅ 主墙已越（2026-10-02 口径刷新）；`\documentclass` 最小闭环已通；余长尾见 §0.1/§5 |
 | 输出例程战 | ✅ 刀 1–5 全落（`\outputpenalty`/box255/insert 分配/`\newinsert`/页号链） |
 | 格式预载（G 线） | ✅ G0–G3；剩 G4/G5 |
-| M5 增量计算 | 🟡 阶段一~五完成 + 阶段六刀 1–4、7–14（最新：第十四刀 `\mathcode`/`\delcode` 覆盖表迁 ValueState 精确比较 + Rc 写时复制，捕获成本与表规模解耦（3000 条 566µs→6.1µs，dev）；LaTeX 编辑 8x 级（release 8.1–8.7x；dev 11–12x）；见 §2 M5 阶段六注） |
+| M5 增量计算 | 🟡 阶段一~五完成 + 阶段六刀 1–4、7–15（最新：第十五刀 复用段链偏差按 Rc 身份重锚（修跨代缓存接缝）+ 无点火段免全量扫描（delta 捕获 24→3 次/编辑，dev 省 12–21%）；第十四刀 `\mathcode`/`\delcode` 覆盖表迁 ValueState 精确比较 + Rc 写时复制；LaTeX 编辑 8x 级（release 8.1–8.7x；dev 11–12x）；见 §2 M5 阶段六注） |
 | M9 中文 | 🟡 刀 1–6 全落（`\char` 扩位 + `\utfinputmode` + 宿主端端到端 + CJK 断点/断字/标点挤压 + 中文粗斜体）；遗留见 §5 P1 |
 | 宏包生态 | 🟡 `ntex-pkg` 解析/契约/取料①② + `--auto-pkg` 引擎接线；13 包 CI 回归 **13/13**（基线 [docs/pkg-regression-baseline.md](docs/pkg-regression-baseline.md)） |
 | M2 字节码 | 🟡 双轨等价全绿；吞吐 **1.01x**，≥2x 结构性不可达 → 转 M7 `.fmt` v2 |
@@ -866,6 +866,26 @@ clippy 0 / fmt 通过 / trip 177B + tripos 750B/12 页（MD5 `92100387…` 逐�
 宏包 13/13。起点为 cron 前轮半成品 WIP，主控接管补齐 `ValueState` 字段/还原路径/
 digest 摘除并补锁。见
 [战报](docs/archive/m5-stage6-blade14-mathcodes-cow-2026-12-12.md)。
+
+**阶段六第十五刀 ✅（2026-12-12，复用段链偏差按 Rc 身份重锚 + 无点火段免全量扫描）**：
+`\output` 文档（`OutputSynced`）每复用一段此前无条件付一次 `ChainDelta::capture`
+全量状态扫描（41 段 LaTeX 实测 ~0.94ms/次 × 21 复用段）——注入只动 builder 不动
+expander，例程未点火时是纯开销。现按「无待执行页 + `\deadcycles`/`output_prev_count`
+未变」（新增 `Expander::output_housekeeping_state()`）跳过重扫，变化时照旧全扫。
+同时收口两轮 review 的 **P0 代际接缝**：`ChainDelta` 参照改为按 `Rc::ptr_eq` 与段
+`record_exp` 身份绑定（`delta_ref` 身份链），跨轮缓存刷新的「前段已更新、本段仍旧值」
+接缝处按段 `record_exp` 重锚（`stats.delta_realigns`）；回滚点 expand 半边改
+`exp_hint = prev_post`（`Some` 恒等于活状态），删掉无条件共享旧 `record_post` 的写法
+——否则下轮 edit 回滚即丢重放链上的宏改动。**量化（dev，同机反事实对照）**：强制每段
+捕获 115.9ms/24 次捕获 vs 本刀 91.4–102.1ms/3 次捕获（chain delta 22.45ms→2.9ms，
+每次编辑省 14–24ms ≈ 12–21%）。回归锁：代际接缝④段**逐步**与全新实例全量对拍 +
+`delta_realigns > 0`、无点火段 `delta_captures <= 6`、测试内 `incr_strict_link` oracle
+（参照漂移即红）。falsification 两向亲跑（`exp_hint` 回退 → ④红；关身份重锚 → oracle
+段 3 红）。门禁：core **628** + layout **371** 全绿 / clippy 0 / fmt 干净 / trip 177B +
+tripos 750B/12 页（SHA-256 `574045fb…` 与基线逐字节一致）/ 宏包 13/13。review：review15/16
+（Codex）P0 均已修；本轮 Claude 429 + Codex 余额尽，登记不可用，改派 CodeBuddy 只读
+第三轮 + 主控独立复测为提交依据。见
+[战报](docs/archive/m5-stage6-blade15-chain-delta-realign-2026-12-12.md)。
 
 **阶段六待办**（= M5 全部剩余项）：
 

@@ -121,6 +121,20 @@ fn incr_phase_reset() {
     INCR_PROFILE_ENABLED.with(|enabled| enabled.set(true));
 }
 
+// 仅测试：逐段全量复核链偏差的锚定关系（M5 阶段六第十五刀 review P0 的
+// 可执行证明）。开启后每个复用/执行判定前，对段 `record_exp` 重算一份
+// `ChainDelta` 并与携带的 `delta` 逐维度比较——捕获参照一旦漂到别的代际，
+// 这里立即红。代价是每段一次全量扫描，生产与常规测试恒关。
+#[cfg(test)]
+thread_local! {
+    static INCR_STRICT_LINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn incr_strict_link(on: bool) {
+    INCR_STRICT_LINK.with(|c| c.set(on));
+}
+
 #[cfg(test)]
 fn incr_phase_report() {
     INCR_PROFILE_ENABLED.with(|enabled| enabled.set(false));
@@ -389,13 +403,18 @@ struct DocBoundary {
 
 /// 回滚点：expand 半边 + 排版半边整份克隆。
 ///
-/// `exp` 走 `Rc` 共享（M5 阶段六第三刀）：段边界处的 expand 状态在"执行段
-/// 刚录完"与"同步态复用"两条路径上都**恰好等于**该段缓存的 `record_post`
-/// （非中性段已 `restore_to(post)` 整体推进；中性段按 `state_neutral` 口径
-/// 含控制态，与 post 输出等价），此时回滚点与段缓存共用同一份快照（克隆 =
-/// 引用计数），省掉每 8 段一次的整份 checkpoint 捕获（32768 槽，实测
-/// ~180µs/次，占 edit 的 ~11%）。只有依赖判定（偏差态）复用这条路径的状态与
-/// 缓存 post 不同，才真捕获。
+/// `exp` 走 `Rc` 共享（M5 阶段六第三刀起）：段边界处的活 expand 状态在
+/// "执行段刚录完"时**恰好等于**该段 `record_post`；同步态复用 / 依赖判定
+/// 复用的段不执行，活状态保持入口值。调用方统一用 `prev_post`（循环不变量：
+/// `Some` ⇒ 该快照恒等于活状态，见 [`IncrementalTypesetter::edit`]）作
+/// `exp_hint`，命中即共享（克隆 = 引用计数），省掉每 8 段一次的整份
+/// checkpoint 捕获（32768 槽，实测 ~180µs/次，占 edit 的 ~11%）；`None` 才
+/// 真捕获。
+///
+/// **不能**拿 `cache[j].record_post` 当活状态提示：空链偏差只证明活状态等于
+/// 重放链上**更早的参照**，不证明等于本段录制时的 post——跨轮缓存刷新会让
+/// "前段已更新、本段仍旧值"的代际接缝出现（M5 阶段六第十五刀，review P0）。
+/// 旧快照进回滚点后，下一轮 `edit` 回滚即丢掉重放链上的宏改动。
 #[derive(Debug, Clone)]
 struct RollbackPoint {
     exp: std::rc::Rc<StateSnapshot>,
@@ -481,6 +500,13 @@ pub struct IncrementalStats {
     /// 段内 `\output` 点火导致回退执行路径的次数（输出例程路径，正常为 0；
     /// 非 0 说明有段的断点被编辑推进到复用段内部，该段改走全量执行）。
     pub restarts: usize,
+    /// 最近一次 `compile`/`edit` 里 `ChainDelta::capture` 的全量状态扫描次数
+    /// （诊断用：这是编辑成本的大头之一，任何"已知无写入"的路径不应付费）。
+    pub delta_captures: usize,
+    /// 其中因跨代接缝（参照快照与段 `record_exp` 非同一份 `Rc`）触发的
+    /// 重算次数（M5 阶段六第十五刀）：同一轮录制的相邻段链内应为 0，非 0 只
+    /// 出现在缓存代际交界——过高的值说明缓存刷新粒度退化，值得诊断。
+    pub delta_realigns: usize,
 }
 
 /// 端到端增量编译结果：已 shipout 页面 + 字体表快照（DVI 输入）。
@@ -865,9 +891,18 @@ impl IncrementalTypesetter {
         //    全量状态扫描由此免掉，各缓存段只查"偏差集 ∩ 依赖"。
         //    参照取该段**旧** post（覆盖缓存前取）：它与下一段旧 `record_exp`
         //    同源（段背靠背执行，两快照同状态），正是下一段缓存成立的准绳。
-        let mut delta = self.cache[start]
-            .as_ref()
-            .map(|c| ChainDelta::capture(&self.expander, &c.record_exp));
+        //    偏差只在**参照快照与段 `record_exp` 同一份（`Rc` 身份）时**成立：
+        //    跨轮缓存刷新会造出「前段已刷新、本段仍旧值」的代际接缝，参照状态
+        //    与段录制段前状态分叉即偏差少报（该段被误判同步态 → 注入旧代节点流
+        //    / 整体还原旧 post 冲掉活改动）。`delta_ref` 记录捕获参照，循环顶部
+        //    按身份校验、不符即对段 `record_exp` 重算一次（M5 阶段六第十五刀，
+        //    review P0）。同轮相邻段录制的 `record_exp` 与上一段 `record_post`
+        //    共享 `Rc`，链内身份恒等 → 热路径零额外扫描。
+        let mut delta_ref: Option<std::rc::Rc<StateSnapshot>> =
+            self.cache[start].as_ref().map(|c| std::rc::Rc::clone(&c.record_exp));
+        let mut delta = delta_ref
+            .clone()
+            .map(|re| incr_timed!(8, self.chain_delta(&re)));
         // 活状态的共享快照（"下一执行段的 pre"）：段背靠背执行 ⇒ 上一执行段的
         // `record_post` 就是本段的段前状态，直接 `Rc` 共享，免一次整份捕获
         // （M5 阶段六第五刀）。入口不给 hint——回滚后活状态虽等于回滚点快照，
@@ -875,6 +910,40 @@ impl IncrementalTypesetter {
         // 一次，正确性优先）。
         let mut prev_post: Option<std::rc::Rc<StateSnapshot>> = None;
         for j in start..n {
+            // 参照对齐（review P0）：偏差只在参照快照与该段**录制段前**快照为
+            // 同一份（`Rc` 身份）时成立。跨轮缓存刷新会造出代际接缝——前段已刷
+            // 新（新宏值）、本段仍旧代时，沿用入口偏差会把偏差集锚在错误参照上
+            // （少报 → 本段被误判同步态 → 注入旧代节点流 / 整体还原旧 post 冲掉
+            // 重放链上的改动）。身份不符即按段 `record_exp` 重算一次；同轮相邻段
+            // 的 `record_exp` 与上一段 `record_post` 共享 `Rc`，链内零额外扫描。
+            let stale_ref = match (delta_ref.as_ref(), self.cache[j].as_ref()) {
+                (Some(r), Some(c)) => !std::rc::Rc::ptr_eq(r, &c.record_exp),
+                _ => false,
+            };
+            if stale_ref {
+                let reference = self.cache[j]
+                    .as_ref()
+                    .expect("上方已判 Some")
+                    .record_exp
+                    .clone();
+                self.stats.delta_realigns += 1;
+                delta = Some(incr_timed!(8, self.chain_delta(&reference)));
+                delta_ref = Some(reference);
+            }
+            // 仅测试：复核「携带的 delta == 对本段录制段前快照的实差」（review
+            // P0 前提）。上一步已按 `record_exp` 对齐或身份相符，这里逐维度全量
+            // 对拍；参照漂移即红（见 `incr_strict_link`）。
+            #[cfg(test)]
+            if INCR_STRICT_LINK.with(|c| c.get()) {
+                if let (Some(d), Some(c)) = (delta.as_ref(), self.cache[j].as_ref()) {
+                    let recheck = ChainDelta::capture(&self.expander, &c.record_exp);
+                    assert_eq!(
+                        (d.value_differs, d.control_differs, &d.slots),
+                        (recheck.value_differs, recheck.control_differs, &recheck.slots),
+                        "链偏差参照漂移：段 {j} 携带偏差与 record_exp 实差不等"
+                    );
+                }
+            }
             // 判定：被编辑段 / 无缓存 → 必算；定义了 `\output` 的文档只有
             // 值状态与排版副作用**双中性**的段可复用（注入后执行例程，见下）；
             // 其余按复用判定。
@@ -925,9 +994,15 @@ impl IncrementalTypesetter {
                         && self.cache[j].as_ref().is_some_and(|c| c.state_neutral)
                         && delta.is_some())
                     {
-                        delta = reference.as_ref().map(|r| {
-                            incr_timed!(8, ChainDelta::capture(&self.expander, r))
-                        });
+                        delta = reference
+                            .as_ref()
+                            .map(|r| incr_timed!(8, self.chain_delta(r)));
+                        delta_ref = reference;
+                    } else {
+                        // 双中性：偏离量不变，但参照推进到该段**旧** `record_post`
+                        // ——与旧 `record_exp` 状态一致（旧中性），旧链相邻段的
+                        // `record_exp` 与它共享 `Rc`（参照身份链得以续上）。
+                        delta_ref = reference;
                     }
                     continue;
                 }
@@ -1001,10 +1076,14 @@ impl IncrementalTypesetter {
                     && self.cache[j].as_ref().is_some_and(|c| c.state_neutral)
                     && delta.is_some())
                 {
-                    delta = reference.as_ref().map(|r| {
-                        incr_timed!(8, ChainDelta::capture(&self.expander, r))
-                    });
+                    delta = reference
+                        .as_ref()
+                        .map(|r| incr_timed!(8, self.chain_delta(r)));
                 }
+                // 参照与 `delta` 同源：重算时即捕获参照；双中性沿用旧偏差时
+                // 旧 `record_post` 与旧 `record_exp` 同状态（中性），参照身份
+                // 链续上（`None` 则两者同置空）。
+                delta_ref = reference;
                 continue;
             }
             if verdict == ReuseVerdict::OutputSynced {
@@ -1012,25 +1091,59 @@ impl IncrementalTypesetter {
                 // 执行输出例程——`\output` 改动的页号链/寄存器是这一轮的**新**
                 // 事实，不能回写录制时的旧 post。链偏差按与旧 post 的实差重建：
                 // 例程未改状态则仍为空（后续段照常同步复用），改了就收紧后续闸。
+                //
+                // 但**例程没点火且 housekeeping 未改状态时不得重扫**：注入只动
+                // builder、不动 expander；`run_pending_output()` 在无待执行页时
+                // 只剩 tex.web 收尾 housekeeping（消费 ship_out 旗标、可能清
+                // `\deadcycles`、复位 `output_prev_count`），这两项不在 eqtb 槽里，
+                // 用一对廉价标量即可证明 expander 状态未变（~ns 级）。此前每段
+                // 付一次全量扫描（41 段文档实测 ~0.9ms/次，占增量编辑 ~19%），
+                // 是纯开销。
+                //
+                // 判「点火」不能只看 `pending_pages` 为空（review P1）：
+                // housekeeping 也可能改 `\deadcycles`/`output_prev_count`，改了
+                // 就照例程点火同路重扫。
+                let pending_before = !sink_builder(&mut self.expander)
+                    .page_state
+                    .pending_pages
+                    .is_empty();
+                let house_before = self.expander.output_housekeeping_state();
                 if let Err(e) = self.expander.run_pending_output() {
                     self.invalidate_rollback_after(j);
                     return Err(e);
                 }
+                let house_changed =
+                    self.expander.output_housekeeping_state() != house_before;
                 let post = self.cache[j]
                     .as_ref()
                     .expect("已判可复用")
                     .record_post
                     .clone();
-                let d = incr_timed!(8, ChainDelta::capture(&self.expander, &post));
-                if d.is_empty() {
-                    // 活状态 == 旧 post：下一执行段的 pre 直接共享该快照。
-                    prev_post = Some(post);
-                } else {
-                    // 例程按本轮内容改过状态：活状态没有对应快照，下一执行段
-                    // 只能自行捕获（陈旧 hint 会把错的 pre 写进缓存）。
-                    prev_post = None;
+                if pending_before || house_changed {
+                    let d = incr_timed!(8, self.chain_delta(&post));
+                    if d.is_empty() {
+                        // 活状态 == 旧 post：下一执行段的 pre 直接共享该快照。
+                        prev_post = Some(std::rc::Rc::clone(&post));
+                    } else {
+                        // 例程按本轮内容改过状态：活状态没有对应快照，下一执行段
+                        // 只能自行捕获（陈旧 hint 会把错的 pre 写进缓存）。
+                        prev_post = None;
+                    }
+                    delta = Some(d);
                 }
-                delta = Some(d);
+                // else：例程与 housekeeping 都没动 expander——`delta` 与
+                // `prev_post` 都保持入口值。**不能**把旧 `post` 顶给 `prev_post`
+                // （review P0）：入口 `delta` 的参照是重放链上更早的录制快照，
+                // 空偏差只证明活状态等于**该参照**，不证明等于本段的旧
+                // `record_post`——跨轮缓存刷新的"前段已更新、本段仍旧值"代际
+                // 接缝会让两者分叉（`state_neutral` 只覆盖段内 pre/post，不覆盖
+                // 相邻段之间）。`prev_post` 若为 `Some`，其快照恒等于活状态
+                // （只有执行段/整体还原会改它），继续沿用即可。
+                //
+                // 参照则可推进：本段判定已闸 `state_neutral` ⟹ `record_post` 与
+                // `record_exp` 状态一致，而入口参照与 `record_exp` 身份相同
+                // （循环顶部校验）⟹ 空/非空偏差在 `record_post` 上同样成立。
+                delta_ref = Some(post);
             }
             if verdict == ReuseVerdict::Synced {
                 // 同步态：活状态与录制时段前状态精确一致 → 执行必然复现，推进
@@ -1064,6 +1177,16 @@ impl IncrementalTypesetter {
                     control_differs: false,
                 });
             }
+            // 参照推进（Synced 与偏差复用共用）：Synced 非中性段已整体还原成
+            // post，偏差复用则判定已闸 `state_neutral`——两种情形下本段旧
+            // `record_post` 都与活状态/入口参照状态一致。推进过去让下一段顶部
+            // 的身份校验命中（旧链相邻段的 `record_exp` 与它共享 `Rc`），
+            // 跨代接缝则由身份不符触发重算。
+            if delta.is_some() {
+                if let Some(c) = self.cache[j].as_ref() {
+                    delta_ref = Some(std::rc::Rc::clone(&c.record_post));
+                }
+            }
             // 偏差路径（依赖判定通过）：段状态中性（判定已闸）→ 执行本不改
             // expand 状态，活状态即该段执行后的正确状态，**链偏差不变**；
             // **不能**还原旧 post——会把偏差槽（被改宏体）的新值冲掉。
@@ -1076,13 +1199,16 @@ impl IncrementalTypesetter {
             // 该快照；偏差路径（依赖判定通过）执行本不改状态，活状态 == 上一执行
             // 段的 `record_post`（`prev_post`），同样直接共享。两者都免一次整份
             // 捕获（M5 阶段六第五刀）。
-            let exp_hint = if verdict == ReuseVerdict::Synced {
-                Some(std::rc::Rc::clone(
-                    &self.cache[j].as_ref().expect("已判可复用").record_post,
-                ))
-            } else {
-                prev_post.clone()
-            };
+            // 回滚点的 expand 半边必须是**活状态**快照：`prev_post` 若为
+            // `Some`，其快照恒等于活状态（只有执行段/整体还原会改它——非中性
+            // 段已在上面整体还原并把它推进成 `record_post`，中性段活状态未变）；
+            // 为 `None` 时宁可真捕获一次。**不能**无条件共享
+            // `cache[j].record_post`（review P0 同款缺口的既有形态）：空偏差
+            // 只证明活状态等于重放链上更早的参照，不证明等于本段录制时的 post
+            // ——跨轮缓存刷新会让"前段已更新、本段仍旧值"的代际接缝出现，
+            // 中性段不还原时两者分叉，回滚点带旧状态 = 后续 `edit` 回滚丢掉
+            // 重放链上的宏改动。
+            let exp_hint = prev_post.clone();
             self.capture_boundary(j + 1, false, exp_hint);
             self.stats.reused += 1;
         }
@@ -1129,6 +1255,14 @@ impl IncrementalTypesetter {
     /// 判定体在 [`NodeBuilder::is_shaped`]（M6 投机段共用同一事实源）。
     fn builder_shaped(&mut self) -> bool {
         sink_builder(&mut self.expander).is_shaped()
+    }
+
+    /// 链偏差捕获（`ChainDelta::capture` 的唯一入口）：顺带累计诊断计数
+    /// [`IncrementalStats::delta_captures`]——全量状态扫描是编辑成本的大头，
+    /// 任何"已知无写入"的路径都不应经这里付费（见 `OutputSynced` 无点火分支）。
+    fn chain_delta(&mut self, reference: &std::rc::Rc<StateSnapshot>) -> ChainDelta {
+        self.stats.delta_captures += 1;
+        ChainDelta::capture(&self.expander, reference)
     }
 
     /// 段 `j` 的缓存复用判定（`Err(原因)` = 不可复用，须照常执行）。

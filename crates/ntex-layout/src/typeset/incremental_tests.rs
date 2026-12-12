@@ -690,6 +690,10 @@ mod incremental_tests {
     /// 文档退回旧宏输出（阶段四回归锁定）。
     #[test]
     fn macro_edit_then_edit_reused_segment_matches_full() {
+        // 逐段复核链偏差锚定（review P0）：本用例横跨多代缓存，是接缝最密的
+        // 场景——开启后每个判定前都会全量对拍「携带偏差 == 对本段 record_exp
+        // 的实差」，参照漂移立即红。
+        super::incr_strict_link(true);
         let doc = build_macro_doc(24);
         let (mut it, dvi0) = pipeline_compile(&doc);
         assert_eq!(dvi0, full_path(&doc), "口径 3：管线全量 != 引擎全量");
@@ -718,8 +722,55 @@ mod incremental_tests {
         );
         // ③ 还原宏体：应回到"基线 + ② 的正文编辑"
         let out3 = it.edit(0, &preamble).expect("还原宏体段");
-        let doc3 = replace_segments(&doc, &segments, &[(0, preamble.clone()), (k, new_text)]);
+        let doc3 = replace_segments(&doc, &segments, &[(0, preamble.clone()), (k, new_text.clone())]);
         assert_doc_eq(&out3, &full_path(&doc3), "③ 还原宏体：增量 != 全量".to_string());
+        // ④ 代际接缝回归锁（review P0 同款）：宏体新值已活在重放链上，
+        // 回滚点之后的段必须先执行一次（把该段缓存刷成新代），再幂等重编该段
+        // （入口链偏差相对新代为空）——此后 9..15 的中性段按同步态复用，若把
+        // 它们缓存的**旧代** `record_post` 当活状态写进边界 16 的回滚点，下轮
+        // 从 16 回滚就丢掉宏体新值。
+        //
+        // **每步都与全新实例全量编译对拍**（Codex review P1）：只锁终态时，
+        // 中间某步若已把增量器带进错误代际、而最后一步恰好把它冲掉，锁会假绿。
+        // 参考文档始终按「原文 + 以原文段界为基准的编辑表」重建（`replace_segments`
+        // 的 span 按原文段长算，逐次链式替换会错位）。
+        let mut applied: Vec<(usize, String)> = vec![(0, preamble.clone()), (k, new_text.clone())];
+        let step = |it: &mut IncrementalTypesetter,
+                    edit: usize,
+                    text: &str,
+                    applied: &mut Vec<(usize, String)>,
+                    what: &str|
+         -> usize {
+            let out = it.edit(edit, text).expect(what);
+            applied.retain(|(i, _)| *i != edit);
+            applied.push((edit, text.to_owned()));
+            assert_doc_eq(
+                &out,
+                &full_path(&replace_segments(&doc, &segments, applied)),
+                format!("④ {what}：增量 != 全量"),
+            );
+            it.stats().delta_realigns
+        };
+        // 参照对齐机制锁（review P0）：这两步活跃在「新代缓存 + 旧代缓存」交界，
+        // 若不按 `record_exp` 身份重锚偏差（沿用旧参照），此处 `delta_realigns`
+        // = 0 —— 去掉循环顶部的身份校验即红。
+        let n = step(&mut it, k, &segments[k].clone(), &mut applied, "回退正文编辑");
+        assert!(n > 0, "跨代重放应触发链偏差重锚，实际 {n}");
+        let n = step(&mut it, 0, &greet_new, &mut applied, "恢复宏体新值");
+        assert!(n > 0, "跨代重放应触发链偏差重锚，实际 {n}");
+        let b8 = format!("{}\n", body(8, true));
+        step(&mut it, 8, &b8, &mut applied, "执行边界 8 段（刷新缓存代）");
+        step(&mut it, 8, &b8, &mut applied, "幂等重编边界 8 段（入口偏差为空）");
+        let k2 = 20;
+        let new2 = format!("{}\n", body(k2, true));
+        step(
+            &mut it,
+            k2,
+            &new2,
+            &mut applied,
+            "编辑回滚点之后的段（宏体新值须保留）",
+        );
+        super::incr_strict_link(false);
     }
 
     /// 连续宏体编辑：改 `\greet` → 改 `\outer` → 还原，每步与全量逐位一致
@@ -1246,6 +1297,16 @@ mod incremental_tests {
         assert!(
             reused_after_first >= 5,
             "尾段应复用（\\output 路径放行中性同步段），实际复用 {reused_after_first}"
+        );
+        // **M5 阶段六第十五刀回归锁**：复用段注入缓存节点流只动 builder、不动
+        // expander——例程**没点火**时活 expand 状态与入口逐位相同，链偏差保持
+        // 入口值即可，不得再付一次全量状态扫描（`ChainDelta::capture` 实测
+        // ~1ms/次）。去修复（每复用段无条件 capture）时此数 ≈ 1 + 复用段数。
+        let caps = inc.stats().delta_captures;
+        assert!(
+            caps <= 6,
+            "无点火的同步复用段不应重扫链偏差（实际 {caps} 次捕获 / 复用 \
+             {reused_after_first} 段）"
         );
 
         // 第二轮：再改另一段（回滚到更早的回滚点重放）——锁 OutputSynced 边界
@@ -2190,11 +2251,36 @@ mod incremental_tests {
         let edited = replace_segment(&src, &segs, k, &new_text);
         let t = Instant::now();
         let mut fresh = latex_inc(&root, state);
+        let ref_setup = t.elapsed();
+        let t = Instant::now();
         let reference = fresh.compile(&edited).expect("full ref");
         let full = t.elapsed();
+        println!(
+            "fresh setup {:.1} ms; full compile body {:.1} ms",
+            ref_setup.as_secs_f64() * 1e3,
+            full.as_secs_f64() * 1e3
+        );
         let t = Instant::now();
+        super::incr_phase_reset();
         let inv = inc.edit(k, &new_text).expect("incr edit");
         let incr = t.elapsed();
+        super::incr_phase_report();
+        {
+            let mut hist: std::collections::BTreeMap<&'static str, usize> = Default::default();
+            for r in inc.last_rejects().iter().flatten() {
+                *hist.entry(r).or_default() += 1;
+            }
+            for (reason, n) in &hist {
+                println!("reject [{n}] {reason}");
+            }
+            println!(
+                "stats executed={} reused={} restarts={} delta_captures={}",
+                inc.stats().executed,
+                inc.stats().reused,
+                inc.stats().restarts,
+                inc.stats().delta_captures
+            );
+        }
         assert_eq!(inv.pages, reference.pages, "pages differ");
         println!(
             "-- LaTeX 场景（{} 段 / {} 页）",
