@@ -73,3 +73,6 @@ jobs:
 
       - name: 深 fuzz（畸形输入不 panic，5k 轮/策略）
         run: timeout 600 cargo test -p ntex-layout --test fuzz -- --ignored --nocapture
+
+      - name: 增量编辑 fuzz（增量 vs 全量逐位，300 轮）
+        run: timeout 900 cargo test -p ntex-layout --test incr_fuzz -- --ignored --nocapture

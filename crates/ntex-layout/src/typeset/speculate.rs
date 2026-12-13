@@ -470,7 +470,9 @@ impl IncrementalTypesetter {
                 side_neutral: true,
                 // 投机执行在 fork 的 builder 上进行（副作用随结果丢弃），没有
                 // 「主线程录制时段前上下文」可比——`\output` 文档复用闸据此拒绝
-                // 该缓存走执行路径（保守）。
+                // 该缓存走执行路径（保守）；shipout 可见副作用同样无前值可比，
+                // 段内点火即按保守口径标记（复用改走执行）。
+                ship_writes: page_resets > 0,
                 side_pre: None,
             });
         } else {

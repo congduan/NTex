@@ -438,7 +438,7 @@ Missing number 与 R17 归因表逐条吻合，全部为 TRIP 折磨构造（`\s
 | 主线：LaTeX/expl3 兼容 | ✅ 主墙已越（2026-10-02 口径刷新）；`\documentclass` 最小闭环已通；余长尾见 §0.1/§5 |
 | 输出例程战 | ✅ 刀 1–5 全落（`\outputpenalty`/box255/insert 分配/`\newinsert`/页号链） |
 | 格式预载（G 线） | ✅ G0–G3；剩 G4/G5 |
-| M5 增量计算 | 🟡 阶段一~五完成 + 阶段六刀 1–4、7–17（最新：第十七刀 marks 族读取按入口指纹复用，42 段探针 0.85x→1.92x；第十六刀尾部读取指纹闸；第十五刀复用段链偏差重锚 + 无点火段免全量扫描；LaTeX 编辑 8x 级（release 8.1–8.7x；dev 11–12x）；见 §2 M5 阶段六注） |
+| M5 增量计算 | 🟡 阶段一~五完成 + 阶段六刀 1–4、7–18（最新：第十八刀段内 shipout 可见状态闸 + 增量编辑 fuzz 常驻 CI；第十七刀 marks 族读取按入口指纹复用，42 段探针 0.85x→1.92x；第十六刀尾部读取指纹闸；LaTeX 编辑 8x 级（release 8.1–8.7x；dev 11–12x）；见 §2 M5 阶段六注） |
 | M9 中文 | 🟡 刀 1–6 全落（`\char` 扩位 + `\utfinputmode` + 宿主端端到端 + CJK 断点/断字/标点挤压 + 中文粗斜体）；遗留见 §5 P1 |
 | 宏包生态 | 🟡 `ntex-pkg` 解析/契约/取料①② + `--auto-pkg` 引擎接线；13 包 CI 回归 **13/13**（基线 [docs/pkg-regression-baseline.md](docs/pkg-regression-baseline.md)） |
 | M2 字节码 | 🟡 双轨等价全绿；吞吐 **1.01x**，≥2x 结构性不可达 → 转 M7 `.fmt` v2 |
@@ -915,6 +915,23 @@ trip 177B + tripos 750B/12 页（SHA `574045fb…` 逐字节一致）/ 宏包 13
 仍覆盖全部六对 map。见
 [战报](docs/archive/m5-stage6-blade17-marks-fingerprint-2026-12-13.md)。
 
+**阶段六第十八刀 ✅（2026-12-14，段内 shipout 可见状态闸 + 增量编辑 fuzz 常驻）**：
+第十六/十七刀放开装配读取后，新增随机编辑 fuzz（`tests/incr_fuzz.rs`，seed
+`0x4E5458354D354631`）立刻抓出两类「增量 ≠ 全量」接缝，同根于「复用只重跑页面
+装配、不重放段内赋值」：①round 20——段内 `\count0` 自增被复用后，页 4 标签 2 vs
+全量 3（盒树逐位相同，只有 `page_counts` 镜像漂移）；②round 4——上游编辑把断页点
+推进 marks 读取段，段入口 marks map 相同而页累计几何漂移，旧门只比 marks 半仍放行
+（`\firstmark` 读值烘旧页）。修法：`SideEffects::ship_visible_eq` 只比 shipout 可见
+三项（页号链/`output_defined`/`in_output_group`）→ `SegmentCache::ship_writes`
+（快照实差 + `\mark`/`\marks`/`\vsplit` 词法依赖）首次成为复用第一道闸；尾部指纹
+判等从 `reads_tail` 扩到 `reads_tail || reads_marks`（marks 可见性是页作用域的）。
+**不用整份 `side_neutral` 当闸**——`page_shipped`/`ship_seq` 每次点火必变，会把所有
+点火段拒掉。回归锁 2 把（`ship_state_write_in_segment_rejects_reuse` 反事实亲跑：
+闸短路即红，页号链 2 vs 3；`marks_read_rejects_page_geometry_drift` 用 fuzz round 4
+的 delta-shrunk 文档）+ fuzz quick 24 轮常驻、deep 300 轮入 CI（闭环待办第 5 条
+「随机编辑模糊测试进 CI」）。同域探针量级不变（marks 42 段 1.92x 不回归）。
+见 [战报](docs/archive/m5-stage6-blade18-ship-visible-state-2026-12-14.md)。
+
 **阶段六待办**（= M5 全部剩余项）：
 
 1. ~~检查点捕获增量维护~~ → 首刀已落（InsertRegs CoW，加速比 4.3x/1.1x →
@@ -935,7 +952,9 @@ trip 177B + tripos 750B/12 页（SHA `574045fb…` 逐字节一致）/ 宏包 13
    `\write` 流内容 / `\input` VFS 注入为余项；
 3. `Expand(source, snapshot)` **纯函数化**收尾；
 4. 寄存器/参数**槽级归因**（消除偏差全局失效）；
-5. **随机编辑模糊测试进 CI**（增量 vs 全量 diff 常驻，闭环本里程碑风险项）；
+5. ~~**随机编辑模糊测试进 CI**~~ → 第十八刀已落（`tests/incr_fuzz.rs`：quick 24
+   轮默认跑 + deep 300 轮 CI `--ignored`；首跑即抓出页号链镜像与 marks 页作用域
+   两类接缝并当刀修复）；
 6. `.aux`/`.toc` 增量；
 7. 内存：现为 O(文档) 量级。
 

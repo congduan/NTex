@@ -504,6 +504,25 @@ impl PartialEq for BoxFile {
 }
 
 impl SideEffects {
+    /// 段内 shipout 可见页面状态是否相同：页号链镜像 `\count0..9`、
+    /// `\output` 例程定义标志与输出组标志。
+    ///
+    /// 复用只重跑**页面装配**（注入缓存节点流），段内赋值不重放——这些字段在
+    /// 段内变化且段内点火时，点火的页面会按入口旧值 ship（页标签取
+    /// `page_counts`、例程分派看 `output_defined`）。反之 `page_shipped`/
+    /// `ship_seq`/`shipout_next` 等簿记字段每次点火必变，但注入期页面装配本身
+    /// 会重放它们，不构成不安全条件（用整份 `side_neutral` 当闸会把**所有**
+    /// 点火段拒之门外）。
+    ///
+    /// marks **不进本判据**：点火时 `rotate_marks` 本身会改写六对 map，但那是
+    /// 页面装配的产物、注入期同样重放；段内**显式** `\mark`/`\marks`/`\vsplit`
+    /// 写入不重放，由调用处按词法依赖（[`SegmentCache::ship_writes`]）另行加闸。
+    fn ship_visible_eq(&self, other: &Self) -> bool {
+        self.page_counts == other.page_counts
+            && self.output_defined == other.output_defined
+            && self.in_output_group == other.in_output_group
+    }
+
     /// 复用判定的排版半边闸：活 builder 的副作用字段是否与本快照一致。
     ///
     /// `groups`/`math` 不进快照（恒为空是干净段边界的不变式——带缓存的段其段前
@@ -627,6 +646,17 @@ struct SegmentCache {
     /// 贡献并回投余量，段内随后的尾部读取因此依赖段外历史。> 0 时尾部读取段
     /// 保守执行（Codex review19 P1）。
     page_resets: u64,
+    /// 段内发生页重置时，本段是否改动了 **shipout 可见**页面状态：页号链镜像
+    /// `\count0..9` / `\output` 例程与输出组标志按快照实差判定，marks 的
+    /// **显式写入**按词法依赖（`\mark`/`\marks`/`\vsplit`）判定（点火时的
+    /// `rotate_marks` 不算——注入期页面装配会重放）。
+    ///
+    /// 复用只重跑页面装配、不重放段内赋值：段内点火的页面会按入口旧值 ship
+    /// （fuzz seed 0x4E5458354D354631 round 20 现场：复用段内 `\count0` 自增后
+    /// ship，页 4 标签 2 vs 全量 3）。只有这批字段在段内变化时才必须保守执行；
+    /// `page_shipped`/`ship_seq` 等簿记字段每次点火都变，但注入期装配会重放，
+    /// 用整份 `side_neutral` 当闸会把所有点火段错误拒掉。
+    ship_writes: bool,
     record_exp: std::rc::Rc<StateSnapshot>,
     record_post: std::rc::Rc<StateSnapshot>,
     deps: SegmentDeps,
@@ -1499,6 +1529,25 @@ impl IncrementalTypesetter {
         }
         self.assembly_read_verdict(j)?;
         let cache = self.cache[j].as_ref().expect("调用方已判 Some");
+        // 段内 shipout 消费的页面状态（页号链镜像 `\count0..9`、marks、例程
+        // 定义）只在**执行**时更新：注入缓存节点流不重放段内赋值，段内写入即
+        // 令镜像/例程状态失真——后续任何点击火的页面都会用旧值 ship（页标签
+        // DVI bop 计数/`[n]` 转录、marks 轮转、例程分派），而页面盒树仍逐位
+        // 一致（fuzz seed 0x4E5458354D354631 round 20 现场：复用含 `\count0`
+        // 自增的段后，页 4 标签 2 vs 全量 3）。判据只看 **shipout 可见**状态
+        // 是否在段内被改写（`ship_writes`，含宏体间接 marks 写入）：簿记字段
+        // （`page_shipped`/`ship_seq`）每次点火必变但注入期装配会重放，拿整份
+        // `side_neutral` 当闸会把所有点火段拒掉（复用率塌掉）。
+        if cache.ship_writes {
+            readdiag_note(
+                j,
+                cache.deps.dynamic_cs,
+                "side effects changed in page-firing segment",
+            );
+            return Err(
+                "段内改写 shipout 可见页面状态（页号链/例程标志/marks 写入，注入不重放）",
+            );
+        }
         // 旧段曾写 marks 或断页时，录制的段后副作用不能覆盖新入口状态。
         if (cache.page_resets > 0
             || cache.deps.dynamic_cs
@@ -1656,9 +1705,14 @@ impl IncrementalTypesetter {
         }
         let expected = cache.tail_pre.clone();
         let actual = TailReads::capture(sink_builder(&mut self.expander));
-        if reads_tail && !expected.tail_part_eq(&actual) {
+        if (reads_tail || reads_marks) && !expected.tail_part_eq(&actual) {
             // 各类拒绝都打同一诊断面（review21 P2-2）：只在保守命中处留痕时，
             // 排查复用率下降看不到指纹漂移/页重置两类。
+            //
+            // marks 读取也走这一半：`\firstmark`/`\topmark`/`\botmark` 的可见性
+            // 是**页作用域**的——文本 marks map 相同时，页累计量/页目标仍可能
+            // 漂移，使段内断页点前移、读取落到新页（新页 firstmark 归空）或反之。
+            // 页几何判等 + 节点流相同 ⇒ 断页决策相同 ⇒ marks 轮转相同。
             readdiag_note(j, cache.deps.dynamic_cs, "tail fingerprint drift");
             return Err("段读装配状态（主列表尾部/页累计量指纹漂移，缓存读值过期）");
         }
@@ -1889,6 +1943,12 @@ impl IncrementalTypesetter {
         let side_neutral = side_before
             .as_ref()
             .is_some_and(|pre| *pre == sink_builder(&mut self.expander).side_effects());
+        // 段内是否改写了 shipout 可见页面状态：页号链镜像/例程标志按快照实差
+        // 判定；marks 的**显式写入**（含宏体间接 `\mark`）按词法依赖加闸——
+        // 点火时的 rotate_marks 不算（注入期页面装配会重放它）。
+        let ship_writes = side_before.as_ref().is_some_and(|pre| {
+            !pre.ship_visible_eq(&sink_builder(&mut self.expander).side_effects())
+        }) || self.deps_touch_cs(&deps, &["mark", "marks", "vsplit"]);
         // 段后边界的 expand 半边复用该段 post（状态刚录到同一处，无需再捕获）。
         let exp_hint = std::rc::Rc::clone(&record_post);
         // 返回值：调用方用作下一执行段的 pre 共享源（`Rc` 克隆，非快照复制）。
@@ -1905,6 +1965,7 @@ impl IncrementalTypesetter {
                     .page
                     .page_resets()
                     .saturating_sub(resets_before),
+                ship_writes,
                 record_exp,
                 record_post,
                 deps,

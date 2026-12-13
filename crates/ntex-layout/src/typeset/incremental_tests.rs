@@ -1555,6 +1555,99 @@ mod incremental_tests {
         assert_eq!(inc.stats().executed, 2, "编辑段与 marks 读取段执行");
     }
 
+    /// marks 读取是**页作用域**的：上游编辑令断页点移入 marks 段时，段入口的 marks
+    /// map 可以完全相同（本段尚未写/读），只有页累计几何漂移——复用旧节点流会把
+    /// 旧的 `\firstmark` 读值烘进页面。
+    ///
+    /// 现场 = 随机编辑 fuzz（seed 5644233218953922097 round 4）的 delta-shrunk 文档：
+    /// 在段 4 末尾追加 `$$x+y=z$$` 后断页点移进 marks 段，`Read: \firstmark` 的
+    /// 读值从 A 变为空（新页 firstmark 归空），旧门只比 marks 半仍放行。
+    #[test]
+    fn marks_read_rejects_page_geometry_drift() {
+        let pre = "\\hsize 280pt\n\\vsize 320pt\n\\parindent 20pt\n\\font\\tenrm=cmr10\n\\tenrm\n\\textfont0=\\tenrm \\scriptfont0=\\tenrm \\scriptscriptfont0=\\tenrm\n\\def\\topic#1{\\par\\vskip 6pt\\noindent #1\\par}\n\nFuzz penalty paragraph retypesets glue measure engine boundary affected penalty width. checkpoint segment reassembles boxes depth each only pages baseline the. boundary affected penalty width keeps editing lines breakpoint height checkpoint. only pages baseline the paragraph retypesets glue measure engine boundary. \n\nFuzz editing lines breakpoint height checkpoint segment reassembles boxes depth each. retypesets glue measure engine boundary affected penalty width keeps editing. reassembles boxes depth each only pages baseline the paragraph retypesets. penalty width keeps editing lines breakpoint height checkpoint segment reassembles. \n\nFuzz pages baseline the paragraph retypesets glue measure engine boundary affected. breakpoint height checkpoint segment reassembles boxes depth each only pages. measure engine boundary affected penalty width keeps editing lines breakpoint. depth each only pages baseline the paragraph retypesets glue measure.  Inline math $x_i + y_i = z_i$ ends here. \n\n";
+        let mid = "Fuzz width keeps editing lines breakpoint height checkpoint segment reassembles boxes. the paragraph retypesets glue measure engine boundary affected penalty width. checkpoint segment reassembles boxes depth each only pages baseline the. boundary affected penalty width keeps editing lines breakpoint height checkpoint. \n$${a \\over b} + x_i = y_i$$\nFuzz each only pages baseline the paragraph retypesets glue measure engine. editing lines breakpoint height checkpoint segment reassembles boxes depth each. retypesets glue measure engine boundary affected penalty width keeps editing. reassembles boxes depth each only pages baseline the paragraph retypesets. \n\n";
+        let post = "\\hangindent 20pt\\hangafter 1\\noindent --each item 4 0\\par\n\\hangindent 20pt\\hangafter 1\\noindent --paragraph item 4 1\\par\n\\hangindent 20pt\\hangafter 1\\noindent --boundary item 4 2\\par\n\n\n\\mark{A} Marked paragraph.\\par Read: \\firstmark\\par \n\n";
+        let new_mid = "Fuzz width keeps editing lines breakpoint height checkpoint segment reassembles boxes. the paragraph retypesets glue measure engine boundary affected penalty width. checkpoint segment reassembles boxes depth each only pages baseline the. boundary affected penalty width keeps editing lines breakpoint height checkpoint. \n$${a \\over b} + x_i = y_i$$\nFuzz each only pages baseline the paragraph retypesets glue measure engine. editing lines breakpoint height checkpoint segment reassembles boxes depth each. retypesets glue measure engine boundary affected penalty width keeps editing. reassembles boxes depth each only pages baseline the paragraph retypesets. $$x+y=z$$\n\n";
+        let src = format!("{pre}{mid}{post}");
+        let edited = format!("{pre}{new_mid}{post}");
+        let mut inc = IncrementalTypesetter::with_tfm_paginated();
+        let base = inc.compile(&src).expect("初始编译");
+        let segs = inc.segments().to_vec();
+        let at = segs
+            .iter()
+            .position(|s| s.starts_with("Fuzz width keeps"))
+            .expect("编辑段");
+        let read = segs
+            .iter()
+            .position(|s| s.contains("\\firstmark"))
+            .expect("读取段");
+        assert!(at < read);
+        assert_eq!(base.pages.len(), 2, "基线两页（marks 段跨页前）");
+        let out = inc.edit(at, new_mid).expect("增量编辑");
+        let mut full = IncrementalTypesetter::with_tfm_paginated();
+        let expected = full.compile(&edited).expect("全量编译");
+        assert_eq!(
+            expected.pages.len(),
+            2,
+            "编辑后仍两页（断页点移入 marks 段），实际 {} 页",
+            expected.pages.len()
+        );
+        assert_doc_eq(
+            &out,
+            &(expected.pages, expected.fonts),
+            "marks 页几何漂移".to_owned(),
+        );
+        assert!(
+            inc.last_rejects()[read].is_some_and(|r| r.contains("主列表尾部/页累计量指纹漂移")),
+            "页几何漂移应拒绝 marks 读取段复用：{:?}",
+            inc.last_rejects()[read]
+        );
+    }
+
+    /// 段内改写 **shipout 可见**页面状态（`\count0..9` 镜像 / `\output` 例程标志 /
+    /// marks 显式写入）时不得复用：注入缓存节点流不重放段内赋值，之后点火的页面
+    /// 按入口旧值 ship（页标签取 `page_counts`），而页面盒树仍可能逐位一致。
+    ///
+    /// 现场 = 随机编辑 fuzz（seed 0x4E5458354D354631 round 20）的 delta-shrunk
+    /// 文档：复用含 `\count0` 自增的段后，页 4 标签 2 vs 全量 3。
+    #[test]
+    fn ship_state_write_in_segment_rejects_reuse() {
+        let words = "Aaa bbb ccc ddd eee fff ggg hhh iii jjj kkk lll mmm nnn ooo ppp qqq rrr sss ttt";
+        let src = format!(
+            "\\hsize 240pt\n\\vsize 48pt\n\\parindent 0pt\n\\font\\tenrm=cmr10\n\\tenrm\n\
+             \\textfont0=\\tenrm \\scriptfont0=\\tenrm \\scriptscriptfont0=\\tenrm\n\n\
+             Aaa bbb ccc ddd eee fff ggg hhh iii jjj\\par\n\n\
+             \\count0=\\count0\\advance\\count0 by 1 \\the\\count0\\par {words} {words} {words}\\par\n\n\
+             Tail paragraph one.\\par\n\n"
+        );
+        let mut inc = IncrementalTypesetter::with_tfm_paginated();
+        let base = inc.compile(&src).expect("初始编译");
+        let segs = inc.segments().to_vec();
+        let count_seg = segs
+            .iter()
+            .position(|s| s.contains("\\count0"))
+            .expect("页号链段");
+        let last = segs.len() - 1;
+        assert!(count_seg < last, "页号链段应在尾部段之前");
+        assert!(
+            base.pages.len() >= 2,
+            "基线应跨页（页号链段后仍有页点火），实际 {} 页",
+            base.pages.len()
+        );
+        let new_tail = "Tail paragraph two.\\par\n\n";
+        let edited = replace_segment(&src, &segs, last, new_tail);
+        let out = inc.edit(last, new_tail).expect("尾部编辑");
+        let mut full = IncrementalTypesetter::with_tfm_paginated();
+        let expected = full.compile(&edited).expect("全量编译");
+        assert_doc_eq(&out, &(expected.pages, expected.fonts), "页号链段复用".to_owned());
+        assert_eq!(out.page_counts, expected.page_counts, "页标签链");
+        assert!(
+            inc.last_rejects()[count_seg].is_some_and(|r| r.contains("shipout 可见")),
+            "页号链写入段应拒绝复用：{:?}",
+            inc.last_rejects()[count_seg]
+        );
+    }
+
     #[test]
     fn topmark_inherits_and_drift_is_rejected() {
         let src = "\\hsize100pt\\vsize40pt\\font\\tenrm=cmr10\\tenrm\n\n\\mark{A}First.\\par\n\n\\penalty-10000\n\nRead: \\topmark/\\the\\topmark\\par\n\nTail.\\par\n";
