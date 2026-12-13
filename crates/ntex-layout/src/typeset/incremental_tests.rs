@@ -1480,6 +1480,145 @@ mod incremental_tests {
     }
 
     #[test]
+    fn marks_read_subsets_are_closed() {
+        let all = crate::typeset::ASSEMBLY_READ_CS;
+        let tail = crate::typeset::TAIL_READ_CS;
+        let marks = crate::typeset::MARKS_READ_CS;
+        assert_eq!(marks.len(), 12);
+        for name in tail.iter().chain(marks.iter()) {
+            assert!(all.contains(name), "读取子集不在装配全集：{name}");
+        }
+        assert!(all.iter().any(|n| !tail.contains(n) && !marks.contains(n)));
+    }
+
+    #[test]
+    fn marks_first_reuse_and_drift() {
+        let src = "\\hsize100pt\\vsize500pt\\font\\tenrm=cmr10\\tenrm\n\n\\mark{A}First.\\par\n\nRead: \\firstmark/\\the\\firstmark\\par\n\nTail.\\par\n";
+        let mut inc = IncrementalTypesetter::with_tfm_paginated();
+        inc.compile(src).expect("初始编译");
+        let segs = inc.segments().to_vec();
+        let first = segs.iter().position(|s| s.contains("\\mark{A}")).unwrap();
+        let read = segs.iter().position(|s| s.contains("\\firstmark")).unwrap();
+        assert!(first < read);
+        let changed = format!("{}\\relax ", segs[first]);
+        let edited = replace_segment(src, &segs, first, &changed);
+        let out = inc.edit(first, &changed).expect("无关编辑");
+        let mut full = IncrementalTypesetter::with_tfm_paginated();
+        let expected = full.compile(&edited).expect("全量编译");
+        assert_doc_eq(&out, &(expected.pages, expected.fonts), "marks 复用".to_owned());
+        assert_eq!(inc.stats().executed, 1, "读取段应复用：{:?}", inc.stats());
+        assert_eq!(inc.last_rejects()[read], None);
+
+        let changed = segs[first].replace("\\mark{A}", "\\mark{B}");
+        let edited = replace_segment(src, &segs, first, &changed);
+        let out = inc.edit(first, &changed).expect("marks 编辑");
+        let mut full = IncrementalTypesetter::with_tfm_paginated();
+        let expected = full.compile(&edited).expect("全量编译");
+        assert_doc_eq(&out, &(expected.pages, expected.fonts), "marks 漂移".to_owned());
+        assert!(inc.last_rejects()[read].is_some_and(|r| r.contains("marks 轮转指纹漂移")), "{:?}", inc.last_rejects()[read]);
+    }
+
+    #[test]
+    fn marks_read_in_page_firing_segment_executes() {
+        let src = "\\hsize100pt\\vsize18pt\\font\\tenrm=cmr10\\tenrm\n\nFirst.\\par\n\n\\noindent A\\par\\vskip6pt\\noindent B\\par\\mark{A}Read: \\the\\firstmark\\par\n\nTail.\\par\n";
+        let mut inc = IncrementalTypesetter::with_tfm_paginated();
+        inc.compile(src).expect("初始编译");
+        let segs = inc.segments().to_vec();
+        let first = segs.iter().position(|s| s.contains("First.")).unwrap();
+        let read = segs.iter().position(|s| s.contains("\\firstmark")).unwrap();
+        let changed = format!("{}\\relax ", segs[first]);
+        let edited = replace_segment(src, &segs, first, &changed);
+        let out = inc.edit(first, &changed).expect("增量编辑");
+        let mut full = IncrementalTypesetter::with_tfm_paginated();
+        let expected = full.compile(&edited).expect("全量编译");
+        assert_doc_eq(&out, &(expected.pages, expected.fonts), "marks 页重置".to_owned());
+        assert!(inc.last_rejects()[read].is_some_and(|r| r.contains("段内发生页重置")), "{:?}", inc.last_rejects()[read]);
+    }
+
+    #[test]
+    fn marks_drift_does_not_reject_tail_only_read() {
+        let src = "\\hsize100pt\\vsize500pt\\font\\tenrm=cmr10\\tenrm\n\n\\mark{A}First.\\par\n\nTail: \\the\\lastskip\\par\n\nRead: \\firstmark\\par\n";
+        let mut inc = IncrementalTypesetter::with_tfm_paginated();
+        inc.compile(src).expect("初始编译");
+        let segs = inc.segments().to_vec();
+        let first = segs.iter().position(|s| s.contains("\\mark{A}")).unwrap();
+        let tail = segs.iter().position(|s| s.contains("\\lastskip")).unwrap();
+        let read = segs.iter().position(|s| s.contains("\\firstmark")).unwrap();
+        let changed = segs[first].replace("\\mark{A}", "\\mark{B}");
+        let edited = replace_segment(src, &segs, first, &changed);
+        let out = inc.edit(first, &changed).expect("marks 编辑");
+        let mut full = IncrementalTypesetter::with_tfm_paginated();
+        let expected = full.compile(&edited).expect("全量编译");
+        assert_doc_eq(&out, &(expected.pages, expected.fonts), "尾部独立判等".to_owned());
+        assert_eq!(inc.last_rejects()[tail], None, "纯尾部读取应复用");
+        assert!(inc.last_rejects()[read].is_some_and(|r| r.contains("marks 轮转指纹漂移")));
+        assert_eq!(inc.stats().executed, 2, "编辑段与 marks 读取段执行");
+    }
+
+    #[test]
+    fn topmark_inherits_and_drift_is_rejected() {
+        let src = "\\hsize100pt\\vsize40pt\\font\\tenrm=cmr10\\tenrm\n\n\\mark{A}First.\\par\n\n\\penalty-10000\n\nRead: \\topmark/\\the\\topmark\\par\n\nTail.\\par\n";
+        let mut inc = IncrementalTypesetter::with_tfm_paginated();
+        inc.compile(src).expect("初始编译");
+        let segs = inc.segments().to_vec();
+        let first = segs.iter().position(|s| s.contains("\\mark{A}")).unwrap();
+        let read = segs.iter().position(|s| s.contains("\\topmark")).unwrap();
+        let changed = format!("{}\\relax ", segs[first]);
+        let edited = replace_segment(src, &segs, first, &changed);
+        let out = inc.edit(first, &changed).expect("无关编辑");
+        let mut full = IncrementalTypesetter::with_tfm_paginated();
+        let expected = full.compile(&edited).expect("全量编译");
+        assert_doc_eq(&out, &(expected.pages, expected.fonts), "topmark 继承".to_owned());
+        assert_eq!(inc.stats().executed, 1, "读取段应复用：{:?}", inc.stats());
+        assert_eq!(inc.last_rejects()[read], None);
+
+        let changed = segs[first].replace("\\mark{A}", "\\mark{B}");
+        let edited = replace_segment(src, &segs, first, &changed);
+        let out = inc.edit(first, &changed).expect("marks 编辑");
+        let mut full = IncrementalTypesetter::with_tfm_paginated();
+        let expected = full.compile(&edited).expect("全量编译");
+        assert_doc_eq(&out, &(expected.pages, expected.fonts), "topmark 漂移".to_owned());
+        assert!(inc.last_rejects()[read].is_some_and(|r| r.contains("marks 轮转指纹漂移")), "{:?}", inc.last_rejects()[read]);
+    }
+
+    /// 同机 A/B 探针：只切换 marks 读取闸，测 40 个含 marks 读的段。
+    #[test]
+    #[ignore]
+    fn bench_marks_read_edit_vs_full() {
+        let mut src = String::from("\\hsize100pt\\vsize10000pt\\font\\tenrm=cmr10\\tenrm\n\nSeed.\\par\n\n");
+        for i in 0..40 {
+            src.push_str(&format!("\\mark{{M{i}}}Read {i}: \\firstmark/\\the\\firstmark\\par\n\n"));
+        }
+        let mut full_us = Vec::new();
+        let mut edit_us = Vec::new();
+        let mut counts = (0, 0);
+        for _ in 0..5 {
+            let mut inc = IncrementalTypesetter::with_tfm_paginated();
+            inc.compile(&src).expect("初始编译");
+            let segs = inc.segments().to_vec();
+            let seed = segs.iter().position(|s| s.contains("Seed.")).unwrap();
+            let changed = format!("{}\\relax ", segs[seed]);
+            let edited = replace_segment(&src, &segs, seed, &changed);
+            let start = Instant::now();
+            let mut full = IncrementalTypesetter::with_tfm_paginated();
+            let expected = full.compile(&edited).expect("全量编译");
+            full_us.push(start.elapsed().as_micros());
+            let start = Instant::now();
+            let out = inc.edit(seed, &changed).expect("增量编辑");
+            edit_us.push(start.elapsed().as_micros());
+            assert_doc_eq(&out, &(expected.pages, expected.fonts), "marks 探针".to_owned());
+            counts = (inc.stats().executed, inc.stats().reused);
+        }
+        full_us.sort_unstable();
+        edit_us.sort_unstable();
+        println!(
+            "marks bench: segments=42 executed={} reused={} full_us={} edit_us={} ratio={:.2}x",
+            counts.0, counts.1, full_us[2], edit_us[2],
+            full_us[2] as f64 / edit_us[2] as f64
+        );
+    }
+
+    #[test]
     fn tail_read_drift_executes_and_matches_full() {
         let src = "\\hsize 100pt\\vsize 200pt\\font\\tenrm=cmr10\\tenrm\n\nFirst line.\\par\\vskip 3pt\n\nRead: \\the\\lastskip\\par\n\nLast line.\\par\n";
         let mut inc = IncrementalTypesetter::with_tfm_paginated();

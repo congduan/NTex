@@ -324,6 +324,7 @@ struct SideEffects {
 /// 段入口装配读取指纹；只用于判等，不恢复页面或主列表。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TailReads {
+    marks: MarksSnapshot,
     mode_v: bool,
     list_depth: usize,
     tail: TailNode,
@@ -353,6 +354,59 @@ struct TailReads {
     vsize_live: i64,
     insert_state: (bool, usize),
     insert_penalties: i64,
+}
+
+/// 段入口的 marks 读值状态；字符串与 token 两侧都保留，避免同文异 token 误收。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MarksSnapshot {
+    top: std::collections::HashMap<i64, String>,
+    top_tokens: std::collections::HashMap<i64, Vec<ntex_core::Token>>,
+    first: std::collections::HashMap<i64, String>,
+    first_tokens: std::collections::HashMap<i64, Vec<ntex_core::Token>>,
+    bot: std::collections::HashMap<i64, String>,
+    bot_tokens: std::collections::HashMap<i64, Vec<ntex_core::Token>>,
+    split_top: std::collections::HashMap<i64, String>,
+    split_top_tokens: std::collections::HashMap<i64, Vec<ntex_core::Token>>,
+    split_first: std::collections::HashMap<i64, String>,
+    split_first_tokens: std::collections::HashMap<i64, Vec<ntex_core::Token>>,
+    split_bot: std::collections::HashMap<i64, String>,
+    split_bot_tokens: std::collections::HashMap<i64, Vec<ntex_core::Token>>,
+}
+
+impl MarksSnapshot {
+    fn capture(b: &NodeBuilder) -> Self {
+        let p = &b.page_state;
+        Self {
+            top: p.marks_top.clone(),
+            top_tokens: p.marks_top_tokens.clone(),
+            first: p.marks_first.clone(),
+            first_tokens: p.marks_first_tokens.clone(),
+            bot: p.marks_bot.clone(),
+            bot_tokens: p.marks_bot_tokens.clone(),
+            split_top: p.marks_split_top.clone(),
+            split_top_tokens: p.marks_split_top_tokens.clone(),
+            split_first: p.marks_split_first.clone(),
+            split_first_tokens: p.marks_split_first_tokens.clone(),
+            split_bot: p.marks_split_bot.clone(),
+            split_bot_tokens: p.marks_split_bot_tokens.clone(),
+        }
+    }
+
+    fn restore_into(self, b: &mut NodeBuilder) {
+        let p = &mut b.page_state;
+        p.marks_top = self.top;
+        p.marks_top_tokens = self.top_tokens;
+        p.marks_first = self.first;
+        p.marks_first_tokens = self.first_tokens;
+        p.marks_bot = self.bot;
+        p.marks_bot_tokens = self.bot_tokens;
+        p.marks_split_top = self.split_top;
+        p.marks_split_top_tokens = self.split_top_tokens;
+        p.marks_split_first = self.split_first;
+        p.marks_split_first_tokens = self.split_first_tokens;
+        p.marks_split_bot = self.split_bot;
+        p.marks_split_bot_tokens = self.split_bot_tokens;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -389,6 +443,7 @@ impl TailReads {
         let (page_goal, page_stretch, page_shrink, page_depth) = page.break_metrics();
         let (insert_heights, insert_skips_seen, split_up_classes) = page.insert_fingerprint();
         Self {
+            marks: MarksSnapshot::capture(b),
             mode_v: b.mode() == Mode::Vertical,
             list_depth: b.lists.len(),
             tail,
@@ -412,10 +467,22 @@ impl TailReads {
             insert_penalties: page.insert_penalties(),
         }
     }
+
+    fn tail_part_eq(&self, other: &Self) -> bool {
+        // marks 单独判等；尾部读取不应因无关 marks 漂移而失效。
+        // 用派生的 Eq 封闭比较，今后给 TailReads 加字段不会漏进判据。
+        let mut aligned = self.clone();
+        aligned.marks = other.marks.clone();
+        aligned == *other
+    }
+
+    fn marks_eq(&self, other: &Self) -> bool {
+        self.marks == other.marks
+    }
 }
 
-/// 段复用诊断备注（`NTEX_INCR_READDIAG=1`）：装配读取闸的三类拒绝共用同一
-/// 输出面，排查复用率下降时能直接看出是保守命中、指纹漂移还是段内页重置。
+/// 段复用诊断备注（`NTEX_INCR_READDIAG=1`）：装配读取闸与 marks 写入接缝
+/// 共用输出面，排查复用率下降时可区分保守命中、指纹漂移和段内页重置。
 fn readdiag_note(j: usize, dynamic_cs: bool, msg: &str) {
     if std::env::var_os("NTEX_INCR_READDIAG").is_some() {
         eprintln!("[readdiag] seg {j} dynamic_cs={dynamic_cs} {msg}");
@@ -1118,6 +1185,12 @@ impl IncrementalTypesetter {
             };
             self.rejects[j] = None;
             // 复用 = 缓存节点流重新注入（行盒免重排）+ 页面装配重跑。
+            let restore_cached_marks = {
+                let cache = self.cache[j].as_ref().expect("已判可复用");
+                cache.page_resets > 0
+                    || cache.deps.dynamic_cs
+                    || self.deps_touch_cs(&cache.deps, &["mark", "marks", "vsplit"])
+            };
             let contrib = self.cache[j].as_ref().expect("已判可复用").contrib.clone();
             // `\output` 复用：注入前留 builder 守卫——页面可能在段**中途**填满
             // （录制时该段无点火，编辑改变页高后可能跨页），检出即回退到守卫并
@@ -1147,6 +1220,7 @@ impl IncrementalTypesetter {
                 // shipped 保留注入重算的结果）。输出例程路径例外：段内本无例程
                 // 点火（双中性前提），注入可能新点火例程，活副作用即权威。
                 if verdict != ReuseVerdict::OutputSynced {
+                    let live_marks = (!restore_cached_marks).then(|| MarksSnapshot::capture(b));
                     let side = &self
                         .bounds
                         .get(j + 1)
@@ -1154,6 +1228,9 @@ impl IncrementalTypesetter {
                         .ok_or_else(|| Error::invalid_input("无段后排版边界检查点"))?
                         .side;
                     b.restore_side_effects(side);
+                    if let Some(marks) = live_marks {
+                        marks.restore_into(b);
+                    }
                 }
             }
             if mid_segment_fire {
@@ -1422,6 +1499,15 @@ impl IncrementalTypesetter {
         }
         self.assembly_read_verdict(j)?;
         let cache = self.cache[j].as_ref().expect("调用方已判 Some");
+        // 旧段曾写 marks 或断页时，录制的段后副作用不能覆盖新入口状态。
+        if (cache.page_resets > 0
+            || cache.deps.dynamic_cs
+            || self.deps_touch_cs(&cache.deps, &["mark", "marks", "vsplit"]))
+            && cache.tail_pre.marks != MarksSnapshot::capture(sink_builder(&mut self.expander))
+        {
+            readdiag_note(j, cache.deps.dynamic_cs, "marks writer entry drift");
+            return Err("段入口 marks 漂移且本段写入或轮转 marks，须重算");
+        }
         // 外部 I/O 段不复用（第十三刀 Codex review P1-1/P1-2）：`\immediate\write`
         // 直写 VFS、`\input` 读文件内容——注入缓存节点流不会重放执行期 I/O；
         // 中间接（宏体）调用同样由闭包闸拦下。
@@ -1542,9 +1628,9 @@ impl IncrementalTypesetter {
         false
     }
 
-    /// 只放宽纯读取的尾节点/页最近贡献；其余装配读取仍保守执行。
+    /// 只放宽入口指纹可判等的尾部与 marks 纯读取；其余装配读取仍保守执行。
     ///
-    /// 判据按 [`ASSEMBLY_READ_CS`] 全集**封闭**：不在 [`TAIL_READ_CS`] 里的
+    /// 判据按 [`ASSEMBLY_READ_CS`] 全集**封闭**：不在两个纯读子集里的
     /// 任何装配读取（含未来新增登记项）一律保守执行——清单以后扩表时不会
     /// 因「忘了同步余集」而静默放行。
     fn assembly_read_verdict(&mut self, j: usize) -> std::result::Result<(), &'static str> {
@@ -1555,26 +1641,32 @@ impl IncrementalTypesetter {
         let conservative_hits: Vec<&str> = ASSEMBLY_READ_CS
             .iter()
             .copied()
-            .filter(|n| !TAIL_READ_CS.contains(n))
+            .filter(|n| !TAIL_READ_CS.contains(n) && !MARKS_READ_CS.contains(n))
             .filter(|n| self.deps_touch_cs(&cache.deps, &[*n]))
             .collect();
         let reads_tail = self.deps_touch_cs(&cache.deps, TAIL_READ_CS);
+        let reads_marks = self.deps_touch_cs(&cache.deps, MARKS_READ_CS);
         if !conservative_hits.is_empty() {
             readdiag_note(
                 j,
                 cache.deps.dynamic_cs,
                 &format!("conservative hits={conservative_hits:?}"),
             );
-            return Err("段读装配状态（页累计量/主列表尾部/marks，缓存嵌入录制时读值）");
+            return Err("段读装配状态（页累计量/主列表尾部改写，缓存嵌入录制时读值）");
         }
         let expected = cache.tail_pre.clone();
-        if reads_tail && expected != TailReads::capture(sink_builder(&mut self.expander)) {
-            // 三类拒绝都打同一诊断面（review21 P2-2）：只在保守命中处留痕时，
+        let actual = TailReads::capture(sink_builder(&mut self.expander));
+        if reads_tail && !expected.tail_part_eq(&actual) {
+            // 各类拒绝都打同一诊断面（review21 P2-2）：只在保守命中处留痕时，
             // 排查复用率下降看不到指纹漂移/页重置两类。
             readdiag_note(j, cache.deps.dynamic_cs, "tail fingerprint drift");
             return Err("段读装配状态（主列表尾部/页累计量指纹漂移，缓存读值过期）");
         }
-        if reads_tail && cache.page_resets > 0 {
+        if reads_marks && !expected.marks_eq(&actual) {
+            readdiag_note(j, cache.deps.dynamic_cs, "marks fingerprint drift");
+            return Err("段读装配状态（marks 轮转指纹漂移，缓存读值过期）");
+        }
+        if (reads_tail || reads_marks) && cache.page_resets > 0 {
             // 段内断页的切点按段外最佳断点历史：入口指纹相同也可能切在不同
             // 下标，回投余量与页最近贡献随之不同（Codex review19 P1）——缓存
             // 读值不可信，保守执行。
@@ -1584,7 +1676,7 @@ impl IncrementalTypesetter {
                 &format!("page reset in segment (resets={})", cache.page_resets),
             );
             return Err(
-                "段读装配状态（段内发生页重置（断页或页目标收紧重建），尾部读取依赖断点历史）",
+                "段读装配状态（段内发生页重置（断页或页目标收紧重建），读取依赖断点历史）",
             );
         }
         Ok(())

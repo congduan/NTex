@@ -438,7 +438,7 @@ Missing number 与 R17 归因表逐条吻合，全部为 TRIP 折磨构造（`\s
 | 主线：LaTeX/expl3 兼容 | ✅ 主墙已越（2026-10-02 口径刷新）；`\documentclass` 最小闭环已通；余长尾见 §0.1/§5 |
 | 输出例程战 | ✅ 刀 1–5 全落（`\outputpenalty`/box255/insert 分配/`\newinsert`/页号链） |
 | 格式预载（G 线） | ✅ G0–G3；剩 G4/G5 |
-| M5 增量计算 | 🟡 阶段一~五完成 + 阶段六刀 1–4、7–15（最新：第十五刀 复用段链偏差按 Rc 身份重锚（修跨代缓存接缝）+ 无点火段免全量扫描（delta 捕获 24→3 次/编辑，dev 省 12–21%）；第十四刀 `\mathcode`/`\delcode` 覆盖表迁 ValueState 精确比较 + Rc 写时复制；LaTeX 编辑 8x 级（release 8.1–8.7x；dev 11–12x）；见 §2 M5 阶段六注） |
+| M5 增量计算 | 🟡 阶段一~五完成 + 阶段六刀 1–4、7–17（最新：第十七刀 marks 族读取按入口指纹复用，42 段探针 0.85x→1.92x；第十六刀尾部读取指纹闸；第十五刀复用段链偏差重锚 + 无点火段免全量扫描；LaTeX 编辑 8x 级（release 8.1–8.7x；dev 11–12x）；见 §2 M5 阶段六注） |
 | M9 中文 | 🟡 刀 1–6 全落（`\char` 扩位 + `\utfinputmode` + 宿主端端到端 + CJK 断点/断字/标点挤压 + 中文粗斜体）；遗留见 §5 P1 |
 | 宏包生态 | 🟡 `ntex-pkg` 解析/契约/取料①② + `--auto-pkg` 引擎接线；13 包 CI 回归 **13/13**（基线 [docs/pkg-regression-baseline.md](docs/pkg-regression-baseline.md)） |
 | M2 字节码 | 🟡 双轨等价全绿；吞吐 **1.01x**，≥2x 结构性不可达 → 转 M7 `.fmt` v2 |
@@ -906,6 +906,15 @@ tripos 750B/12 页（SHA-256 `574045fb…` 与基线逐字节一致）/ 宏包 1
 trip 177B + tripos 750B/12 页（SHA `574045fb…` 逐字节一致）/ 宏包 13/13。见
 [战报](docs/archive/m5-stage6-blade16-tail-read-fingerprint-2026-12-13.md)。
 
+**阶段六第十七刀 ✅（2026-12-13，marks 族读取指纹闸）**：
+`ASSEMBLY_READ_CS` 中 marks 12 项改按段入口十二份 map（文本 + token）判等；
+尾部与 marks 两半独立比较，段内页重置仍拒绝。修复了复用非读取断页段时旧副作用
+覆盖活 marks 的接缝：入口漂移且段会写入或轮转 marks 即重算，其他段保留活 marks。
+同机 42 段 marks 探针，执行/复用 41/1 → 1/41，edit-vs-full 0.85x → 1.92x；
+两向 falsification 均让对应回归锁变红。`vsplit` 对 split marks 有写点，入口指纹
+仍覆盖全部六对 map。见
+[战报](docs/archive/m5-stage6-blade17-marks-fingerprint-2026-12-13.md)。
+
 **阶段六待办**（= M5 全部剩余项）：
 
 1. ~~检查点捕获增量维护~~ → 首刀已落（InsertRegs CoW，加速比 4.3x/1.1x →
@@ -921,8 +930,9 @@ trip 177B + tripos 750B/12 页（SHA `574045fb…` 逐字节一致）/ 宏包 13
 2. **副作用边界** —— ~~`\output` 例程回放~~ → 第十三刀已落（中性同步段可复用，注入后按
    全量语义执行例程；LaTeX 编辑 11.96x，浮动区间 11.6–12.3x）；~~`\lastskip`/`\lastkern`/
    `\lastpenalty`/`\lastnodetype`/`\prevdepth` 尾部读取~~ → 第十六刀已落（入口 `TailReads`
-   指纹判等，尾部读取合成文档 0.88x→2.11x）；`\write` 流内容 / `\input` VFS 注入 /
-   **marks 轮转（9 项，真实 LaTeX 文档剩余拒绝的主要来源）** 为余项；
+   指纹判等，尾部读取合成文档 0.88x→2.11x）；~~marks 族读取（12 项）~~ →
+   第十七刀已落（入口 marks 指纹判等，合成探针 0.85x→1.92x）；
+   `\write` 流内容 / `\input` VFS 注入为余项；
 3. `Expand(source, snapshot)` **纯函数化**收尾；
 4. 寄存器/参数**槽级归因**（消除偏差全局失效）；
 5. **随机编辑模糊测试进 CI**（增量 vs 全量 diff 常驻，闭环本里程碑风险项）；

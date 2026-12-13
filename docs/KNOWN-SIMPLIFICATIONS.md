@@ -399,6 +399,7 @@ demo1 六刀 + 输出例程刀 2/3/5 的修复登记；全部已提交，留作�
   默认顺序路径无差异。
 - 收口方向：把 `TailReads` 指纹复用到投机窗口边界（与增量闸共用判据），或按
   M6 待办 4「仅当读取落点在窗口边界时 taint」。
-- 另：`ASSEMBLY_READ_CS` 余集 19 项（marks 9 / `\pagetotal`+`\pagegoal` / `\lastbox` /
-  `\insertpenalties` / `\unskip`+`\unpenalty`+`\unkern`）在增量闸内仍保守执行；
+- M5 第十七刀：marks 12 项已改为入口十二份 map 指纹判等；投机路径仍按全集 taint。
+  增量闸余集现为 7 项（`\pagetotal`+`\pagegoal` / `\lastbox` /
+  `\insertpenalties` / `\unskip`+`\unpenalty`+`\unkern`）保守执行；
   `\lastbox`/`\un*` 是改写而非纯读，放开需要「主列表尾部可重建」，与当前注入模型冲突。

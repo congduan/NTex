@@ -92,10 +92,16 @@ const ASSEMBLY_READ_CS: &[&str] = &[
 
 /// 可由段入口主列表尾部与页构建器指纹判等的纯读取。
 ///
-/// 与 [`ASSEMBLY_READ_CS`] 的关系是**子集**：其余登记项（节点删除、页参数、
-/// marks 轮转）一律保守执行，判据按全集封闭推导（`assembly_read_verdict`），
+/// 与 [`ASSEMBLY_READ_CS`] 的关系是**子集**：其余登记项（节点删除、页参数）
+/// 一律保守执行，判据按全集封闭推导（`assembly_read_verdict`），
 /// 新增装配读取只需登记 `ASSEMBLY_READ_CS`，忘了归类也是安全的一侧。
 const TAIL_READ_CS: &[&str] = &["lastskip", "lastkern", "lastpenalty", "lastnodetype", "prevdepth"];
+
+/// 可由段入口十二份 marks map 判等的纯读取；投机预过滤仍沿用全集。
+const MARKS_READ_CS: &[&str] = &[
+    "topmark", "firstmark", "botmark", "splitfirstmark", "splittopmark", "splitbotmark",
+    "topmarks", "firstmarks", "botmarks", "splitfirstmarks", "splittopmarks", "splitbotmarks",
+];
 
 
 /// 外部输入与全局设施（RFC-3：投机执行器装哨兵，命中即 taint）。
