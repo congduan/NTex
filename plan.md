@@ -887,6 +887,25 @@ tripos 750B/12 页（SHA-256 `574045fb…` 与基线逐字节一致）/ 宏包 1
 第三轮 + 主控独立复测为提交依据。见
 [战报](docs/archive/m5-stage6-blade15-chain-delta-realign-2026-12-12.md)。
 
+**阶段六第十六刀 ✅（2026-12-13，装配尾部读取指纹闸：`\lastskip` 族段可复用）**：
+第十三刀的 `ASSEMBLY_READ_CS` 闸（24 项装配读取一律保守执行）把一整族**纯读**也挡住了
+——`\lastskip`/`\lastkern`/`\lastpenalty`/`\lastnodetype`/`\prevdepth` 的读值完全由
+「主列表尾部 + 页构建器 `last_contribution` 镜像」决定，入口逐位相同即读值相同。
+新增 `TailReads` 入口指纹（尾节点 5 态 + 页最近贡献三项 + `prev_depth`/`page_total` +
+`goal/stretch[4]/shrink/depth` + `has_box`/`last_is_box` + insert 三表 + 零空盒裁决三元组
++ `vsize_live` + `insert_state` + `insert_penalties`），闸改三段判据：**余集（19 项，现算
+全集减 `TAIL_READ_CS`）保守** → 指纹漂移保守 → 段内 `page_resets>0` 保守（断页切点按段外
+最佳断点历史，不在指纹内）；`page_resets` 计数放 `start_new_page`，覆盖 `fire_up` 与
+`feed_one` 页目标收紧重建两条清页路径。**量化（dev，同机反事实 A/B）**：尾部读取合成
+文档 60 段 **0.88x（executed=62/reused=0）→ 2.11x（executed=4/reused=58）**；真实
+`latex.fmt` 41 段文档 6.14x vs 6.58x 抖动区间内（其 6 段拒绝是非尾部装配读取，按设计不动、
+无回退）。回归锁 8 把，**两向 falsification 亲跑**：关两个拒绝臂 → 7 红；恢复刀前全保守
+口径 → 8 红（含复用锁 `executed==1`）。review18/19/20（Codex）P1/P2 全落码；review21
+（CodeBuddy 只读）「可提交」2×P2 → 探针删除 + `readdiag_note` 补齐三类拒绝诊断；Claude
+通道 429 不可用已登记。门禁：core **628** + layout **379** 全绿 / clippy 0 / fmt 干净 /
+trip 177B + tripos 750B/12 页（SHA `574045fb…` 逐字节一致）/ 宏包 13/13。见
+[战报](docs/archive/m5-stage6-blade16-tail-read-fingerprint-2026-12-13.md)。
+
 **阶段六待办**（= M5 全部剩余项）：
 
 1. ~~检查点捕获增量维护~~ → 首刀已落（InsertRegs CoW，加速比 4.3x/1.1x →
@@ -900,8 +919,10 @@ tripos 750B/12 页（SHA-256 `574045fb…` 与基线逐字节一致）/ 宏包 1
    penalty_arrays / 流状态——mathcodes/delcodes 已由第十四刀迁出），
    与 record_post 恒真捕获；
 2. **副作用边界** —— ~~`\output` 例程回放~~ → 第十三刀已落（中性同步段可复用，注入后按
-   全量语义执行例程；LaTeX 编辑 11.96x，浮动区间 11.6–12.3x）；`\write` 流内容 / `\input` VFS 注入 /
-   marks 语义（当前观测到即保守全量重排）为余项；
+   全量语义执行例程；LaTeX 编辑 11.96x，浮动区间 11.6–12.3x）；~~`\lastskip`/`\lastkern`/
+   `\lastpenalty`/`\lastnodetype`/`\prevdepth` 尾部读取~~ → 第十六刀已落（入口 `TailReads`
+   指纹判等，尾部读取合成文档 0.88x→2.11x）；`\write` 流内容 / `\input` VFS 注入 /
+   **marks 轮转（9 项，真实 LaTeX 文档剩余拒绝的主要来源）** 为余项；
 3. `Expand(source, snapshot)` **纯函数化**收尾；
 4. 寄存器/参数**槽级归因**（消除偏差全局失效）；
 5. **随机编辑模糊测试进 CI**（增量 vs 全量 diff 常驻，闭环本里程碑风险项）；

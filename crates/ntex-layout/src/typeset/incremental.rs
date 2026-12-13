@@ -321,6 +321,107 @@ struct SideEffects {
     lastbox_hold: Option<BoxNode>,
 }
 
+/// 段入口装配读取指纹；只用于判等，不恢复页面或主列表。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TailReads {
+    mode_v: bool,
+    list_depth: usize,
+    tail: TailNode,
+    page_last_glue: Option<Glue>,
+    page_last_kern: i64,
+    page_last_penalty: i64,
+    /// 页构建器的最后盒子深度（页侧 interline 依据，保守取指纹面）。
+    ///
+    /// 注意 `\prevdepth` **原语**读的是 `Expander.params.prevdepth`（save.rs），
+    /// 不在页构建器里——参数变化由 `ValueState.params`（`delta.value_differs`）
+    /// 另行覆盖，故这里的页侧字段只作保守加严（可能多拒、不会误收，Codex
+    /// review19 P2）。
+    prev_depth: i64,
+    page_total: i64,
+    /// 页目标与累计拉伸/收缩/深度：段内断页点取决于它们，断页会重置页最近贡献
+    /// （`\lastpenalty` 等随后读出 0）——只记 `page_total` 不足以判等。
+    page_goal: i64,
+    page_stretch: [i64; 4],
+    page_shrink: i64,
+    page_depth: i64,
+    has_box: bool,
+    last_is_box: bool,
+    insert_heights: Vec<(usize, i64)>,
+    insert_skips_seen: Vec<usize>,
+    split_up_classes: Vec<usize>,
+    zero_empty_state: (bool, bool, bool),
+    vsize_live: i64,
+    insert_state: (bool, usize),
+    insert_penalties: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TailNode {
+    None,
+    Glue(Glue),
+    Kern(i64),
+    Penalty(i64),
+    DiscretionaryKern(i64),
+    Other(i64),
+}
+
+impl TailReads {
+    fn capture(b: &NodeBuilder) -> Self {
+        let tail = match b.lists.last().and_then(|l| l.last()) {
+            None => TailNode::None,
+            Some(Node::Glue { width, stretch, shrink, stretch_order, shrink_order, .. }) =>
+                TailNode::Glue(Glue {
+                    width: *width,
+                    stretch: *stretch,
+                    shrink: *shrink,
+                    stretch_order: *stretch_order,
+                    shrink_order: *shrink_order,
+                }),
+            Some(Node::Kern { width }) => TailNode::Kern(*width),
+            Some(Node::Penalty { penalty }) => TailNode::Penalty(*penalty),
+            Some(Node::Discretionary { replace, .. }) => match replace.last() {
+                Some(Node::Kern { width }) => TailNode::DiscretionaryKern(*width),
+                _ => TailNode::Other(8),
+            },
+            Some(node) => TailNode::Other(node.node_type_code()),
+        };
+        let page = &b.page_state.page;
+        let (page_goal, page_stretch, page_shrink, page_depth) = page.break_metrics();
+        let (insert_heights, insert_skips_seen, split_up_classes) = page.insert_fingerprint();
+        Self {
+            mode_v: b.mode() == Mode::Vertical,
+            list_depth: b.lists.len(),
+            tail,
+            page_last_glue: page.last_glue(),
+            page_last_kern: page.last_kern(),
+            page_last_penalty: page.last_penalty(),
+            prev_depth: page.prev_depth(),
+            page_total: page.page_dimen(1, b.page_state.in_output_group),
+            page_goal,
+            page_stretch,
+            page_shrink,
+            page_depth,
+            has_box: page.has_box(),
+            last_is_box: page.last_is_box(),
+            insert_heights,
+            insert_skips_seen,
+            split_up_classes,
+            zero_empty_state: page.zero_empty_state(),
+            vsize_live: page.vsize_live().unwrap_or(b.params.vsize),
+            insert_state: page.insert_state(),
+            insert_penalties: page.insert_penalties(),
+        }
+    }
+}
+
+/// 段复用诊断备注（`NTEX_INCR_READDIAG=1`）：装配读取闸的三类拒绝共用同一
+/// 输出面，排查复用率下降时能直接看出是保守命中、指纹漂移还是段内页重置。
+fn readdiag_note(j: usize, dynamic_cs: bool, msg: &str) {
+    if std::env::var_os("NTEX_INCR_READDIAG").is_some() {
+        eprintln!("[readdiag] seg {j} dynamic_cs={dynamic_cs} {msg}");
+    }
+}
+
 /// 盒子寄存器文件的共享句柄（M5 阶段五）。
 ///
 /// 相等比较**先走指针相等**：复用路径里边界快照与活 builder 共享同一份寄存器
@@ -451,6 +552,14 @@ const ROLLBACK_EVERY: usize = 8;
 struct SegmentCache {
     contrib: Vec<Node>,
     entry_ctx: InterlineContext,
+    tail_pre: TailReads,
+    /// 段执行期间触发的页重置数（[`PageBuilder::page_resets`] 差值）。
+    ///
+    /// 段内断页按**既有最佳断点**切页（该断点取决于段之前的页面材料与成本
+    /// 历史，不在 [`TailReads`] 指纹内，且不宜整份记录）——断页会重置页最近
+    /// 贡献并回投余量，段内随后的尾部读取因此依赖段外历史。> 0 时尾部读取段
+    /// 保守执行（Codex review19 P1）。
+    page_resets: u64,
     record_exp: std::rc::Rc<StateSnapshot>,
     record_post: std::rc::Rc<StateSnapshot>,
     deps: SegmentDeps,
@@ -1311,6 +1420,7 @@ impl IncrementalTypesetter {
         if !self.builder_shaped() {
             return Err("排版器非干净段边界（进行中段落/盒子/数学/组）");
         }
+        self.assembly_read_verdict(j)?;
         let cache = self.cache[j].as_ref().expect("调用方已判 Some");
         // 外部 I/O 段不复用（第十三刀 Codex review P1-1/P1-2）：`\immediate\write`
         // 直写 VFS、`\input` 读文件内容——注入缓存节点流不会重放执行期 I/O；
@@ -1432,9 +1542,52 @@ impl IncrementalTypesetter {
         false
     }
 
-    /// 段读依赖闭包是否触及装配状态原语（[`ASSEMBLY_READ_CS`]）。
-    fn deps_read_assembly_state(&self, deps: &SegmentDeps) -> bool {
-        self.deps_touch_cs(deps, ASSEMBLY_READ_CS)
+    /// 只放宽纯读取的尾节点/页最近贡献；其余装配读取仍保守执行。
+    ///
+    /// 判据按 [`ASSEMBLY_READ_CS`] 全集**封闭**：不在 [`TAIL_READ_CS`] 里的
+    /// 任何装配读取（含未来新增登记项）一律保守执行——清单以后扩表时不会
+    /// 因「忘了同步余集」而静默放行。
+    fn assembly_read_verdict(&mut self, j: usize) -> std::result::Result<(), &'static str> {
+        let cache = self.cache[j].as_ref().expect("调用方已判 Some");
+        if !self.deps_touch_cs(&cache.deps, ASSEMBLY_READ_CS) {
+            return Ok(());
+        }
+        let conservative_hits: Vec<&str> = ASSEMBLY_READ_CS
+            .iter()
+            .copied()
+            .filter(|n| !TAIL_READ_CS.contains(n))
+            .filter(|n| self.deps_touch_cs(&cache.deps, &[*n]))
+            .collect();
+        let reads_tail = self.deps_touch_cs(&cache.deps, TAIL_READ_CS);
+        if !conservative_hits.is_empty() {
+            readdiag_note(
+                j,
+                cache.deps.dynamic_cs,
+                &format!("conservative hits={conservative_hits:?}"),
+            );
+            return Err("段读装配状态（页累计量/主列表尾部/marks，缓存嵌入录制时读值）");
+        }
+        let expected = cache.tail_pre.clone();
+        if reads_tail && expected != TailReads::capture(sink_builder(&mut self.expander)) {
+            // 三类拒绝都打同一诊断面（review21 P2-2）：只在保守命中处留痕时，
+            // 排查复用率下降看不到指纹漂移/页重置两类。
+            readdiag_note(j, cache.deps.dynamic_cs, "tail fingerprint drift");
+            return Err("段读装配状态（主列表尾部/页累计量指纹漂移，缓存读值过期）");
+        }
+        if reads_tail && cache.page_resets > 0 {
+            // 段内断页的切点按段外最佳断点历史：入口指纹相同也可能切在不同
+            // 下标，回投余量与页最近贡献随之不同（Codex review19 P1）——缓存
+            // 读值不可信，保守执行。
+            readdiag_note(
+                j,
+                cache.deps.dynamic_cs,
+                &format!("page reset in segment (resets={})", cache.page_resets),
+            );
+            return Err(
+                "段读装配状态（段内发生页重置（断页或页目标收紧重建），尾部读取依赖断点历史）",
+            );
+        }
+        Ok(())
     }
 
     /// 段读依赖闭包是否触及外部 I/O 原语（[`EXTERNAL_IO_CS`]）：`\immediate\write`
@@ -1469,14 +1622,7 @@ impl IncrementalTypesetter {
             Some(c) => (c.state_neutral, c.side_neutral),
             None => return Err("无缓存（合并段 / 前轮执行止于此段之前）"),
         };
-        if self.deps_read_assembly_state(&self.cache[j].as_ref().expect("已判 Some").deps) {
-            // 段内（直接或经宏体间接）读装配状态（`\pagetotal`/`\lastskip`/marks…）：
-            // 读值不进 `ValueState`/`SideEffects`，注入的缓存节点流会嵌入**录制时**
-            // 的页累计量/主列表尾部——前段编辑改变断页后读值即陈旧（Codex review
-            // P1-1）。词法引用只是入口，宏体内的读取必须沿当前宏体/`\let` 别名
-            // 递归才健全（Codex review P1-2）。这类段保守执行。
-            return Err("段读装配状态（页累计量/主列表尾部/marks，缓存嵌入录制时读值）");
-        }
+        self.assembly_read_verdict(j)?;
         if self.deps_touch_external_io(&self.cache[j].as_ref().expect("已判 Some").deps) {
             // 外部 I/O（`\immediate\write` 直写 VFS / `\input` 读文件）：注入缓存
             // 节点流不重放这些执行期副作用，跳过即丢写/用旧内容（Codex review
@@ -1626,6 +1772,8 @@ impl IncrementalTypesetter {
         // （Codex review B1）。`side_effects()` ~1µs/段，相对段执行毫秒级可忽略。
         let side_before = Some(sink_builder(&mut self.expander).side_effects());
         let entry_ctx = main_above_depth(sink_builder(&mut self.expander));
+        let tail_pre = TailReads::capture(sink_builder(&mut self.expander));
+        let resets_before = sink_builder(&mut self.expander).page_state.page.page_resets();
         let record_exp = pre_hint.unwrap_or_else(|| {
             incr_timed!(0, std::rc::Rc::new(StateSnapshot::capture(&self.expander)))
         });
@@ -1659,6 +1807,12 @@ impl IncrementalTypesetter {
             Some(SegmentCache {
                 contrib,
                 entry_ctx,
+                tail_pre,
+                page_resets: sink_builder(&mut self.expander)
+                    .page_state
+                    .page
+                    .page_resets()
+                    .saturating_sub(resets_before),
                 record_exp,
                 record_post,
                 deps,

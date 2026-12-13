@@ -232,6 +232,17 @@ pub struct PageBuilder {
     /// `split_up` 快路径会把 remainder 又吸回当前页。
     held_over_inserts: Vec<Node>,
     insert_seen: bool,
+    /// 累计页重置次数（`start_new_page` 不清零）。
+    ///
+    /// 段级复用闸用：段内若断页，`fire_up` 按**既有最佳断点**（`best` 下标与
+    /// `best_size`）切页并把余量回投贡献列表——最佳断点取决于页内更早材料与
+    /// 成本历史，不在段入口指纹内。段内随后对 `\lastskip` 等的读取会看到切页
+    /// 后的页态/回投余量，缓存值可能过期。计数让闸把「段内断过页」的尾部读取
+    /// 段保守执行；页目标收紧的整表重建也会重置页态。
+    ///
+    /// 回滚点快照（`LayoutBoundary`）会连此计数一起克隆/恢复——差值语义不受
+    /// 影响：`resets_before` 总在段执行前、回滚之后捕获。
+    page_resets: u64,
 }
 
 /// `process` 单节点处理结果。
@@ -287,6 +298,7 @@ impl PageBuilder {
             split_up_classes: HashSet::new(),
             held_over_inserts: Vec::new(),
             insert_seen: false,
+            page_resets: 0,
         }
     }
 
@@ -324,6 +336,33 @@ impl PageBuilder {
     /// 当前页是否为空（供收尾 eject 判断）。
     pub fn is_empty(&self) -> bool {
         !self.has_box
+    }
+
+    /// 页装配状态（段入口尾部读取指纹用）。
+    pub fn has_box(&self) -> bool {
+        self.has_box
+    }
+
+    pub fn insert_fingerprint(&self) -> (Vec<(usize, i64)>, Vec<usize>, Vec<usize>) {
+        let mut heights: Vec<_> = self.insert_heights.iter().map(|(&k, &v)| (k, v)).collect();
+        heights.sort_unstable();
+        let mut skips: Vec<_> = self.insert_skips_seen.iter().copied().collect();
+        skips.sort_unstable();
+        let mut split: Vec<_> = self.split_up_classes.iter().copied().collect();
+        split.sort_unstable();
+        (heights, skips, split)
+    }
+
+    pub fn zero_empty_state(&self) -> (bool, bool, bool) {
+        (
+            self.held_zero_empty.is_some(),
+            self.keep_zero_empty,
+            self.release_zero_without_topskip,
+        )
+    }
+
+    pub fn vsize_live(&self) -> Option<i64> {
+        self.vsize_live
     }
 
     pub fn page_dimen(&self, index: u8, output_active: bool) -> i64 {
@@ -1062,6 +1101,27 @@ impl PageBuilder {
             .unwrap_or(self.insert_penalties)
     }
 
+    /// 断页判定输入指纹（复用闸用，只读）：`(goal, stretch[4], shrink, depth)`。
+    ///
+    /// 段内断页点取决于这些量：页目标在页首按 `\vsize` 冻结，随后改 `\vsize`
+    /// 并恢复成旧值时目标仍可能不同；拉伸/收缩/深度参与 badness 与是否冲页。
+    /// 断页会重置 `last_contribution`/`prev_depth`，段内随后的 `\lastskip` 等
+    /// 读取值随之变化——入口只记 `page_total` 不足以判等。
+    pub fn break_metrics(&self) -> (i64, [i64; 4], i64, i64) {
+        (self.goal, self.stretch, self.shrink, self.depth)
+    }
+
+    /// insert 处理状态指纹（复用闸用，只读）：`(insert_seen, hold-over 数)`。
+    /// hold-over 的 insert 会在后续贡献到达时重试拆分，影响页断点落位。
+    pub fn insert_state(&self) -> (bool, usize) {
+        (self.insert_seen, self.held_over_inserts.len())
+    }
+
+    /// 累计页重置次数（复用闸用，只读）。
+    pub fn page_resets(&self) -> u64 {
+        self.page_resets
+    }
+
     /// `fire_up`（tex.web §709+）：按最佳断点打包页面、余下退回贡献、重置页面。
     fn fire_up(&mut self, contrib: &mut Vec<Node>) -> BoxNode {
         // tex.web fire_up 入口：先写 \outputpenalty（最佳断点的惩罚值），再打包
@@ -1204,6 +1264,7 @@ impl PageBuilder {
 
     /// `@<Start a new current page@>`（tex.web §373-376）。
     fn start_new_page(&mut self) {
+        self.page_resets = self.page_resets.saturating_add(1);
         self.page.clear();
         self.last_contribution = None;
         self.has_box = false;

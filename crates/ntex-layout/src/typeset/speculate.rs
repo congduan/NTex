@@ -90,6 +90,14 @@ const ASSEMBLY_READ_CS: &[&str] = &[
     "splitbotmarks",
 ];
 
+/// 可由段入口主列表尾部与页构建器指纹判等的纯读取。
+///
+/// 与 [`ASSEMBLY_READ_CS`] 的关系是**子集**：其余登记项（节点删除、页参数、
+/// marks 轮转）一律保守执行，判据按全集封闭推导（`assembly_read_verdict`），
+/// 新增装配读取只需登记 `ASSEMBLY_READ_CS`，忘了归类也是安全的一侧。
+const TAIL_READ_CS: &[&str] = &["lastskip", "lastkern", "lastpenalty", "lastnodetype", "prevdepth"];
+
+
 /// 外部输入与全局设施（RFC-3：投机执行器装哨兵，命中即 taint）。
 const EXTERNAL_INPUT_CS: &[&str] = &[
     "input",
@@ -404,6 +412,8 @@ impl IncrementalTypesetter {
         //    段内更早产出的 `\parskip`/`\vskip` 等节点顺序执行时就在胶水前面
         //    （现场：`[fil] [baselineskip glue] [行盒]`；插到最前会把两胶水换位）。
         let entry_ctx = main_above_depth(sink_builder(&mut self.expander));
+        let tail_pre = TailReads::capture(sink_builder(&mut self.expander));
+        let resets_before = sink_builder(&mut self.expander).page_state.page.page_resets();
         let mut full: Vec<Node> = r.contrib;
         if let Some((at, height)) = r.first_glue_pending {
             let b = sink_builder(&mut self.expander);
@@ -418,6 +428,14 @@ impl IncrementalTypesetter {
                 b.append(node.clone());
             }
         }
+        // 采纳注入每节点都会喂页构建器（`append` 内的断页触发点）——与顺序
+        // 执行同一路径，故同样按差值记录段内页重置数（复用闸见
+        // `SegmentCache::page_resets`）。
+        let page_resets = sink_builder(&mut self.expander)
+            .page_state
+            .page
+            .page_resets()
+            .saturating_sub(resets_before);
         if sink_builder(&mut self.expander).page_state.output_defined {
             self.output_routine = true;
         }
@@ -435,6 +453,8 @@ impl IncrementalTypesetter {
             self.cache[j] = Some(SegmentCache {
                 contrib: full,
                 entry_ctx,
+                tail_pre,
+                page_resets,
                 record_exp: std::rc::Rc::clone(state),
                 record_post: std::rc::Rc::clone(state),
                 deps,

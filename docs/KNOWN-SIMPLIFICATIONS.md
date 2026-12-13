@@ -387,3 +387,18 @@ demo1 六刀 + 输出例程刀 2/3/5 的修复登记；全部已提交，留作�
   `var(k).is_ok()` 在非 UTF-8 环境值（bash `$'\xff'` 可产生）下漏判，已按原
   `var_os` 口径修正）。R8 诊断现与 core 同走 OnceLock 缓存，进程内不再有
   "缓存/实时"两套读数。
+
+## 2026-12-13 增量闸与投机黑名单的保守面不对称（M5 阶段六第十六刀）
+- 位置：`ntex-layout/src/typeset/speculate.rs`（`SPEC_BLACKLIST` + 运行时 taint）vs
+  `incremental.rs::assembly_read_verdict`（`ASSEMBLY_READ_CS` / `TAIL_READ_CS` / `TailReads`）。
+- 现状：增量复用闸已把 `\lastskip`/`\lastkern`/`\lastpenalty`/`\lastnodetype`/`\prevdepth`
+  细化为「入口 `TailReads` 指纹判等」，而投机执行路径仍对同族原语一律 taint
+  （M6 待办 4「taint 面收窄」未做）。两条路径各自保守方向不同，**都不是缺陷**：
+  投机 fork 从窗口起点重新执行，读值天然是新算的，taint 只是白付性能。
+- 影响面：开启 `set_speculative`/`NTEX_THREADS>1` 时，含尾部读取的段仍顺序执行；
+  默认顺序路径无差异。
+- 收口方向：把 `TailReads` 指纹复用到投机窗口边界（与增量闸共用判据），或按
+  M6 待办 4「仅当读取落点在窗口边界时 taint」。
+- 另：`ASSEMBLY_READ_CS` 余集 19 项（marks 9 / `\pagetotal`+`\pagegoal` / `\lastbox` /
+  `\insertpenalties` / `\unskip`+`\unpenalty`+`\unkern`）在增量闸内仍保守执行；
+  `\lastbox`/`\un*` 是改写而非纯读，放开需要「主列表尾部可重建」，与当前注入模型冲突。

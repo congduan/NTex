@@ -1479,6 +1479,280 @@ mod incremental_tests {
         }
     }
 
+    #[test]
+    fn tail_read_drift_executes_and_matches_full() {
+        let src = "\\hsize 100pt\\vsize 200pt\\font\\tenrm=cmr10\\tenrm\n\nFirst line.\\par\\vskip 3pt\n\nRead: \\the\\lastskip\\par\n\nLast line.\\par\n";
+        let mut inc = IncrementalTypesetter::with_tfm_paginated();
+        inc.compile(src).expect("初始编译");
+        let segs = inc.segments().to_vec();
+        let first = segs.iter().position(|s| s.contains("First line")).unwrap();
+        let read = segs.iter().position(|s| s.contains("\\lastskip")).unwrap();
+        let changed = segs[first].replace("3pt", "7pt");
+        let edited = replace_segment(src, &segs, first, &changed);
+        let out = inc.edit(first, &changed).expect("增量编辑");
+        let mut full = IncrementalTypesetter::with_tfm_paginated();
+        let expected = full.compile(&edited).expect("全量编译");
+        assert_doc_eq(&out, &(expected.pages, expected.fonts), "尾部读取漂移".to_owned());
+        assert!(
+            inc.last_rejects()[read].is_some_and(|r| r.contains("主列表尾部/页累计量指纹漂移")),
+            "读取段应因指纹漂移执行：{:?}", inc.last_rejects()[read]
+        );
+        println!("tail drift reject: {:?}", inc.last_rejects()[read]);
+    }
+
+    #[test]
+    fn tail_read_before_later_edit_is_reused() {
+        let src = "\\hsize 100pt\\vsize 200pt\\font\\tenrm=cmr10\\tenrm\n\nFirst line.\\par\\vskip 3pt\n\nRead: \\the\\lastskip\\par\n\nLast line.\\par\n";
+        let mut inc = IncrementalTypesetter::with_tfm_paginated();
+        inc.compile(src).expect("初始编译");
+        let segs = inc.segments().to_vec();
+        let first = segs.iter().position(|s| s.contains("First line")).unwrap();
+        let read = segs.iter().position(|s| s.contains("\\lastskip")).unwrap();
+        assert!(first < read, "编辑段必须在读取段之前（回滚后读取段重放）");
+        // 只加 `\relax`（不产节点、不改状态）：读取段入口尾指纹必须逐位不变，
+        // 否则本锁只证明「更后面的段复用」，证明不了读取段经过指纹闸放行
+        // （Codex review18 P1-2）。
+        let changed = format!("{}\\relax ", segs[first]);
+        let edited = replace_segment(src, &segs, first, &changed);
+        let out = inc.edit(first, &changed).expect("增量编辑");
+        let mut full = IncrementalTypesetter::with_tfm_paginated();
+        let expected = full.compile(&edited).expect("全量编译");
+        assert_doc_eq(&out, &(expected.pages, expected.fonts), "尾部读取复用".to_owned());
+        // review18 P1-2 收口：`reused > 0` 只能证明「有段复用了」——读取段若被
+        // 执行（无拒绝理由但走了执行路径）同样满足。本编辑只改读取段之前的段
+        // （`\relax` 不产节点/不改状态），回滚起点 = `first`，其后每段都是复用
+        // 候选；断言「只执行编辑段本身、其余全复用」才真正钉住读取段经过指纹
+        // 闸放行（执行数 1 ↔ 读取段复用）。
+        assert_eq!(
+            inc.stats().executed,
+            1,
+            "只有被编辑的段应执行：{:?}",
+            inc.stats()
+        );
+        assert_eq!(
+            inc.stats().reused + inc.stats().executed,
+            segs.len(),
+            "应逐段复用：{:?}",
+            inc.stats()
+        );
+        assert!(
+            inc.last_rejects()[read].is_none(),
+            "读取段不应因装配读取拒绝：{:?}",
+            inc.last_rejects()[read]
+        );
+        println!(
+            "tail reuse: executed={} reused={} reject={:?}",
+            inc.stats().executed,
+            inc.stats().reused,
+            inc.last_rejects()[read]
+        );
+    }
+
+    /// **段内断页 + 尾部读取锁（Codex review19 P1）**：`fire_up` 按**既有最佳
+    /// 断点**（`best` 下标 / `best_size`）切页并把余量回投贡献列表——该断点取决于
+    /// 段之前的页面材料与成本历史（改一个不影响页累计量的惩罚值即可令切点后移），
+    /// 不在段入口指纹内。段内随后的尾部读取看到的是切页后的页态/回投余量，缓存
+    /// 读值不可信。锁：段内断过页的尾部读取段必须保守执行（拒绝理由点名断页），
+    /// 且增量与全量逐位一致。
+    #[test]
+    fn tail_read_in_page_firing_segment_executes() {
+        // `\vsize 18pt`：`A`/`B` 两行 + 6pt 胶水把页撑过目标，段内必触发
+        // `fire_up`；随后 `\vskip\the\lastskip` 是一次尾部读取。
+        let src = "\\hsize 100pt\\vsize 18pt\\font\\tenrm=cmr10\\tenrm\n\n\
+                   First.\\par\n\n\
+                   \\noindent A\\par\\vskip 6pt\\noindent B\\par\\vskip\\the\\lastskip\n\n\
+                   Tail.\\par\n";
+        let mut inc = IncrementalTypesetter::with_tfm_paginated();
+        inc.compile(src).expect("初始编译");
+        let segs = inc.segments().to_vec();
+        let first = segs.iter().position(|s| s.contains("First")).unwrap();
+        let read = segs
+            .iter()
+            .position(|s| s.contains("\\the\\lastskip"))
+            .unwrap();
+        assert!(first < read, "编辑段必须在读取段之前");
+        // 无漂移编辑（`\relax` 不产节点/不改状态）：读取段是复用候选，闸必须
+        // 因「段内断过页」拒绝它。
+        let changed = format!("{}\\relax ", segs[first]);
+        let edited = replace_segment(src, &segs, first, &changed);
+        let out = inc.edit(first, &changed).expect("增量编辑");
+        let mut full = IncrementalTypesetter::with_tfm_paginated();
+        let expected = full.compile(&edited).expect("全量编译");
+        assert_doc_eq(
+            &out,
+            &(expected.pages, expected.fonts),
+            "段内断页读取".to_owned(),
+        );
+        assert!(
+            inc.last_rejects()[read].is_some_and(|r| r.contains("段内发生页重置")),
+            "段内断页的尾部读取段应保守执行：{:?}",
+            inc.last_rejects()[read]
+        );
+        println!(
+            "firing read reject: {:?} executed={} reused={}",
+            inc.last_rejects()[read],
+            inc.stats().executed,
+            inc.stats().reused
+        );
+    }
+
+    #[test]
+    fn tail_read_has_box_drift_executes() {
+        let src = "\\hsize 100pt\\vsize 100pt\\topskip0pt\n\n\
+                   \\hrule height0pt depth0pt\\penalty-10000\n\n\
+                   \\relax\\vskip0pt\n\n\
+                   \\penalty-10000\\vskip\\the\\lastpenalty\n\n\
+                   Tail.\\par\n";
+        let mut inc = IncrementalTypesetter::with_tfm_paginated();
+        inc.compile(src).expect("初始编译");
+        let segs = inc.segments().to_vec();
+        let first = segs.iter().position(|s| s.contains("\\relax\\vskip0pt")).unwrap();
+        let read = segs.iter().position(|s| s.contains("\\the\\lastpenalty")).unwrap();
+        assert!(first < read);
+        let changed = segs[first].replace("\\relax", "\\hrule height0pt depth0pt");
+        let edited = replace_segment(src, &segs, first, &changed);
+        let out = inc.edit(first, &changed).expect("增量编辑");
+        let mut full = IncrementalTypesetter::with_tfm_paginated();
+        let expected = full.compile(&edited).expect("全量编译");
+        assert_doc_eq(&out, &(expected.pages, expected.fonts), "has_box 漂移".to_owned());
+        assert!(
+            inc.last_rejects()[read].is_some_and(|r| r.contains("主列表尾部/页累计量指纹漂移")),
+            "读取段应因 has_box 漂移执行：{:?}",
+            inc.last_rejects()[read]
+        );
+        println!("has_box drift reject: {:?}", inc.last_rejects()[read]);
+    }
+
+    #[test]
+    fn page_reset_rebuild_rejects_tail_read() {
+        let src = "\\hsize 100pt\\vsize 100pt\\topskip0pt\n\n\
+                   \\hrule height10pt depth0pt\n\n\
+                   \\vsize 20pt\\penalty123\\vskip\\the\\lastskip\n\n\
+                   Tail.\\par\n";
+        let mut inc = IncrementalTypesetter::with_tfm_paginated();
+        inc.compile(src).expect("初始编译");
+        let segs = inc.segments().to_vec();
+        let first = segs.iter().position(|s| s.contains("\\hrule height10pt")).unwrap();
+        let read = segs.iter().position(|s| s.contains("\\the\\lastskip")).unwrap();
+        assert!(first < read);
+        let changed = format!("{}\\relax ", segs[first]);
+        let edited = replace_segment(src, &segs, first, &changed);
+        let out = inc.edit(first, &changed).expect("增量编辑");
+        let mut full = IncrementalTypesetter::with_tfm_paginated();
+        let expected = full.compile(&edited).expect("全量编译");
+        assert_doc_eq(&out, &(expected.pages, expected.fonts), "页目标收紧重建".to_owned());
+        assert!(
+            inc.last_rejects()[read].is_some_and(|r| r.contains("段内发生页重置")),
+            "页目标收紧的尾部读取段应保守执行：{:?}",
+            inc.last_rejects()[read]
+        );
+        println!("page rebuild reject: {:?}", inc.last_rejects()[read]);
+    }
+
+    /// **页最近贡献回读锁（review18 P2，`\lastkern`）**：主列表被 page builder
+    /// 抽空后 `\lastkern` 回读页构建器记录的最近贡献（`boxes.rs` `last_kern`
+    /// 的空列表臂）。该读取属 [`TAIL_READ_CS`]，入口指纹必须覆盖——改前面的
+    /// `\kern` 宽度即令回读值漂移：复用会注入录制读值（5pt），全量读到 7pt。
+    /// 附精度断言：同一编辑下 `\lastpenalty` 读取段应**复用**（页最近惩罚仍是
+    /// 123，指纹逐位相同）——闸不能宽到把无漂移的读取也拒掉。
+    #[test]
+    fn page_last_kern_drift_rejects_kern_read_but_keeps_penalty_read() {
+        let src = "\\hsize 100pt\\vsize 500pt\\font\\tenrm=cmr10\\tenrm\n\n\
+                   \\kern 5pt\n\n\
+                   K: \\the\\lastkern\\par\n\n\
+                   \\penalty123\n\n\
+                   P: \\the\\lastpenalty\\par\n";
+        let mut inc = IncrementalTypesetter::with_tfm_paginated();
+        inc.compile(src).expect("初始编译");
+        let segs = inc.segments().to_vec();
+        let first = segs.iter().position(|s| s.contains("\\kern 5pt")).unwrap();
+        let kern_read = segs.iter().position(|s| s.contains("K: ")).unwrap();
+        let pen_read = segs.iter().position(|s| s.contains("P: ")).unwrap();
+        assert!(first < kern_read && kern_read < pen_read);
+        let changed = segs[first].replace("5pt", "7pt");
+        let edited = replace_segment(src, &segs, first, &changed);
+        let out = inc.edit(first, &changed).expect("增量编辑");
+        let mut full = IncrementalTypesetter::with_tfm_paginated();
+        let expected = full.compile(&edited).expect("全量编译");
+        assert_doc_eq(&out, &(expected.pages, expected.fonts), "页最近贡献漂移".to_owned());
+        assert!(
+            inc.last_rejects()[kern_read]
+                .is_some_and(|r| r.contains("主列表尾部/页累计量指纹漂移")),
+            "\\\\lastkern 读取段应因指纹漂移执行：{:?}",
+            inc.last_rejects()[kern_read]
+        );
+        assert_eq!(
+            inc.last_rejects()[pen_read], None,
+            "\\\\lastpenalty 读值未漂移（仍是 123），应复用：{:?}",
+            inc.last_rejects()[pen_read]
+        );
+        assert_eq!(
+            inc.stats().executed, 2,
+            "只应执行编辑段 + 漂移读取段：{:?}",
+            inc.stats()
+        );
+    }
+
+    /// **页最近贡献回读锁（review18 P2，`\lastpenalty`）**：改惩罚值即令
+    /// `\lastpenalty` 回读值漂移（123 → 456）——读取段必须执行，全量/增量
+    /// 逐位一致。
+    #[test]
+    fn page_last_penalty_drift_rejects_penalty_read() {
+        let src = "\\hsize 100pt\\vsize 500pt\\font\\tenrm=cmr10\\tenrm\n\n\
+                   \\hbox{X}\\par\n\n\
+                   \\penalty123\n\n\
+                   P: \\the\\lastpenalty\\par\n";
+        let mut inc = IncrementalTypesetter::with_tfm_paginated();
+        inc.compile(src).expect("初始编译");
+        let segs = inc.segments().to_vec();
+        let pen = segs
+            .iter()
+            .position(|s| s.contains("\\penalty123") && !s.contains("P: "))
+            .unwrap();
+        let read = segs.iter().position(|s| s.contains("P: ")).unwrap();
+        assert!(pen < read);
+        let changed = segs[pen].replace("123", "456");
+        let edited = replace_segment(src, &segs, pen, &changed);
+        let out = inc.edit(pen, &changed).expect("增量编辑");
+        let mut full = IncrementalTypesetter::with_tfm_paginated();
+        let expected = full.compile(&edited).expect("全量编译");
+        assert_doc_eq(&out, &(expected.pages, expected.fonts), "页最近惩罚漂移".to_owned());
+        assert!(
+            inc.last_rejects()[read]
+                .is_some_and(|r| r.contains("主列表尾部/页累计量指纹漂移")),
+            "\\\\lastpenalty 读取段应因指纹漂移执行：{:?}",
+            inc.last_rejects()[read]
+        );
+    }
+
+    /// **页目标漂移锁（Codex review18 P1-1）**：页目标在页首按 `\\vsize` 冻结，
+    /// 其后改 `\\vsize` 并恢复到同值时入口 `page_total`/尾节点完全相同而目标不同
+    /// ——段内断页点因此不同，断页会把页最近贡献重置（`\\lastpenalty` 读出 0）。
+    /// 入口指纹漏记 `goal/stretch/shrink/depth` 时该段被误复用（录制读值 0 被
+    /// 注入，全量读到 123）。锁：漂移必执行且增量与全量逐位一致。
+    #[test]
+    fn page_goal_drift_rejects_tail_read() {
+        let src = "\\hsize 100pt\\vsize 100pt\\font\\tenrm=cmr10\\tenrm\n\n\\vskip 90pt\\hbox{A}\\par\n\n\\vsize 300pt\n\n\\vskip 15pt\\penalty123 R: \\the\\lastpenalty\\par\n";
+        let mut inc = IncrementalTypesetter::with_tfm_paginated();
+        inc.compile(src).expect("初始编译");
+        let segs = inc.segments().to_vec();
+        let first = segs.iter().position(|s| s.contains("\\vsize 100pt")).unwrap();
+        let read = segs.iter().position(|s| s.contains("\\lastpenalty")).unwrap();
+        let changed = segs[first].replace("\\vsize 100pt", "\\vsize 300pt");
+        let edited = replace_segment(src, &segs, first, &changed);
+        let out = inc.edit(first, &changed).expect("增量编辑");
+        let mut full = IncrementalTypesetter::with_tfm_paginated();
+        let expected = full.compile(&edited).expect("全量编译");
+        assert_doc_eq(&out, &(expected.pages, expected.fonts), "页目标漂移".to_owned());
+        assert!(
+            inc.last_rejects()[read]
+                .is_some_and(|r| r.contains("主列表尾部/页累计量指纹漂移")),
+            "读取段应因页目标漂移执行：{:?}",
+            inc.last_rejects()[read]
+        );
+        println!("goal drift reject: {:?}", inc.last_rejects()[read]);
+    }
+
     /// **宏体间接读装配状态不复用（Codex review P1-2）**：`lex_deps` 只扫段文本，
     /// 段调用 `\showtotal`（宏体读 `\the\pagetotal`）时表层依赖里只有 `showtotal`
     /// ——闸必须沿当前宏体递归才看得到读取。锁：该段被拒绝（拒绝理由含「装配
