@@ -2805,4 +2805,145 @@ mod incremental_tests {
         );
     }
 
+
+
+    // ---------- 第十九刀：增量编辑 fuzz 扩形状暴露的两处接缝回归锁 ----------
+
+    /// 可观察的 MemVfs（`set_vfs` 吃掉 Box，用 Rc 留观察句柄）。
+    #[derive(Debug, Clone)]
+    struct ObsVfs(std::rc::Rc<std::cell::RefCell<ntex_io::MemVfs>>);
+
+    impl ObsVfs {
+        fn pair() -> (Self, Self) {
+            let rc = std::rc::Rc::new(std::cell::RefCell::new(ntex_io::MemVfs::new()));
+            (Self(rc.clone()), Self(rc))
+        }
+        fn text(&self, path: &str) -> String {
+            String::from_utf8_lossy(self.0.borrow().get(path).unwrap_or(b"")).into_owned()
+        }
+    }
+
+    impl ntex_io::Vfs for ObsVfs {
+        fn read(&mut self, p: &str) -> std::io::Result<Option<Vec<u8>>> {
+            self.0.borrow_mut().read(p)
+        }
+        fn write(&mut self, p: &str, b: &[u8]) -> std::io::Result<()> {
+            self.0.borrow_mut().write(p, b)
+        }
+        fn append(&mut self, p: &str, b: &[u8]) -> std::io::Result<()> {
+            self.0.borrow_mut().append(p, b)
+        }
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    fn write_doc() -> String {
+        let mut s = String::from("\\hsize 300pt\n\\vsize 320pt\n\\parindent 0pt\n");
+        s.push_str(&font_preamble());
+        s.push_str("\\openout0=b19reg.txt\n\n");
+        for i in 0..20 {
+            s.push_str(&format!(
+                "\\immediate\\write0{{line-{i}}} engine keeps checkpoint each paragraph.\\par\n\n"
+            ));
+        }
+        s.push_str("\\par\n");
+        s
+    }
+
+    /// **接缝 D 回归锁**（第十九刀）：`edit` 回滚到段边界后，
+    /// `\immediate\write` 的落盘字节必须按快照还原，重放段只写一次。
+    /// 反事实：短路 `vfs_restore` → 文件出现重复行 → 本测试红。
+    #[test]
+    fn immediate_write_rollback_restores_vfs_bytes() {
+        let doc = write_doc();
+        let (inj, obs) = ObsVfs::pair();
+        let mut inc = IncrementalTypesetter::with_tfm_paginated();
+        inc.set_vfs(Box::new(inj));
+        inc.compile(&doc).expect("compile");
+        let segs = inc.segments().to_vec();
+        let k = segs
+            .iter()
+            .position(|s| s.contains("line-15"))
+            .expect("write segment 15");
+        let new_text = segs[k].replace("line-15", "line-EDIT-15");
+        let expected = {
+            let mut out = String::new();
+            for (i, seg) in segs.iter().enumerate() {
+                if i == k {
+                    out.push_str(&new_text);
+                } else {
+                    out.push_str(seg);
+                }
+            }
+            out
+        };
+        inc.edit(k, &new_text).expect("edit");
+        let (inj2, obs2) = ObsVfs::pair();
+        let mut fresh = IncrementalTypesetter::with_tfm_paginated();
+        fresh.set_vfs(Box::new(inj2));
+        fresh.compile(&expected).expect("fresh compile");
+        assert_eq!(
+            obs.text("b19reg.txt"),
+            obs2.text("b19reg.txt"),
+            "增量编辑后的写流字节必须等于全新全量编译"
+        );
+        assert!(obs.text("b19reg.txt").contains("line-EDIT-15"));
+    }
+
+    /// **接缝 E 回归锁**（第十九刀）：含 `\parshape` 文档编辑后，缓存行盒按旧
+    /// 行宽烘焙会与全新全量编译逐位不等；保守整篇重放锁死一致性。
+    /// 反事实：短路 `parshape_doc` 闸 → 复用旧行盒 → 本测试红。
+    #[test]
+    fn parshape_doc_edit_replays_and_matches_fresh() {
+        let mut doc = String::from("\\hsize 300pt\n\\vsize 320pt\n\\parindent 0pt\n");
+        doc.push_str(&font_preamble());
+        doc.push('\n'); // header-only 段 0
+        for i in 0..24 {
+            if i % 3 == 0 {
+                let (ind1, w1, ind2, w2) = (20, 260, 40, 220);
+                doc.push_str(&format!(
+                    "E {i} \\parshape 2 {ind1}pt {w1}pt {ind2}pt {w2}pt\n{}\n\n",
+                    words_paragraph(i)
+                ));
+            } else {
+                doc.push_str(&format!("E {i} {}\n\n", words_paragraph(i)));
+            }
+        }
+        doc.push_str("\\par\n");
+        let mut inc = IncrementalTypesetter::with_tfm_paginated();
+        let out = inc.compile(&doc).expect("compile");
+        assert!(out.pages.len() >= 2);
+        let segs = inc.segments().to_vec();
+        let k = segs.iter().position(|s| s.contains("\\parshape 2 20pt")).expect("parshape 段");
+        let new_text = segs[k].replace(
+            "\\parshape 2 20pt 260pt 40pt 220pt",
+            "\\parshape 2 24pt 250pt 44pt 210pt",
+        );
+        let expected = {
+            let mut o = String::new();
+            for (i, seg) in segs.iter().enumerate() {
+                o.push_str(if i == k { &new_text } else { seg });
+            }
+            o
+        };
+        let got = inc.edit(k, &new_text).expect("edit");
+        let mut fresh = IncrementalTypesetter::with_tfm_paginated();
+        let reference = fresh.compile(&expected).expect("fresh compile");
+        assert_eq!(got.pages, reference.pages, "parshape 编辑后必须逐位一致");
+        assert_eq!(got.page_counts, reference.page_counts);
+        assert_eq!(inc.stats().reused, 0, "含 parshape 文档应保守整篇重放");
+    }
+
+    fn words_paragraph(i: usize) -> String {
+        let mut s = String::new();
+        for w in 0..40 {
+            s.push_str(WORDS[(i * 7 + w * 3) % WORDS.len()]);
+            s.push(' ');
+        }
+        s.pop();
+        s
+    }
+
+
 }

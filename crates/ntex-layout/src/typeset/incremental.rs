@@ -107,6 +107,85 @@ use ntex_core::incremental::snapshot::{
     SegmentDeps, StateSnapshot,
 };
 
+// ---------- VFS 写流日志：让 `\immediate\write` 的落盘副作用参与检查点 ----------
+//
+// `\immediate\write` 在 expand 层直写 `Vfs::append`（io.rs），不产生节点、不在
+// `ValueState`/`SideEffects` 面内——增量回滚只还原 expander 状态与排版状态，
+// VFS 内容在回滚后仍是上一轮的。重放从回滚点起重新执行含 `\immediate\write`
+// 的段时，写流再次 append → 文件出现重复行（第十九刀形状 D 抓到：编辑段 26
+// 后增量文件比全量多 `D-line-23..29` 一轮）。
+//
+// 修法：`set_vfs` 把宿主 VFS 裹进 [`WriteJournal`]（共享句柄留在本层），在回滚点
+// 随 expander 检查点一起记录"所有被写过路径的当前字节"，`edit` 回滚时先按快照
+// 还原 VFS，再重放——前段写保留、被重放段的写只落一次。**不改 ntex-core 的原语
+// 语义**：`\immediate\write` 仍是直写，只是经由一层可快照/还原的 VFS 装饰器。
+/// 记录所有被写路径，支持按路径快照/还原（路径由 `write`/`append` 自动登记）。
+#[derive(Debug)]
+struct WriteJournal {
+    inner: Box<dyn ntex_io::Vfs>,
+    touched: std::collections::BTreeSet<String>,
+}
+
+impl WriteJournal {
+    fn new(inner: Box<dyn ntex_io::Vfs>) -> Self {
+        Self {
+            inner,
+            touched: std::collections::BTreeSet::new(),
+        }
+    }
+
+    fn snapshot(&mut self) -> Vec<(String, Option<Vec<u8>>)> {
+        self.touched
+            .iter()
+            .map(|p| {
+                let bytes = self.inner.read(p).ok().flatten();
+                (p.clone(), bytes)
+            })
+            .collect()
+    }
+
+    fn restore(&mut self, snap: &[(String, Option<Vec<u8>>)]) -> Result<()> {
+        for (path, bytes) in snap {
+            self.inner
+                .write(path, bytes.as_deref().unwrap_or(b""))
+                .map_err(|e| Error::io("VFS 回滚", path.clone(), e))?;
+            self.touched.insert(path.clone());
+        }
+        Ok(())
+    }
+}
+
+/// `Vfs` 装饰器：写侧登记路径后透传给内层；读侧原样透传。
+#[derive(Debug, Clone)]
+struct JournalVfs(std::rc::Rc<std::cell::RefCell<WriteJournal>>);
+
+impl ntex_io::Vfs for JournalVfs {
+    fn read(&mut self, path: &str) -> std::io::Result<Option<Vec<u8>>> {
+        self.0.borrow_mut().inner.read(path)
+    }
+    fn write(&mut self, path: &str, bytes: &[u8]) -> std::io::Result<()> {
+        let mut j = self.0.borrow_mut();
+        j.touched.insert(path.to_owned());
+        j.inner.write(path, bytes)
+    }
+    fn append(&mut self, path: &str, bytes: &[u8]) -> std::io::Result<()> {
+        let mut j = self.0.borrow_mut();
+        j.touched.insert(path.to_owned());
+        j.inner.append(path, bytes)
+    }
+    fn create_dir_all(&mut self, path: &str) -> std::io::Result<()> {
+        self.0.borrow_mut().inner.create_dir_all(path)
+    }
+    fn file_mtime(&mut self, path: &str) -> std::io::Result<Option<u64>> {
+        self.0.borrow_mut().inner.file_mtime(path)
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+type VfsSnapshot = Vec<(String, Option<Vec<u8>>)>;
+
 // Test-only phase clock. The release library has no clock reads or counter writes.
 #[cfg(test)]
 thread_local! {
@@ -268,6 +347,10 @@ struct SideEffects {
     space_factor: i64,
     noindent_next: bool,
     align_stack: Vec<(AlignDir, AlignCtx)>,
+    /// `\parshape` 镜像（`set_parshape` 推送）——行盒按它烘焙，必须参与复用闸与还原。
+    /// 第十九刀形状 E：编辑改 `\parshape` 后，不比较它就会复用旧宽度烘焙的行盒。
+    parshape: Vec<(i64, i64)>,
+    parshape_stack: Vec<Vec<(i64, i64)>>,
     last_par_line: i64,
     font_cs_names: Vec<Option<String>>,
     current_font: FontId,
@@ -606,6 +689,8 @@ struct DocBoundary {
 struct RollbackPoint {
     exp: std::rc::Rc<StateSnapshot>,
     layout: LayoutBoundary,
+    /// `\immediate\write` 落盘字节快照（`set_vfs` 未注入 → `None`）。
+    vfs: Option<VfsSnapshot>,
 }
 
 /// 回滚点稀疏化间隔：每这么多段刷新一个回滚点（末段必刷）。
@@ -744,6 +829,11 @@ pub struct IncrementalTypesetter {
     /// 观测到 `\output` 例程：页面改道 box255 + 例程，注入路径不执行例程，
     /// 此后禁用缓存复用（保守全量重排，正确性优先）。
     output_routine: bool,
+    /// 文档含 `\parshape`：段缓存的节点流按录制时的行宽烘焙，而 `\parshape`
+    /// 改变行宽后**后续非 parshape 段**也会间接重新折行（第十九刀形状 E 现场：
+    /// 编辑一个 `\parshape` 段后复用其后 23 段 → 页 0 逐位不等）。词法依赖闸
+    /// 覆盖不到这种间接影响，保守全量重放，正确性优先（战报登记为何不能安全复用）。
+    parshape_doc: bool,
     /// 最近一次 `edit` 重放中各段的缓存拒绝原因（判定时刻记录；`None` = 复用了
     /// 缓存，或该段无可复用缓存——被编辑段/首次执行/合并段）。
     rejects: Vec<Option<&'static str>>,
@@ -777,6 +867,8 @@ pub struct IncrementalTypesetter {
     preload_hyphen_done: bool,
     /// 内嵌格式 VFS 兜底层是否已包（[`Self::use_embedded_format`] 幂等标记）。
     embedded_vfs_installed: bool,
+    /// 写流日志句柄（`set_vfs` 注入时创建；回滚点保存 VFS 快照的载体）。
+    vfs_journal: Option<std::rc::Rc<std::cell::RefCell<WriteJournal>>>,
     /// M6 投机并行开关（见 [`Self::set_speculative`]）。
     ///
     /// 默认由环境变量 `NTEX_THREADS` 决定：未设或 `1` = 关闭（顺序路径，
@@ -795,6 +887,7 @@ impl IncrementalTypesetter {
             bounds: Vec::new(),
             cache: Vec::new(),
             output_routine: false,
+            parshape_doc: false,
             rejects: Vec::new(),
             stats: IncrementalStats::default(),
             fallback_font: None,
@@ -806,6 +899,7 @@ impl IncrementalTypesetter {
             preload_hyphen: false,
             preload_hyphen_done: false,
             embedded_vfs_installed: false,
+            vfs_journal: None,
             spec_enabled: std::env::var("NTEX_THREADS")
                 .ok()
                 .and_then(|s| s.parse::<usize>().ok())
@@ -967,8 +1061,27 @@ impl IncrementalTypesetter {
     }
 
     /// 注入 VFS 后端（`\input`/`\write` 等副作用原语的文件接口）。
+    ///
+    /// 裹一层 [`WriteJournal`]：回滚点能快照/还原 `\immediate\write` 的落盘
+    /// 字节（见本文件顶部 VFS 日志注释与第十九刀形状 D）。
     pub fn set_vfs(&mut self, vfs: Box<dyn ntex_io::Vfs>) {
-        self.expander.set_vfs(vfs);
+        let journal = std::rc::Rc::new(std::cell::RefCell::new(WriteJournal::new(vfs)));
+        self.vfs_journal = Some(std::rc::Rc::clone(&journal));
+        self.expander
+            .set_vfs(Box::new(JournalVfs(std::rc::Rc::clone(&journal))));
+    }
+
+    /// 当前 VFS 写侧快照（无注入 VFS / 无写路径 → `None`/空）。
+    fn vfs_snapshot(&self) -> Option<VfsSnapshot> {
+        self.vfs_journal.as_ref().map(|j| j.borrow_mut().snapshot())
+    }
+
+    /// 把 VFS 写侧还原到快照（无注入 VFS → 空操作）。
+    fn vfs_restore(&self, snap: Option<&VfsSnapshot>) -> Result<()> {
+        match (self.vfs_journal.as_ref(), snap) {
+            (Some(j), Some(s)) => j.borrow_mut().restore(s),
+            _ => Ok(()),
+        }
     }
 
     /// 当前段列表（切段结果）。
@@ -1005,6 +1118,7 @@ impl IncrementalTypesetter {
         self.bounds = (0..=n).map(|_| None).collect();
         self.cache = (0..n).map(|_| None).collect();
         self.output_routine = false;
+        self.parshape_doc = source.contains("\\parshape");
         self.rejects = vec![None; n];
         self.stats = IncrementalStats::default();
         // 格式开关先落引擎（与 `Typesetter::typeset*` 同序）：UTF-8 输入要在
@@ -1077,12 +1191,21 @@ impl IncrementalTypesetter {
         // 1) 回滚到段 start 前（expand 检查点整体还原 + 排版状态整体还原 +
         //    shipped 截断——之后页面的逐位一致由重放重新装配保证）。
         {
-            let rp = self.bounds[start]
-                .as_ref()
-                .and_then(|b| b.rollback.as_ref())
-                .expect("上方已筛选回滚点");
-            rp.exp.restore_to(&mut self.expander);
-            rp.layout.restore_full(sink_builder(&mut self.expander));
+            let (exp, layout, vfs) = {
+                let rp = self.bounds[start]
+                    .as_ref()
+                    .and_then(|b| b.rollback.as_ref())
+                    .expect("上方已筛选回滚点");
+                (
+                    std::rc::Rc::clone(&rp.exp),
+                    rp.layout.clone(),
+                    rp.vfs.clone(),
+                )
+            };
+            exp.restore_to(&mut self.expander);
+            layout.restore_full(sink_builder(&mut self.expander));
+            // VFS 写侧先按回滚点还原，再重放——前段写保留，重放段只写一次。
+            self.vfs_restore(vfs.as_ref())?;
         }
         // UTF-8 输入默认与全量入口同口径（用户源里显式的 \utfinputmode=0 仍
         // 后写覆盖）。**放在回滚之后**：回滚把 expander 整体还原成检查点时刻的
@@ -1155,6 +1278,10 @@ impl IncrementalTypesetter {
             // 其余按复用判定。
             let outcome: std::result::Result<ReuseVerdict, &'static str> = if j == index {
                 Err("被编辑段（必算）")
+            } else if self.parshape_doc {
+                // `\parshape` 改行宽，其后段的缓存行盒按旧宽度烘焙；词法依赖闸
+                // 覆盖不到间接折行影响，整篇保守重放（战报登记）。
+                Err("含 \\parshape 文档：行宽影响间接折行，保守全量重放")
             } else if self.output_routine {
                 match delta.as_ref() {
                     Some(d) => incr_timed!(7, self.output_reuse_verdict(j, d)),
@@ -1874,7 +2001,8 @@ impl IncrementalTypesetter {
                 None => std::rc::Rc::new(StateSnapshot::capture(&self.expander)),
             };
             let layout = incr_timed!(6, LayoutBoundary::capture(self.builder_mut()));
-            Some(RollbackPoint { exp, layout })
+            let vfs = self.vfs_snapshot();
+            Some(RollbackPoint { exp, layout, vfs })
         } else {
             None
         };

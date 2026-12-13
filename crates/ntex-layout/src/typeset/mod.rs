@@ -1524,6 +1524,8 @@ impl NodeBuilder {
             space_factor: self.space_factor,
             noindent_next: self.noindent_next,
             align_stack: self.align_stack.clone(),
+            parshape: self.parshape.clone(),
+            parshape_stack: self.parshape_stack.clone(),
             last_par_line: self.last_par_line,
             font_cs_names: self.font_cs_names.clone(),
             current_font: self.current_font,
@@ -1596,6 +1598,8 @@ impl NodeBuilder {
         self.space_factor = s.space_factor;
         self.noindent_next = s.noindent_next;
         self.align_stack = s.align_stack.clone();
+        self.parshape = s.parshape.clone();
+        self.parshape_stack = s.parshape_stack.clone();
         self.last_par_line = s.last_par_line;
         self.font_cs_names = s.font_cs_names.clone();
         self.current_font = s.current_font;

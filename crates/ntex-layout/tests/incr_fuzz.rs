@@ -1,6 +1,56 @@
 //! Deterministic paragraph edits: incremental output must equal a fresh compile.
+//!
+//! 第十九刀：文档形状从 1 种（A：plain 段落/行内数学/显示数学/hangindent/marks/
+//! count0）扩到 5 种：
+//! - B：`\output` 自定义例程（例程内 `\count0` 自增 + `\mark`，`\penalty-10000` 强制断页）；
+//! - C：insert/脚注跨页拆分（`\insert254` + `\skip254`，单段超长脚注文本逼拆分）；
+//! - D：`\immediate\write` / `\openout` 文件流（run 结束按落盘字节逐字节对拍）；
+//! - E：`\halign` 对齐表 + `\parshape` 变宽段落。
+//!
+//! 每个形状都按同一套「挑段替换/追加/截短」随机编辑，并与全新
+//! `IncrementalTypesetter::compile(expected_doc)` 逐位比较 pages/page_counts/fonts；
+//! 形状 D 另加文件字节比较。每 8 轮对拍 `Typesetter::typeset_dvi` 全量引擎路径。
 
 use fastrand::Rng;
+
+/// 可在测试侧保留句柄、事后读回内容的 VFS（`set_vfs` 吃掉 Box，故用 Rc 共享）。
+#[derive(Debug, Clone)]
+struct SharedMemVfs(std::rc::Rc<std::cell::RefCell<ntex_io::MemVfs>>);
+
+impl SharedMemVfs {
+    /// 返回（注入用句柄，观察用句柄）——两者共享同一份内容。
+    fn pair() -> (Self, Self) {
+        let rc = std::rc::Rc::new(std::cell::RefCell::new(ntex_io::MemVfs::new()));
+        (Self(rc.clone()), Self(rc))
+    }
+
+    fn bytes(&self, path: &str) -> Vec<u8> {
+        self.0
+            .borrow()
+            .get(path)
+            .map(|b| b.to_vec())
+            .unwrap_or_default()
+    }
+}
+
+impl ntex_io::Vfs for SharedMemVfs {
+    fn read(&mut self, path: &str) -> std::io::Result<Option<Vec<u8>>> {
+        self.0.borrow_mut().read(path)
+    }
+    fn write(&mut self, path: &str, bytes: &[u8]) -> std::io::Result<()> {
+        self.0.borrow_mut().write(path, bytes)
+    }
+    fn append(&mut self, path: &str, bytes: &[u8]) -> std::io::Result<()> {
+        self.0.borrow_mut().append(path, bytes)
+    }
+    fn create_dir_all(&mut self, path: &str) -> std::io::Result<()> {
+        self.0.borrow_mut().create_dir_all(path)
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
 use ntex_layout::typeset::{IncrementalTypesetter, Typesetter};
 
 const SEED: u64 = 0x4E54_5835_4D35_4631;
@@ -43,6 +93,21 @@ fn body(i: usize) -> String {
     }
     s
 }
+
+/// 生成一个长「脚注体」（单段，无空行——plain `\footnote` 非 `\long`）。
+fn long_note(i: usize, count: usize) -> String {
+    let mut s = String::new();
+    for w in 0..count {
+        s.push_str(WORDS[(i * 11 + w * 3) % WORDS.len()]);
+        s.push(' ');
+    }
+    s.pop();
+    s
+}
+
+// ---------------------------------------------------------------------------
+// 形状 A：原有 plain 文档（保留原逻辑）
+// ---------------------------------------------------------------------------
 
 fn build_doc() -> String {
     let mut s = String::from(
@@ -104,15 +169,304 @@ fn toggle(s: &str, a: &str, b: &str) -> String {
     }
 }
 
-fn run(rounds: usize, deep: bool) {
-    let seed = std::env::var("NTEX_INCR_FUZZ_SEED")
+/// 300 轮累积编辑后段可能退化为单句/无 WORDS 词——此时改走安全追加，
+/// 避免 fuzz 因**样例生成**失败中断（案例生成问题 ≠ 引擎分歧）。
+fn word_edit(old: &str, rng: &mut Rng) -> String {
+    match WORDS.iter().position(|w| old.contains(w)) {
+        Some(position) => {
+            let replacement = WORDS[(position + rng.usize(1..WORDS.len())) % WORDS.len()];
+            old.replacen(WORDS[position], replacement, 1)
+        }
+        None => format!("{} Extra words.\n\n", old.trim_end()),
+    }
+}
+
+/// 去掉末句；不足两句时安全追加（同上）。
+fn drop_last_sentence(old: &str) -> String {
+    let trimmed = old.trim_end();
+    if let Some(end) = trimmed.rfind('.') {
+        if let Some(previous) = trimmed[..end].rfind(". ") {
+            return format!("{}\n\n", &trimmed[..=previous]);
+        }
+    }
+    format!("{} More words.\n\n", trimmed)
+}
+
+// ---------------------------------------------------------------------------
+// 形状 B/C/D/E：参数化构建 + 编辑
+// ---------------------------------------------------------------------------
+
+const HEADER: &str = "\
+\\hsize 300pt\n\\vsize 320pt\n\\parindent 0pt\n\
+\\font\\tenrm=cmr10\n\\tenrm\n\
+\\textfont0=\\tenrm \\scriptfont0=\\tenrm \\scriptscriptfont0=\\tenrm\n";
+
+fn build_b() -> String {
+    let mut s = String::from(HEADER);
+    s.push_str("\\count0=1\n");
+    s.push_str(
+        "\\output={\\global\\advance\\count0 by 1 \\mark{OUT\\the\\count0} \\shipout\\box255}\n\n",
+    );
+    for i in 0..30 {
+        s.push_str(&format!("Bfuzz {} ", i));
+        s.push_str(&body(i));
+        if i % 6 == 5 {
+            s.push_str("\\par\\penalty-10000 ");
+        }
+        s.push_str("\n\n");
+    }
+    s.push_str("\\par\n");
+    s
+}
+
+fn build_c() -> String {
+    let mut s = String::from(HEADER);
+    s.push_str("\\chardef\\footins=254\n\\skip254=10pt\n\n");
+    for i in 0..30 {
+        s.push_str(&format!("Cfuzz {} ", i));
+        s.push_str(&body(i));
+        s.push(' ');
+        if i % 7 == 3 {
+            // 单段超长脚注文本：逼 insert split 跨页。
+            s.push_str(&format!(
+                "\\insert254{{Cfuzz note {} {} }}\\skip254 ",
+                i,
+                long_note(i, 60)
+            ));
+        }
+        s.push_str("\n\n");
+    }
+    s.push_str("\\par\n");
+    s
+}
+
+fn build_d() -> String {
+    let mut s = String::from(HEADER);
+    s.push_str("\\openout0=b19out.txt\n\n");
+    for i in 0..30 {
+        s.push_str(&format!(
+            "Dfuzz {} \\immediate\\write0{{D-line-{}}} {}\n\n",
+            i,
+            i,
+            body(i)
+        ));
+    }
+    s.push_str("\\par\n");
+    s
+}
+
+fn build_e() -> String {
+    let mut s = String::from(HEADER);
+    // 段 0 只放头定义（与 A/B/C/D 同形）：头定义与正文混在首段会触发
+    // 一个既有的「首段复用 → 空页」接缝（见战报残留项），与本刀 shapes 无关。
+    s.push('\n');
+    for i in 0..24 {
+        match i % 6 {
+            0 | 1 => {
+                s.push_str(&format!("Efuzz {} ", i));
+                s.push_str(&body(i));
+                s.push_str("\n\n");
+            }
+            2 => {
+                // 整块 halign 放同一段（内部不得有空行——会切段）。
+                s.push_str("\\halign{#\\hfil&\\hfil#\\cr\n");
+                for row in 0..4 {
+                    s.push_str(&format!(
+                        "Efuzz row {} col a & cell {}\\cr\n",
+                        row,
+                        WORDS[(i + row) % WORDS.len()]
+                    ));
+                }
+                s.push_str("}\n\n");
+            }
+            _ => {
+                s.push_str(&format!("Efuzz {} ", i));
+                s.push_str("\\parshape 2 20pt 260pt 40pt 220pt\n");
+                s.push_str(&body(i));
+                s.push_str("\n\n");
+            }
+        }
+    }
+    s.push_str("\\par\n");
+    s
+}
+
+/// 形状规格：`ops` 个编辑操作；`pick` 返回该操作可用段下标（header 操作固定 [0]）；
+/// `edit` 据操作与随机数生成新段文本；`write_path` 为需要逐字节对拍的落盘文件。
+struct ShapeSpec {
+    name: &'static str,
+    build: fn() -> String,
+    ops: usize,
+    pick: fn(&[String], usize) -> Vec<usize>,
+    edit: fn(&str, usize, &mut Rng) -> String,
+    write_path: Option<&'static str>,
+}
+
+fn body_candidates(segments: &[String], marker: &str) -> Vec<usize> {
+    segments
+        .iter()
+        .enumerate()
+        .filter_map(|(k, s)| {
+            (k > 0 && s.starts_with(marker) && !s.contains("\\parshape")).then_some(k)
+        })
+        .collect()
+}
+
+fn spec_b() -> ShapeSpec {
+    ShapeSpec {
+        name: "B",
+        build: build_b,
+        ops: 5,
+        pick: |segments, op| {
+            if op == 3 {
+                vec![0]
+            } else if op == 4 {
+                segments
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(k, s)| {
+                        (s.contains("\\penalty-10000") || s.contains("\\penalty 10000"))
+                            .then_some(k)
+                    })
+                    .collect()
+            } else {
+                body_candidates(segments, "Bfuzz")
+            }
+        },
+        edit: |old, op, rng| match op {
+            0 => word_edit(old, rng),
+            1 => format!("{} Extra sentence $x+y=z$ ends here. ", old.trim_end()) + "\n\n",
+            2 => drop_last_sentence(old),
+            3 => toggle(old, "\\vsize 320pt", "\\vsize 280pt"),
+            4 => toggle(old, "\\penalty-10000", "\\penalty 10000"),
+            _ => unreachable!(),
+        },
+        write_path: None,
+    }
+}
+
+fn spec_c() -> ShapeSpec {
+    ShapeSpec {
+        name: "C",
+        build: build_c,
+        ops: 4,
+        pick: |segments, op| {
+            if op == 3 {
+                vec![0]
+            } else if op == 2 {
+                segments
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(k, s)| s.contains("\\insert254").then_some(k))
+                    .collect()
+            } else {
+                body_candidates(segments, "Cfuzz")
+            }
+        },
+        edit: |old, op, rng| match op {
+            0 => word_edit(old, rng),
+            1 => format!("{} More words about the insert mechanism. ", old.trim_end()) + "\n\n",
+            2 => {
+                // 截短脚注体：只改 `\insert254{...}` 大括号内的注文，保留 `}` 与 `\skip254`。
+                let open = old.find("\\insert254{").expect("insert open");
+                let inner_start = open + "\\insert254{".len();
+                let close = old[inner_start..].find('}').expect("insert close") + inner_start;
+                let note = &old[inner_start..close];
+                let words: Vec<&str> = note.split_whitespace().collect();
+                let cut = words.len().saturating_sub(12);
+                format!(
+                    "{}{}{}\n\n",
+                    &old[..inner_start],
+                    words[..cut].join(" "),
+                    &old[close..]
+                )
+            }
+            3 => toggle(old, "\\skip254=10pt", "\\skip254=14pt"),
+            _ => unreachable!(),
+        },
+        write_path: None,
+    }
+}
+
+fn spec_d() -> ShapeSpec {
+    ShapeSpec {
+        name: "D",
+        build: build_d,
+        ops: 5,
+        pick: |segments, op| {
+            if op == 4 {
+                vec![0]
+            } else {
+                body_candidates(segments, "Dfuzz")
+            }
+        },
+        edit: |old, op, rng| match op {
+            0 => word_edit(old, rng),
+            1 => format!("{} Extra written sentence. ", old.trim_end()) + "\n\n",
+            2 => drop_last_sentence(old),
+            3 => toggle(old, "D-line-", "D-EDIT-"),
+            4 => toggle(old, "\\hsize 300pt", "\\hsize 280pt"),
+            _ => unreachable!(),
+        },
+        write_path: Some("b19out.txt"),
+    }
+}
+
+fn spec_e() -> ShapeSpec {
+    ShapeSpec {
+        name: "E",
+        build: build_e,
+        ops: 5,
+        pick: |segments, op| {
+            if op == 3 {
+                vec![0]
+            } else if op == 4 {
+                segments
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(k, s)| s.contains("\\parshape").then_some(k))
+                    .collect()
+            } else {
+                body_candidates(segments, "Efuzz")
+            }
+        },
+        edit: |old, op, rng| match op {
+            0 => word_edit(old, rng),
+            1 => format!("{} Extra aligned sentence. ", old.trim_end()) + "\n\n",
+            2 => drop_last_sentence(old),
+            3 => toggle(old, "\\vsize 320pt", "\\vsize 280pt"),
+            4 => toggle(
+                old,
+                "\\parshape 2 20pt 260pt 40pt 220pt",
+                "\\parshape 2 24pt 250pt 44pt 210pt",
+            ),
+            _ => unreachable!(),
+        },
+        write_path: None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 运行器
+// ---------------------------------------------------------------------------
+
+fn env_seed() -> u64 {
+    std::env::var("NTEX_INCR_FUZZ_SEED")
         .ok()
         .map(|v| v.parse().expect("NTEX_INCR_FUZZ_SEED must be u64"))
-        .unwrap_or(SEED);
-    let rounds = std::env::var("NTEX_INCR_FUZZ_ROUNDS")
+        .unwrap_or(SEED)
+}
+
+fn env_rounds(default: usize) -> usize {
+    std::env::var("NTEX_INCR_FUZZ_ROUNDS")
         .ok()
         .map(|v| v.parse().expect("NTEX_INCR_FUZZ_ROUNDS must be usize"))
-        .unwrap_or(rounds);
+        .unwrap_or(default)
+}
+
+fn run(rounds: usize, deep: bool) {
+    let seed = env_seed();
+    let rounds = env_rounds(rounds);
     let mut rng = Rng::with_seed(seed);
     let mut doc = build_doc();
     let mut it = IncrementalTypesetter::with_tfm_paginated();
@@ -164,21 +518,9 @@ fn run(rounds: usize, deep: bool) {
         };
         let old = &segments[k];
         let new_text = match op {
-            0 => {
-                let position = WORDS
-                    .iter()
-                    .position(|w| old.contains(w))
-                    .expect("body word");
-                let replacement = WORDS[(position + rng.usize(1..WORDS.len())) % WORDS.len()];
-                old.replacen(WORDS[position], replacement, 1)
-            }
+            0 => word_edit(old, &mut rng),
             1 => format!("{} Extra sentence $x+y=z$ ends here. ", old.trim_end()) + "\n\n",
-            2 => {
-                let trimmed = old.trim_end();
-                let end = trimmed.rfind('.').expect("sentence end");
-                let previous = trimmed[..end].rfind(". ").expect("previous sentence");
-                format!("{}\n\n", &trimmed[..=previous])
-            }
+            2 => drop_last_sentence(old),
             3 => {
                 if old.contains("$$x+y=z$$") {
                     old.replacen("$$x+y=z$$", "", 1)
@@ -234,8 +576,116 @@ fn run(rounds: usize, deep: bool) {
         }
         doc = expected_doc;
     }
-    println!("incr fuzz: seed={seed} rounds={rounds} deep={deep}");
+    println!("incr fuzz A: seed={seed} rounds={rounds} deep={deep}");
 }
+
+fn run_shape(spec: &ShapeSpec, rounds: usize, deep: bool) {
+    let seed = env_seed();
+    let rounds = env_rounds(rounds);
+    let mut rng = Rng::with_seed(seed);
+    let mut doc = (spec.build)();
+    let needs_vfs = spec.write_path.is_some();
+
+    let (it_vfs, it_obs) = SharedMemVfs::pair();
+    let mut it = IncrementalTypesetter::with_tfm_paginated();
+    if needs_vfs {
+        it.set_vfs(Box::new(it_vfs));
+    }
+    let initial = it.compile(&doc).expect("initial compile");
+    assert!(
+        initial.pages.len() >= 2,
+        "{} fixture should span pages, got {}",
+        spec.name,
+        initial.pages.len()
+    );
+
+    for r in 0..rounds {
+        let segments = it.segments().to_vec();
+        assert_eq!(
+            segments.concat(),
+            doc,
+            "{} round={r} seed={seed}: segment drift",
+            spec.name
+        );
+        let mut op = rng.usize(0..spec.ops);
+        let mut candidates = (spec.pick)(&segments, op);
+        for _ in 0..spec.ops {
+            if !candidates.is_empty() {
+                break;
+            }
+            op = (op + 1) % spec.ops;
+            candidates = (spec.pick)(&segments, op);
+        }
+        assert!(
+            !candidates.is_empty(),
+            "{} round={r} op={op}: 无候选段",
+            spec.name
+        );
+        let k = candidates[rng.usize(0..candidates.len())];
+        let old = &segments[k];
+        let new_text = (spec.edit)(old, op, &mut rng);
+        let expected_doc = replace(&doc, &segments, k, &new_text);
+
+        let (fresh_vfs, fresh_obs) = SharedMemVfs::pair();
+        let mut fresh = IncrementalTypesetter::with_tfm_paginated();
+        if needs_vfs {
+            fresh.set_vfs(Box::new(fresh_vfs));
+        }
+
+        let out = it.edit(k, &new_text).expect("legal edit");
+        let context = format!("{} round={r} op={op} seg={k} seed={seed}", spec.name);
+        assert_eq!(
+            it.segments().concat(),
+            expected_doc,
+            "{context}: segment drift"
+        );
+        let reference = fresh.compile(&expected_doc).expect("fresh compile");
+        let mismatch = format!(
+            "{context}: 增量 != 全量（页数 {} vs {}）",
+            out.pages.len(),
+            reference.pages.len()
+        );
+        assert!(
+            out.pages == reference.pages,
+            "{mismatch}; first differing page={:?}; stats={:?}; rejects={:?}; old={old:?}; new={new_text:?}",
+            out.pages.iter().zip(&reference.pages).position(|(a, b)| a != b), it.stats(), it.last_rejects()
+        );
+        assert_eq!(out.page_counts, reference.page_counts, "{mismatch}");
+        assert_eq!(out.fonts, reference.fonts, "{mismatch}");
+        assert!(!out.pages.is_empty(), "{context}: no pages");
+        if let Some(path) = spec.write_path {
+            assert_eq!(
+                it_obs.bytes(path),
+                fresh_obs.bytes(path),
+                "{context}: 文件字节不一致（增量 vs 全量）\n增量={:?}\n全量={:?}",
+                String::from_utf8_lossy(&it_obs.bytes(path)),
+                String::from_utf8_lossy(&fresh_obs.bytes(path)),
+            );
+        }
+        if r % 8 == 0 {
+            let mut ts = Typesetter::with_tfm_paginated();
+            if needs_vfs {
+                let (probe_vfs, _) = SharedMemVfs::pair();
+                ts.set_vfs(Box::new(probe_vfs));
+            }
+            let (pages, fonts) = ts.typeset_dvi(&expected_doc).expect("engine full compile");
+            assert_eq!(reference.pages, pages, "{context}: pipeline != engine");
+            assert_eq!(
+                reference.fonts, fonts,
+                "{context}: pipeline fonts != engine"
+            );
+        }
+        doc = expected_doc;
+    }
+    println!(
+        "incr fuzz {}: seed={seed} rounds={rounds} deep={deep}",
+        spec.name
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 测试入口
+// ---------------------------------------------------------------------------
 
 #[test]
 fn incr_edit_fuzz_quick() {
@@ -246,4 +696,44 @@ fn incr_edit_fuzz_quick() {
 #[ignore]
 fn incr_edit_fuzz_deep() {
     run(300, true);
+}
+
+#[test]
+fn incr_shape_b_quick() {
+    run_shape(&spec_b(), 24, false);
+}
+#[test]
+#[ignore]
+fn incr_shape_b_deep() {
+    run_shape(&spec_b(), 300, true);
+}
+
+#[test]
+fn incr_shape_c_quick() {
+    run_shape(&spec_c(), 24, false);
+}
+#[test]
+#[ignore]
+fn incr_shape_c_deep() {
+    run_shape(&spec_c(), 300, true);
+}
+
+#[test]
+fn incr_shape_d_quick() {
+    run_shape(&spec_d(), 24, false);
+}
+#[test]
+#[ignore]
+fn incr_shape_d_deep() {
+    run_shape(&spec_d(), 300, true);
+}
+
+#[test]
+fn incr_shape_e_quick() {
+    run_shape(&spec_e(), 24, false);
+}
+#[test]
+#[ignore]
+fn incr_shape_e_deep() {
+    run_shape(&spec_e(), 300, true);
 }

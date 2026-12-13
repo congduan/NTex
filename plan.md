@@ -438,7 +438,7 @@ Missing number 与 R17 归因表逐条吻合，全部为 TRIP 折磨构造（`\s
 | 主线：LaTeX/expl3 兼容 | ✅ 主墙已越（2026-10-02 口径刷新）；`\documentclass` 最小闭环已通；余长尾见 §0.1/§5 |
 | 输出例程战 | ✅ 刀 1–5 全落（`\outputpenalty`/box255/insert 分配/`\newinsert`/页号链） |
 | 格式预载（G 线） | ✅ G0–G3；剩 G4/G5 |
-| M5 增量计算 | 🟡 阶段一~五完成 + 阶段六刀 1–4、7–18（最新：第十八刀段内 shipout 可见状态闸 + 增量编辑 fuzz 常驻 CI；第十七刀 marks 族读取按入口指纹复用，42 段探针 0.85x→1.92x；第十六刀尾部读取指纹闸；LaTeX 编辑 8x 级（release 8.1–8.7x；dev 11–12x）；见 §2 M5 阶段六注） |
+| M5 增量计算 | 🟡 阶段一~五完成 + 阶段六刀 1–4、7–19（最新：第十九刀 fuzz 扩 B/C/D/E 四形状 + 修 `\immediate\write` 回滚重复行 / `\parshape` 旧行宽复用两处接缝；第十八刀段内 shipout 可见状态闸 + 增量编辑 fuzz 常驻 CI；第十七刀 marks 族读取按入口指纹复用，42 段探针 0.85x→1.92x；第十六刀尾部读取指纹闸；LaTeX 编辑 8x 级（release 8.1–8.7x；dev 11–12x）；见 §2 M5 阶段六注） |
 | M9 中文 | 🟡 刀 1–6 全落（`\char` 扩位 + `\utfinputmode` + 宿主端端到端 + CJK 断点/断字/标点挤压 + 中文粗斜体）；遗留见 §5 P1 |
 | 宏包生态 | 🟡 `ntex-pkg` 解析/契约/取料①② + `--auto-pkg` 引擎接线；13 包 CI 回归 **13/13**（基线 [docs/pkg-regression-baseline.md](docs/pkg-regression-baseline.md)） |
 | M2 字节码 | 🟡 双轨等价全绿；吞吐 **1.01x**，≥2x 结构性不可达 → 转 M7 `.fmt` v2 |
@@ -932,6 +932,21 @@ trip 177B + tripos 750B/12 页（SHA `574045fb…` 逐字节一致）/ 宏包 13
 「随机编辑模糊测试进 CI」）。同域探针量级不变（marks 42 段 1.92x 不回归）。
 见 [战报](docs/archive/m5-stage6-blade18-ship-visible-state-2026-12-14.md)。
 
+**阶段六第十九刀 ✅（2026-12-14，增量编辑 fuzz 扩形状 B/C/D/E + 两处接缝）**：
+`tests/incr_fuzz.rs` 从单形状 A 扩到 5 种（B `\output` 例程 + 强制断页、
+C insert 单段超长脚注跨页、D `\immediate\write`/`\openout` 文件流逐字节对拍、
+E `\halign` + `\parshape`），每种 quick 24 轮 / deep 300 轮随机编辑，统一与全新
+`compile` 逐位比 pages/page_counts/fonts（D 另比落盘字节）。首跑抓出两处接缝并当刀修复：
+①**D**：`\immediate\write` 直写 VFS 不在状态面内，`edit` 回滚后重放段重复 append →
+文件多一轮行（GT 真 `tex` 探针确认每次恰一行，引擎/期望正确）；修法 `set_vfs` 裹
+`WriteJournal`，回滚点快照被写路径字节、回滚时先还原再重放（**未改 core 原语语义**）。
+②**E**：`\parshape` 改行宽间接影响其后非 parshape 段的折行，词法依赖闸覆盖不到 →
+复用旧行宽烘焙的行盒、页 0 逐位不等；修法加 `parshape_doc` 保守整篇重放闸
+（登记「为何不能安全复用」）+ `NodeBuilder.parshape`/`parshape_stack` 补进 `SideEffects`。
+两把回归锁反事实亲跑红→绿。残留：首段混头定义与正文时出现空页（既有边角，E 用
+header-only 段 0 规避、留后续单刀）、parshape 文档暂牺牲复用率。
+见 [战报](docs/archive/m5-stage6-blade19-fuzz-shapes-2026-12-14.md)。
+
 **阶段六待办**（= M5 全部剩余项）：
 
 1. ~~检查点捕获增量维护~~ → 首刀已落（InsertRegs CoW，加速比 4.3x/1.1x →
@@ -949,12 +964,12 @@ trip 177B + tripos 750B/12 页（SHA `574045fb…` 逐字节一致）/ 宏包 13
    `\lastpenalty`/`\lastnodetype`/`\prevdepth` 尾部读取~~ → 第十六刀已落（入口 `TailReads`
    指纹判等，尾部读取合成文档 0.88x→2.11x）；~~marks 族读取（12 项）~~ →
    第十七刀已落（入口 marks 指纹判等，合成探针 0.85x→1.92x）；
-   `\write` 流内容 / `\input` VFS 注入为余项；
+   `\write` 流内容 → ~~第十九刀 `\immediate\write` 回滚重复行接缝~~（VFS 快照/还原锁死逐字节一致）；`\input` VFS 注入、延迟 `\write` whatsit 重放仍为余项；
 3. `Expand(source, snapshot)` **纯函数化**收尾；
 4. 寄存器/参数**槽级归因**（消除偏差全局失效）；
 5. ~~**随机编辑模糊测试进 CI**~~ → 第十八刀已落（`tests/incr_fuzz.rs`：quick 24
    轮默认跑 + deep 300 轮 CI `--ignored`；首跑即抓出页号链镜像与 marks 页作用域
-   两类接缝并当刀修复）；
+   两类接缝并当刀修复）；第十九刀扩到 5 种文档形状（B/C/D/E）；
 6. `.aux`/`.toc` 增量；
 7. 内存：现为 O(文档) 量级。
 
