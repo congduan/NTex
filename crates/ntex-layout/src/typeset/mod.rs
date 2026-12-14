@@ -789,6 +789,23 @@ struct NodeBuilder {
     /// 只追加、不参与任何语义分支；`append`/`push_node` 两个入列路径挂钩。
     record_main: Option<Vec<Node>>,
 
+    /// 增量段局部诊断：本段内是否发生过「**已有主列表材料之后**的页构建参数
+    /// （[`ParamKind::VSize`] / [`ParamKind::TopSkip`] / [`ParamKind::MaxDepth`]
+    /// / `\holdinginserts`（misc 50））变更」。
+    ///
+    /// 缓存段复用时节点流是重新注入的，参数镜像若不是整段一致就无法按时点
+    /// 复现——注入前播种段后参数只对「参数变更全部发生在材料产出之前」的段
+    /// 成立（头定义段）。段内先出材料、后改 `\vsize`/`\topskip`/`\maxdepth`/
+    /// `\holdinginserts` 的段必须保守执行（review P1：否则先前的材料会用段后
+    /// 页目标/页首胶水/插入保持策略断页）。只统计页构建器**打包时**读取的这
+    /// 几项：其余参数（`\parskip`/`\hsize`/`\baselineskip` 等）在材料产出时已
+    /// 烘焙进节点流，段后播种不影响已产出节点——LaTeX 每个 `\par` 都重写
+    /// `\parskip\z@skip`，按全部参数计数会把所有含段落的段拒掉
+    /// （`latex_output_routine_*` 四把回归锁）。值不变的重复赋值同样没有排版
+    /// 语义，不计。由 `param_changed`/组尾恢复判定，每段开始时由增量执行器清零；
+    /// 不参与任何排版语义分支。
+    param_after_material: bool,
+
     /// M6 投机执行标记（`None` = 正常顺序执行；见 [`SpecMode`]）。
     spec_mode: Option<SpecMode>,
 
@@ -1173,6 +1190,7 @@ impl NodeBuilder {
             skewchars: HashMap::new(),
             hyph_exceptions: Vec::new(),
             record_main: None,
+            param_after_material: false,
             spec_mode: None,
             spec_taint: std::cell::Cell::new(false),
             box_state: BoxState {
@@ -1517,6 +1535,7 @@ impl NodeBuilder {
             pending_leaders: self.box_state.pending_leaders,
             leaders_box: self.box_state.leaders_box.clone(),
             params: self.params,
+            vsize_live: self.page_state.page.vsize_live(),
             penalty_arrays: self.penalty_arrays.clone(),
             param_stack: self.param_stack.clone(),
             sfcodes: self.sfcodes,
@@ -1577,6 +1596,24 @@ impl NodeBuilder {
         }
     }
 
+    /// 注入缓存段贡献**之前**把页构建器可见的参数镜像推到该段执行后的值。
+    ///
+    /// 缓存节点流是段内执行时产出的：段内 `\vsize`/`\hsize`/罚分等赋值在节点
+    /// 产出时已经生效，页构建器按那个目标断页。若在**段前**参数下注入，断页
+    /// 目标就退回旧值——首段混合「头定义 + 正文」时，`\vsize` 还没生效，页目标
+    /// 为 0，于是每个行盒各断出一张零高页（M5 阶段六第二十刀 fuzz 现场：
+    /// `base=2 / edit=6`，前 5 页 `height=0` 各含一个行盒）。
+    ///
+    /// 只提前参数面（`params` 镜像 + `\vsize` 事件面通道）：页面簿记
+    /// （`pending_pages`/`page_shipped`/页号链）必须等注入结束再整体对齐
+    /// （[`Self::restore_side_effects`]），提前写会与注入期新点火的页面打架。
+    fn seed_params_for_injection(&mut self, s: &SideEffects) {
+        self.params = s.params;
+        // `\vsize` 事件面通道优先于镜像，必须与镜像一起对齐（第二十刀 review P1：
+        // 前段曾显式设 `\vsize` 后，仅推 `params` 会被事件面旧值遮蔽）。
+        self.page_state.page.set_vsize_live(s.vsize_live);
+    }
+
     /// 排版副作用字段推进（缓存段复用时）：该段未执行，其排版副作用（盒子寄存器、
     /// marks、参数镜像、当前字体、断字表等）不会发生——对齐到快照里的"执行后"
     /// 样子；主列表 / 页面构建器 / shipped 保留注入重算的结果（页面断点随编辑
@@ -1591,6 +1628,7 @@ impl NodeBuilder {
         self.box_state.pending_leaders = s.pending_leaders;
         self.box_state.leaders_box = s.leaders_box.clone();
         self.params = s.params;
+        self.page_state.page.set_vsize_live(s.vsize_live);
         self.penalty_arrays = s.penalty_arrays.clone();
         self.param_stack = s.param_stack.clone();
         self.sfcodes = s.sfcodes;

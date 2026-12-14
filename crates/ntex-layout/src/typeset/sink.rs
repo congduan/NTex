@@ -364,6 +364,25 @@ impl CoreSink for NodeBuilder {
                 // preserve the live mirror across the output group boundary.
                 restored.misc[50] = self.params.misc[50];
             }
+            // 段内诊断（M5 阶段六第二十刀）：**组尾恢复不经 `param_changed`**
+            // （镜像整体覆盖，见上），但页构建器打包时读的页装配参数
+            // （`\vsize`/`\topskip`/`\maxdepth`/`\holdinginserts`）在组内可能被
+            // 临时改过——例如 `{\topskip30pt\hbox{…}}`：盒在组内**贡献**时用 30pt
+            // （tex.web §1004 `<Initialize the current page, insert the
+            // \.{\\topskip} glue...\>` 在贡献时读当前值，GT 探针
+            // `\glue(\topskip) 29.0`），出组后镜像回 10pt。缓存段复用时
+            // 注入只能整段用一套参数，先前的盒会用 10pt（页首胶水 9pt）——
+            // 语义不可按时点复现，须保守执行。此处只在**已有材料**时置位：
+            // 无材料就没有时点差（段尾值即注入值）。
+            if !matches!(ctx.kind, GroupKind::Output)
+                && self.record_main.as_ref().is_some_and(|r| !r.is_empty())
+                && (restored.vsize != self.params.vsize
+                    || restored.topskip != self.params.topskip
+                    || restored.maxdepth != self.params.maxdepth
+                    || restored.misc[50] != self.params.misc[50])
+            {
+                self.param_after_material = true;
+            }
             self.params = restored;
         }
         // `\parshape` 随组恢复（组开始时快照；与参数镜像同序）
@@ -889,7 +908,45 @@ impl CoreSink for NodeBuilder {
         Ok(())
     }
     fn param_changed(&mut self, kind: ParamKind, value: ParamValue) -> Result<()> {
+        // 值变化判定：镜像变化，或 `\vsize` 的**事件面有效值**变化。
+        // 后者是第二十刀 review 二轮 P1：`PageBuilder::vsize_live` 优先于镜像，
+        // 且组尾恢复只回滚镜像；若镜像已是 X 而事件面停在组内值 Y（材料是在 Y
+        // 下产出的），段内末尾 `\vsize=X` 镜像无变化却把事件面拨回 X——只比
+        // 镜像会漏置 `late_param`，复用时按段后 X 播种，页目标与全量不同。
+        let event_vsize_changed = kind == ParamKind::VSize
+            && matches!(value, ParamValue::Dimen(v)
+                if self.page_state.page.vsize_live().unwrap_or(self.params.vsize) != v);
+        let changed = self.params.get(kind) != value || event_vsize_changed;
         self.params.set(kind, value);
+        // 增量段诊断（M5 阶段六第二十刀）：只统计**页构建器打包时**读取的参数
+        // （`\vsize`/`\topskip`/`\maxdepth`/`\holdinginserts`——见 `page.rs`
+        // `feed_one`/`fire_up`/`insert_accumulate` 的实际读取点）。
+        // 这些参数的赋值若发生在材料产出之后，缓存段注入无法按时点复现——先前
+        // 材料会用段后的页目标/页首胶水/深度钳制/插入保持策略。其余参数
+        // （`\parskip`/`\hsize`/`\baselineskip` 等）在材料产出时已烘焙进节点流，
+        // 段后播种不影响已产出节点；LaTeX 每个 `\par` 都会重写 `\parskip\z@skip`，
+        // 若按全部参数计数，所有含段落的段都会被拒（`latex_output_routine_*`
+        // 四把回归锁现场）。值不变的重复赋值同样没有排版语义，不计
+        // （`\vsize` 事件面变化除外，见上）。
+        //
+        // **输出组内的参数写入不算**：`\output` 例程（以及例程里的
+        // `\vsize`/`\topskip` 恢复）在注入期断页后会按全量语义**重放**
+        // （`run_pending_output`），其参数事件本来就发生在同样时点——LaTeX
+        // 类文档每页都由例程改参数，把这类事件也算进来会把所有含例程的段
+        // 全拒掉。
+        if changed
+            && matches!(
+                kind,
+                ParamKind::VSize
+                    | ParamKind::TopSkip
+                    | ParamKind::MaxDepth
+                    | ParamKind::MiscInt(50)
+            )
+            && !self.page_state.in_output_group
+            && self.record_main.as_ref().is_some_and(|r| !r.is_empty())
+        {
+            self.param_after_material = true;
+        }
         if kind == ParamKind::VSize {
             if let ParamValue::Dimen(v) = value {
                 // 事件面第二通道：组尾回滚只改镜像，见 PageBuilder::vsize_live

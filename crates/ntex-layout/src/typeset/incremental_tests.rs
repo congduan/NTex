@@ -2935,6 +2935,407 @@ mod incremental_tests {
         assert_eq!(inc.stats().reused, 0, "含 parshape 文档应保守整篇重放");
     }
 
+    /// **接缝 F 回归锁**（第二十刀）：文档首段把「头定义（含 `\vsize`/`\hsize`）
+    /// 与正文」混在同一段时，段 0 的缓存贡献是在**段内**参数生效后产出的；注入
+    /// 期若仍用段前参数镜像，页目标还是 0，每个行盒各断出一张零高页（现场
+    /// `base=2 / edit=6`，前 5 页 height=0）。`seed_params_for_injection` 把参数
+    /// 镜像提前推到段后值后逐位一致。
+    /// 反事实：注释掉注入前的 `seed_params_for_injection` 调用 → 本测试红。
+    #[test]
+    fn mixed_header_first_segment_identity_edit_matches_base() {
+        let mut doc = String::from("\\hsize 300pt\n\\vsize 320pt\n\\parindent 0pt\n");
+        doc.push_str(&font_preamble());
+        doc.push_str("Fuzz 0 ");
+        doc.push_str(&words_paragraph(0));
+        doc.push_str("\n\n");
+        for i in 1..8 {
+            doc.push_str(&format!("Fuzz {i} {}\n\n", words_paragraph(i)));
+        }
+        doc.push_str("\\par\n");
+        let mut inc = IncrementalTypesetter::with_tfm_paginated();
+        let base = inc.compile(&doc).expect("compile");
+        assert!(base.pages.len() >= 2, "探针文档须多页");
+        assert!(
+            base.pages.iter().all(|p| p.height > 0),
+            "基线不应有零高页"
+        );
+        let segs = inc.segments().to_vec();
+        assert!(
+            segs[0].contains("Fuzz 0"),
+            "段 0 必须是「头定义 + 正文」混合段"
+        );
+        // 段 0 有回滚点 → 编辑段 1 会回滚到段 0 前重放，段 0 走缓存复用。
+        let same = segs[1].clone();
+        let got = inc.edit(1, &same).expect("identity edit");
+        let heights = |p: &[std::rc::Rc<crate::node::BoxNode>]| -> Vec<i64> {
+            p.iter().map(|b| b.height).collect()
+        };
+        assert!(
+            got.pages == base.pages,
+            "恒等编辑必须与基线逐位一致：页数 {} vs {}，页高 {:?} vs {:?}；{}",
+            got.pages.len(),
+            base.pages.len(),
+            heights(&got.pages),
+            heights(&base.pages),
+            page_diff_hint(&got.pages, &base.pages)
+        );
+        assert!(
+            inc.stats().reused > 0,
+            "该形状应走复用路径（否则锁不到注入面）"
+        );
+        // 真编辑同样对拍全新全量编译。
+        let new_text = segs[1].replace("Fuzz 1", "Fuzz EDIT");
+        let mut edited_segs = segs.clone();
+        edited_segs[1] = new_text.clone();
+        let expected: String = edited_segs.concat();
+        let got2 = inc.edit(1, &new_text).expect("edit");
+        let mut fresh = IncrementalTypesetter::with_tfm_paginated();
+        let reference = fresh.compile(&expected).expect("fresh compile");
+        assert!(
+            got2.pages == reference.pages,
+            "混合首段编辑后必须与全量一致：页数 {} vs {}，页高 {:?} vs {:?}；{}",
+            got2.pages.len(),
+            reference.pages.len(),
+            heights(&got2.pages),
+            heights(&reference.pages),
+            page_diff_hint(&got2.pages, &reference.pages)
+        );
+        assert!(got2.pages.iter().all(|p| p.height > 0), "不得出现零高空页");
+    }
+
+    /// **接缝 G 回归锁**（第二十刀 review P1）：段内**先出材料、后改排版参数**
+    /// 时，注入前播种段后参数会让先前材料用错页目标/页首胶水——本探针第二段
+    /// `\topskip 30pt` 出现在材料之后，恒等编辑若复用该段，页首胶水会按 30pt 排
+    /// （基线 10pt）且页数不同。修法 = 段内「材料之后发生参数变更」的段不进注入
+    /// 通道（`SegmentCache::late_param`）。
+    /// 反事实：删掉 `late_param` 闸 → 本测试红（拒绝原因断言失败；该探针页数
+    /// 巧合相同，页首胶水的可观测行为断言由下一把 `group_scoped_*` 锁覆盖）。
+    #[test]
+    fn late_layout_param_change_after_material_identity_edit_matches_base() {
+        let doc = "\\vsize100pt\\hsize100pt\\topskip10pt\\parindent0pt\n\
+                   \\font\\tenrm=cmr10\\tenrm\\textfont0=\\tenrm\n\
+                   \n\
+                   \\hbox{\\vrule width1pt height1pt depth0pt}\\penalty-10000 \\topskip30pt\n\
+                   \n\
+                   \\hbox{\\vrule width1pt height1pt depth0pt}\n";
+        let mut inc = IncrementalTypesetter::with_tfm_paginated();
+        let base = inc.compile(doc).expect("compile");
+        let segs = inc.segments().to_vec();
+        let last = segs.len() - 1;
+        let got = inc.edit(last, &segs[last]).expect("identity edit");
+        assert!(
+            got.pages == base.pages,
+            "材料之后改参数段不得走播种注入：页数 {} vs {}，页高 {:?} vs {:?}；{}",
+            got.pages.len(),
+            base.pages.len(),
+            got.pages.iter().map(|p| p.height).collect::<Vec<_>>(),
+            base.pages.iter().map(|p| p.height).collect::<Vec<_>>(),
+            page_diff_hint(&got.pages, &base.pages)
+        );
+        assert!(
+            inc.last_rejects()
+                .iter()
+                .flatten()
+                .any(|r| r.contains("材料之后变更排版参数")),
+            "该段必须被 late_param 闸拒复用，实际拒绝原因：{:?}",
+            inc.last_rejects()
+        );
+    }
+
+    /// **接缝 H 回归锁**（第二十刀）：组作用域的页构建参数在**组内贡献材料**
+    /// 后于组尾恢复（`{\topskip30pt\hbox{…}}`）。tex.web 在**贡献时**读当前
+    /// `\topskip`（§1004 `<Initialize the current page, insert the \.{\\topskip}
+    /// glue...\>`：`new_skip_param(top_skip_code)`），故页首胶水 = 30pt − 盒高
+    /// 1pt = 29pt（真 `tex` 探针实测 `\glue(\topskip) 29.0`）。缓存段注入只能
+    /// 整段用一套参数（段后镜像已回 10pt），先前材料会得 9pt——时点不可复现，
+    /// 该段必须保守执行（`group_end` 恢复处置 `param_after_material`）。
+    /// 反事实：删掉 `group_end` 里的置位 → 本测试红（页 0 页首胶水 9pt）。
+    #[test]
+    fn group_scoped_topskip_restore_after_material_rejects_reuse() {
+        let mut doc = String::from("\\hsize100pt\\vsize100pt\\topskip10pt\\parindent0pt\n");
+        doc.push_str(&font_preamble());
+        doc.push('\n');
+        doc.push_str("{\\topskip30pt\\hbox{\\vrule width1pt height1pt depth0pt}}\\penalty-10000 % 0\n\n");
+        for i in 1..10 {
+            doc.push_str(&format!("\\hbox{{\\vrule width1pt height1pt depth0pt}}\\penalty-10000 % {i}\n\n"));
+        }
+        let mut inc = IncrementalTypesetter::with_tfm_paginated();
+        let base = inc.compile(&doc).expect("compile");
+        // 基线页首胶水 = 组内 \topskip(30pt) − 盒高(1pt) = 1900544sp（GT 29.0）。
+        match base.pages[0].children.first() {
+            Some(crate::node::Node::Glue { width, .. }) => assert_eq!(
+                *width, 1900544,
+                "页首胶水应为组内 \\topskip−盒高＝29pt（tex.web 贡献时读数，GT 实测 29.0）"
+            ),
+            other => panic!("页 0 首节点应为页首胶水，实际 {other:?}"),
+        }
+        let segs = inc.segments().to_vec();
+        let got = inc.edit(3, &segs[3]).expect("identity edit");
+        assert!(
+            got.pages == base.pages,
+            "恒等编辑必须与基线逐位一致：页数 {} vs {}；{}",
+            got.pages.len(),
+            base.pages.len(),
+            page_diff_hint(&got.pages, &base.pages)
+        );
+        // 行为锁（review P1-4）：不仅看拒绝原因——恒等编辑后的页 0 页首胶水也
+        // 必须仍是组内 \topskip−盒高＝29pt（若闸失效、注入用段后 10pt，会变 9pt）。
+        match got.pages[0].children.first() {
+            Some(crate::node::Node::Glue { width, .. }) => assert_eq!(
+                *width, 1900544,
+                "复用后页 0 首胶水仍须是 29pt（group_end 恢复闸未生效）"
+            ),
+            other => panic!("页 0 首节点应为页首胶水，实际 {other:?}"),
+        }
+        assert!(
+            inc.last_rejects()
+                .iter()
+                .flatten()
+                .any(|r| r.contains("材料之后变更排版参数")),
+            "组内改页构建参数后恢复的段必须被拒复用，实际拒绝原因：{:?}",
+            inc.last_rejects()
+        );
+    }
+
+    /// **接缝 I 回归锁**（第二十刀 review P1）：`\vsize` 有两条通道——镜像
+    /// `params.vsize` 与事件面 `PageBuilder::vsize_live`（优先）。段复用注入
+    /// 时必须两者一起对齐到段后快照：本探针段 8 在材料**之前**改 `\vsize`
+    /// （`late_param=false`，非中性段在空偏差重放时仍可走注入），而回滚点段 8
+    /// 的活事件面还停在段 0 的 300pt（`Some(300pt)` 会压过播种的镜像 40pt）。
+    /// 若不播种事件面，段 8 的六个盒按 300pt 断页（1 页）而非基线（多页）。
+    /// 反事实：删掉 `seed_params_for_injection` 的 `set_vsize_live` → 页数不等。
+    #[test]
+    fn vsize_event_face_seeded_for_injected_segment() {
+        let mut doc = String::from("\\hsize100pt\\vsize300pt\\parindent0pt\n");
+        doc.push_str(&font_preamble());
+        doc.push('\n');
+        for i in 1..8 {
+            doc.push_str(&format!(
+                "\\hbox{{\\vrule width10pt height20pt depth0pt}}\\penalty-10000 % p{i}\n\n"
+            ));
+        }
+        doc.push_str("\\vsize40pt\n");
+        for _ in 0..6 {
+            doc.push_str("\\hbox{\\vrule width10pt height20pt depth0pt}\n");
+        }
+        doc.push('\n');
+        doc.push_str("\\hbox{\\vrule width10pt height20pt depth0pt}\\penalty-10000 % tail\n\n");
+        let mut inc = IncrementalTypesetter::with_tfm_paginated();
+        let base = inc.compile(&doc).expect("compile");
+        let segs = inc.segments().to_vec();
+        assert!(segs.len() >= 10, "探针须至少 10 段，实际 {}", segs.len());
+        assert!(
+            segs[8].contains("\\vsize40pt"),
+            "段 8 必须是「材料前改 \\vsize」段，实际 {:?}",
+            segs[8]
+        );
+        let got = inc.edit(9, &segs[9]).expect("identity edit");
+        assert!(
+            inc.stats().reused > 0,
+            "段 8 应走缓存注入（否则锁不到事件面播种）：{:?}",
+            inc.stats()
+        );
+        assert!(
+            inc.last_rejects()[8].is_none(),
+            "段 8 应被复用而非拒绝，实际 {:?}",
+            inc.last_rejects()[8]
+        );
+        assert!(
+            got.pages == base.pages,
+            "段 8 事件面播种后必须与基线逐位一致：页数 {} vs {}；{}",
+            got.pages.len(),
+            base.pages.len(),
+            page_diff_hint(&got.pages, &base.pages)
+        );
+    }
+
+    /// **事件面同值赋值锁**（第二十刀 review 二轮 P1）：`\vsize` 镜像与事件面
+    /// 两条通道可能分叉——本探针段 8：组内 `\vsize40pt` 无材料（组尾只回滚
+    /// 镜像到 300pt、事件面停在 40pt），随后 3 个 hbox 在 `\penalty0` 断点下按
+    /// 40pt 页目标断成 2 页；段尾 `\vsize300pt` 与镜像同值却把事件面 40→300。
+    /// 只比镜像的 `changed` 会漏置 `late_param`，复用时按段后 300pt 播种 →
+    /// 3 个盒挤进 1 页（与基线页数不同）。
+    /// 反事实：删掉 `param_changed` 的 `event_vsize_changed` → 本测试红
+    /// （段 8 未被拒且页数不等）。
+    #[test]
+    fn vsize_same_mirror_assignment_after_event_face_drift_rejects_reuse() {
+        let mut doc = String::from("\\hsize100pt\\vsize300pt\\parindent0pt\\topskip0pt\n");
+        doc.push_str(&font_preamble());
+        doc.push('\n');
+        for i in 1..8 {
+            doc.push_str(&format!(
+                "\\hbox{{\\vrule width10pt height20pt depth0pt}}\\penalty-10000 % p{i}\n\n"
+            ));
+        }
+        // 段 8：组内改 \vsize（无材料 → 组尾不置闸），事件面停在 40pt、镜像
+        // 回到 300pt；三个盒按 40pt 页目标断页，末行 \vsize300pt 镜像同值但
+        // 事件面 40→300。
+        doc.push_str("{\\vsize40pt}\n");
+        for _ in 0..3 {
+            doc.push_str("\\hbox{\\vrule width10pt height20pt depth0pt}\\penalty0\n");
+        }
+        doc.push_str("\\vsize300pt\n\n");
+        doc.push_str("\\hbox{\\vrule width10pt height20pt depth0pt}\\penalty-10000 % tail\n\n");
+        let mut inc = IncrementalTypesetter::with_tfm_paginated();
+        let base = inc.compile(&doc).expect("compile");
+        assert!(base.pages.len() >= 2, "探针须多页，实际 {}", base.pages.len());
+        let segs = inc.segments().to_vec();
+        assert!(segs.len() >= 10, "探针须至少 10 段，实际 {}", segs.len());
+        assert!(
+            segs[8].contains("\\vsize40pt") && segs[8].contains("\\vsize300pt"),
+            "段 8 必须是「组内改 \\\\vsize + 段尾同值赋值」段，实际 {:?}",
+            segs[8]
+        );
+        let got = inc.edit(9, &segs[9]).expect("identity edit");
+        assert!(
+            inc.last_rejects()[8]
+                .is_some_and(|r| r.contains("材料之后变更排版参数")),
+            "段 8 必须被 late_param 闸拒复用，实际 {:?}",
+            inc.last_rejects()[8]
+        );
+        assert!(
+            got.pages == base.pages,
+            "事件面漂移后的同值赋值段不得走播种注入：页数 {} vs {}；{}",
+            got.pages.len(),
+            base.pages.len(),
+            page_diff_hint(&got.pages, &base.pages)
+        );
+    }
+
+    /// **接缝 J 回归锁**（第二十刀 review P1-3）：页构建器打包时还读
+    /// `\holdinginserts`（`page.rs` fire_up/insert_accumulate）。段内**先贡献
+    /// 插入材料、后改 `\holdinginserts`** 时，缓存注入若按段后值播种会把页 0
+    /// 的插入节点留在页盒树里（基线在 `\penalty-10000` 点火时仍为 0，插入体
+    /// 进 box200、页盒树无 `Ins` 节点）。`param_after_material` 必须把该参数
+    /// 纳入时序闸，段保守执行。
+    /// 反事实：删掉 `ParamKind::MiscInt(50)` 判定 → 页 0 多出 Ins 节点。
+    #[test]
+    fn holdinginserts_change_after_material_rejects_reuse() {
+        let mut doc = String::from(
+            "\\hsize100pt\\vsize100pt\\parindent0pt \\count200=1000 \\dimen200=50pt \\skip200=0pt\n",
+        );
+        doc.push_str(&font_preamble());
+        doc.push('\n');
+        doc.push_str(
+            "\\holdinginserts0 \\insert200{\\hbox{\\vrule width10pt height10pt depth0pt}}\
+             \\penalty-10000 \\holdinginserts1 % ins\n\n",
+        );
+        doc.push_str("\\hbox{\\vrule width10pt height10pt depth0pt}\n");
+        let mut inc = IncrementalTypesetter::with_tfm_paginated();
+        let base = inc.compile(&doc).expect("compile");
+        assert!(!base.pages.is_empty(), "探针须产页");
+        let segs = inc.segments().to_vec();
+        let last = segs.len() - 1;
+        let got = inc.edit(last, &segs[last]).expect("identity edit");
+        assert!(
+            got.pages == base.pages,
+            "材料之后改 \\holdinginserts 段不得走播种注入：页数 {} vs {}；{}",
+            got.pages.len(),
+            base.pages.len(),
+            page_diff_hint(&got.pages, &base.pages)
+        );
+        assert!(
+            inc.last_rejects()
+                .iter()
+                .flatten()
+                .any(|r| r.contains("材料之后变更排版参数")),
+            "该段必须被 late_param 闸拒复用，实际拒绝原因：{:?}",
+            inc.last_rejects()
+        );
+    }
+
+    /// **review 锁（第二十刀）**：修复前 `seed_params_for_injection` 只推镜像
+    /// `params`（现同时对齐事件面），而页构建器读 `\vsize` 有两条通道——事件面
+    /// `PageBuilder::vsize_live`（`param_changed` 置位）优先于镜像
+    /// （`PageBuilder::live_vsize` 兜底）。理论上「被注入段的段后 `\vsize`
+    /// 与事件面现值不同」会让播种被遮蔽。本锁把该形状钉住：中段（材料**之前**）
+    /// 改 `\vsize`，编辑**它之前**的段 → 该段走缓存注入，结果须与全新全量
+    /// 编译逐位一致。本锁同时断言改 `\vsize` 的目标段**确实被复用**
+    /// （`last_rejects()[vs] == None`，`reused > 0` 本身只证明「有段复用」）；
+    /// 事件面同值赋值洞由
+    /// `vsize_same_mirror_assignment_after_event_face_drift_rejects_reuse` 锁住。
+    #[test]
+    fn mid_document_vsize_change_after_earlier_edit_matches_fresh() {
+        let mut doc = String::from("\\hsize200pt\\vsize300pt\\parindent0pt\n");
+        doc.push_str(&font_preamble());
+        doc.push('\n');
+        doc.push_str(&format!("Probe A {}\n\n", words_paragraph(1)));
+        doc.push_str("\\vsize120pt\n\n");
+        for i in 2..14 {
+            doc.push_str(&format!(
+                "\\hbox{{\\vrule width1pt height20pt depth0pt}}\\penalty-10000 % {i}\n\n"
+            ));
+        }
+        let mut inc = IncrementalTypesetter::with_tfm_paginated();
+        let base = inc.compile(&doc).expect("compile");
+        assert!(base.pages.len() >= 2, "探针须多页，实际 {}", base.pages.len());
+        let segs = inc.segments().to_vec();
+        let vs = segs
+            .iter()
+            .position(|s| s.contains("\\vsize120pt"))
+            .expect("含 \\vsize 段");
+        let new1 = format!("Probe A edited {}\n\n", words_paragraph(2));
+        let mut edited_segs = segs.clone();
+        edited_segs[1] = new1.clone();
+        let got = inc.edit(1, &new1).expect("edit");
+        let mut fresh = IncrementalTypesetter::with_tfm_paginated();
+        let reference = fresh.compile(&edited_segs.concat()).expect("fresh");
+        assert!(
+            inc.stats().reused > 0,
+            "改 \\\\vsize 段应走缓存注入（否则锁不到 vsize 事件面遮蔽）：{:?}",
+            inc.stats()
+        );
+        assert!(
+            inc.last_rejects()[vs].is_none(),
+            "改 \\\\vsize 的段应被复用而非拒绝（否则锁不到事件面播种），实际 {:?}",
+            inc.last_rejects()[vs]
+        );
+        assert!(
+            got.pages == reference.pages,
+            "中段改 \\vsize 后的缓存注入必须与全量一致：页数 {} vs {}；{}",
+            got.pages.len(),
+            reference.pages.len(),
+            page_diff_hint(&got.pages, &reference.pages)
+        );
+    }
+
+    /// 增删改查诊断：定位首个差异页并给出该页维数与首两个子节点。
+    ///
+    /// 页数/页高相同、差异在页首胶水（`\topskip`）或更深层节点时，仅打印页数
+    /// 与页高完全看不出问题（第二十刀反事实亲跑：`页数 10 vs 10` 而实为页首
+    /// 胶水 9pt vs 29pt）。逐页 `Rc` 身份快查后落到首个非同一页。
+    fn page_diff_hint(
+        got: &[std::rc::Rc<crate::node::BoxNode>],
+        want: &[std::rc::Rc<crate::node::BoxNode>],
+    ) -> String {
+        for i in 0..got.len().max(want.len()) {
+            match (got.get(i), want.get(i)) {
+                (Some(a), Some(b)) if std::rc::Rc::ptr_eq(a, b) => {}
+                (Some(a), Some(b)) => {
+                    return format!(
+                        "首个差异页 p{i}: got(w={},h={},d={},children={:?}) vs want(w={},h={},d={},children={:?})",
+                        a.width,
+                        a.height,
+                        a.depth,
+                        a.children.iter().take(2).collect::<Vec<_>>(),
+                        b.width,
+                        b.height,
+                        b.depth,
+                        b.children.iter().take(2).collect::<Vec<_>>()
+                    );
+                }
+                _ => {
+                    return format!(
+                        "页 {i} 仅一侧存在（got={} 页 / want={} 页）",
+                        got.len(),
+                        want.len()
+                    );
+                }
+            }
+        }
+        "逐页 Rc 身份全等（差异在页内更深层或非页序列字段）".to_string()
+    }
+
     fn words_paragraph(i: usize) -> String {
         let mut s = String::new();
         for w in 0..40 {

@@ -243,6 +243,34 @@ mod spec_tests {
         assert_same(&seq, &seqt, &spe, &spet, "合并段");
     }
 
+    /// 投机采纳必须拒绝「材料之后改页构建参数」段（第二十刀 Codex review P1）。
+    ///
+    /// 段内先产出可丢弃顶部胶水（记录进主列表）、再在局部组内改 `\topskip`
+    /// 并产出首盒、组尾恢复：段前后状态双中性，旧代码会把 fork 节点流在主线程
+    /// 按段前 `\topskip=10pt` 重新注入 → 页首胶水 9pt；顺序路径在组内贡献时
+    /// 读到 30pt → 29pt。`adoptable()` 拒绝该标记后窗口终止、主线程顺序执行。
+    /// 反事实：去掉 `adoptable()` 的 `!self.param_after_material` → 本测试红。
+    #[test]
+    fn speculative_rejects_group_topskip_after_material() {
+        let mut doc = String::from("\\hsize100pt\\vsize1000pt\\topskip10pt\\parindent0pt\n");
+        doc.push_str(&font_preamble());
+        doc.push('\n');
+        doc.push_str(
+            "\\vskip 0pt {\\topskip30pt \\hbox{\\vrule width1pt height1pt depth0pt}}\\par\n\n",
+        );
+        doc.push_str("\\hbox{\\vrule width1pt height1pt depth0pt}\\par\n");
+        let (seq, seqt) = compile(&doc, false);
+        let (spe, spet) = compile(&doc, true);
+        assert_same(&seq, &seqt, &spe, &spet, "材料后组内改 \\topskip");
+        match seq.pages[0].children.first() {
+            Some(crate::node::Node::Glue { width, .. }) => assert_eq!(
+                *width, 1900544,
+                "顺序路径页 0 首胶水应为组内 \\topskip−盒高＝29pt（GT 实测 29.0）"
+            ),
+            other => panic!("页 0 首节点应为页首胶水，实际 {other:?}"),
+        }
+    }
+
     /// 投机编译建立的段缓存必须与 M5 增量路径兼容：`edit` 后仍与全量一致。
     ///
     /// 这是"投机采纳段的缓存与顺序 `execute_segment` 同构"的直接回归锁

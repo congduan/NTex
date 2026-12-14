@@ -216,12 +216,21 @@ struct SegSpecResult {
     /// 段退出时是否干净段边界——同上；`false` 同时意味着窗口必须终止
     /// （该段留下的开放段落在后续段闭合，其节点流跨段）。
     shaped_exit: bool,
+    /// 段内出现过「材料产出之后」的排版参数变更（M5 阶段六第二十刀）。
+    /// 采纳段若带此标记，其缓存不得走「播种段后参数再注入」的复用通道
+    /// （先前的材料会用错页目标/页首胶水）。
+    param_after_material: bool,
 }
 
 impl SegSpecResult {
     /// 采纳条件（RFC-5 §3.1 窗口终止条件的反命题）。
+    ///
+    /// `param_after_material` 段不得采纳：投机 fork 的节点流只按主线程现行
+    /// 参数在采纳期重新注入，段内「先出材料、后改页构建参数」（含组尾恢复）
+    /// 无法按时点复现（第二十刀 Codex review P1）；拒绝采纳让窗口终止、主线程
+    /// 顺序执行该段（与缓存复用同一 `late_param` 口径）。
     fn adoptable(&self) -> bool {
-        self.error.is_none() && self.neutral && !self.taint
+        self.error.is_none() && self.neutral && !self.taint && !self.param_after_material
     }
 }
 
@@ -264,6 +273,7 @@ fn speculate_segment(
     b.spec_mode = Some(SpecMode::default());
     b.spec_taint.set(false);
     b.record_main = Some(Vec::new());
+    b.param_after_material = false;
     let transcript_len = b.io_state.transcript.len();
     let shaped_entry = b.is_shaped();
     e.set_sink(Box::new(b));
@@ -285,6 +295,7 @@ fn speculate_segment(
         error: result.err().map(|e| e.to_string()),
         shaped_entry,
         shaped_exit: b.is_shaped(),
+        param_after_material: b.param_after_material,
     }
 }
 
@@ -473,6 +484,9 @@ impl IncrementalTypesetter {
                 // 该缓存走执行路径（保守）；shipout 可见副作用同样无前值可比，
                 // 段内点火即按保守口径标记（复用改走执行）。
                 ship_writes: page_resets > 0,
+                // 投机 fork 的段内参数事件序随结果回传（见 `SegSpecResult`），
+                // 判定与顺序执行同口径。
+                late_param: r.param_after_material,
                 side_pre: None,
             });
         } else {

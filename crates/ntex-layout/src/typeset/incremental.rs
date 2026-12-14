@@ -340,6 +340,13 @@ struct SideEffects {
     pending_leaders: Option<LeadersKind>,
     leaders_box: Option<(LeadersKind, Node)>,
     params: Params,
+    /// `\vsize` 事件面通道（`PageBuilder::vsize_live`，与 `params.vsize` 并行）。
+    ///
+    /// 输出例程的 `\global\vsize` 在组尾恢复后只留在事件面（见 `page.rs`）；
+    /// 段复用时页构建器优先读事件面，若只还原/播种 `params` 就会沿用旧目标
+    /// （第二十刀 review P1：前段已设 `\vsize` 后，本段段首改 `\vsize` 的缓存
+    /// 注入仍按旧值断页）。`None` = 尚无显式赋值。
+    vsize_live: Option<i64>,
     penalty_arrays: [Vec<i64>; 4],
     param_stack: Vec<Params>,
     sfcodes: [u32; 256],
@@ -612,7 +619,9 @@ impl SideEffects {
     /// 边界必干净，有缓存 ⇒ 该段执行进入时 `builder_shaped` 成立）；活侧非空即
     /// 判不匹配（与阶段四行为一致）。
     fn matches(&self, b: &NodeBuilder) -> bool {
-        b.groups.is_empty() && b.math_state.math.is_empty() && b.side_effects() == *self
+        b.groups.is_empty()
+            && b.math_state.math.is_empty()
+            && b.side_effects() == *self
     }
 }
 
@@ -742,6 +751,13 @@ struct SegmentCache {
     /// `page_shipped`/`ship_seq` 等簿记字段每次点火都变，但注入期装配会重放，
     /// 用整份 `side_neutral` 当闸会把所有点火段错误拒掉。
     ship_writes: bool,
+    /// 段内出现过「材料产出之后」的排版参数变更（[`NodeBuilder::param_after_material`]）。
+    ///
+    /// 该段的缓存节点流是在**段内不同参数**下产出的（先出材料、后改
+    /// `\vsize`/`\topskip` 之类），注入通道只能整段用一套参数镜像——播种段后
+    /// 参数会让先前材料用错页目标/页首胶水（第二十刀 review P1 探针：
+    /// 恒等编辑页首 `\topskip` 胶水 30pt vs 10pt）。这类段一律保守执行。
+    late_param: bool,
     record_exp: std::rc::Rc<StateSnapshot>,
     record_post: std::rc::Rc<StateSnapshot>,
     deps: SegmentDeps,
@@ -1282,6 +1298,12 @@ impl IncrementalTypesetter {
                 // `\parshape` 改行宽，其后段的缓存行盒按旧宽度烘焙；词法依赖闸
                 // 覆盖不到间接折行影响，整篇保守重放（战报登记）。
                 Err("含 \\parshape 文档：行宽影响间接折行，保守全量重放")
+            } else if self.cache[j].as_ref().is_some_and(|c| c.late_param) {
+                // 段内先出材料、后改排版参数（`\vsize`/`\topskip`…）：注入只能
+                // 整段用一套参数镜像，先前材料会用错页目标/页首胶水（第二十刀
+                // review P1 探针）。保守执行，参数变更全部在材料之前（头定义）
+                // 的段仍走播种通道。
+                Err("段内材料之后变更排版参数：注入无法按时点复现")
             } else if self.output_routine {
                 match delta.as_ref() {
                     Some(d) => incr_timed!(7, self.output_reuse_verdict(j, d)),
@@ -1356,8 +1378,25 @@ impl IncrementalTypesetter {
             let guard = (verdict == ReuseVerdict::OutputSynced)
                 .then(|| sink_builder(&mut self.expander).clone());
             let mut mid_segment_fire = false;
+            // 段后排版边界（注入前用它的参数镜像、注入后整体对齐）。
+            let post_side = self
+                .bounds
+                .get(j + 1)
+                .and_then(|b| b.as_ref())
+                .map(|b| &b.side);
             {
                 let b = sink_builder(&mut self.expander);
+                // 注入前先把页构建器可见的参数镜像推到该段**执行后**的值：缓存
+                // 节点流是段内执行时产出的（`\vsize`/`\hsize`/罚分那时已生效），
+                // 在段前参数下注入会让页构建器按旧目标断页——首段混头定义与
+                // 正文时页目标还是 0，每个行盒各断出一张零高页（第二十刀 fuzz
+                // 现场 `base=2 / edit=6`，前 5 页 height=0）。页面簿记仍等注入
+                // 结束整体对齐（见下 `restore_side_effects`）。
+                if let Some(side) = post_side {
+                    if verdict != ReuseVerdict::OutputSynced {
+                        b.seed_params_for_injection(side);
+                    }
+                }
                 let total = contrib.len();
                 for (i, node) in contrib.into_iter().enumerate() {
                     b.append(node);
@@ -2055,6 +2094,7 @@ impl IncrementalTypesetter {
         // 词法读/写依赖（超近似；`read_versions` 仅诊断留痕）。
         let deps = incr_timed!(1, lex_deps(&source).attach_versions(self.expander.intern(), self.expander.eqtb()));
         self.builder_mut().record_main = Some(Vec::new());
+        sink_builder(&mut self.expander).param_after_material = false;
         self.expander.feed_source(source);
         let result = incr_timed!(2, self.expander.run());
         let contrib = self.builder_mut().record_main.take().unwrap_or_default();
@@ -2094,6 +2134,7 @@ impl IncrementalTypesetter {
                     .page_resets()
                     .saturating_sub(resets_before),
                 ship_writes,
+                late_param: sink_builder(&mut self.expander).param_after_material,
                 record_exp,
                 record_post,
                 deps,

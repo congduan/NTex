@@ -438,7 +438,7 @@ Missing number 与 R17 归因表逐条吻合，全部为 TRIP 折磨构造（`\s
 | 主线：LaTeX/expl3 兼容 | ✅ 主墙已越（2026-10-02 口径刷新）；`\documentclass` 最小闭环已通；余长尾见 §0.1/§5 |
 | 输出例程战 | ✅ 刀 1–5 全落（`\outputpenalty`/box255/insert 分配/`\newinsert`/页号链） |
 | 格式预载（G 线） | ✅ G0–G3；剩 G4/G5 |
-| M5 增量计算 | 🟡 阶段一~五完成 + 阶段六刀 1–4、7–19（最新：第十九刀 fuzz 扩 B/C/D/E 四形状 + 修 `\immediate\write` 回滚重复行 / `\parshape` 旧行宽复用两处接缝；第十八刀段内 shipout 可见状态闸 + 增量编辑 fuzz 常驻 CI；第十七刀 marks 族读取按入口指纹复用，42 段探针 0.85x→1.92x；第十六刀尾部读取指纹闸；LaTeX 编辑 8x 级（release 8.1–8.7x；dev 11–12x）；见 §2 M5 阶段六注） |
+| M5 增量计算 | 🟡 阶段一~五完成 + 阶段六刀 1–4、7–20（最新：第二十刀复用注入参数播种 + 「材料之后改页构建参数」时序闸（`\vsize`/`\topskip`/`\maxdepth`/`\holdinginserts`）+ fuzz 形状 F 延迟 `\write` + 混合首段恢复；第十九刀 fuzz 扩 B/C/D/E 四形状 + 修 `\immediate\write` 回滚重复行 / `\parshape` 旧行宽复用两处接缝；第十八刀段内 shipout 可见状态闸 + 增量编辑 fuzz 常驻 CI；第十七刀 marks 族读取按入口指纹复用，42 段探针 0.85x→1.92x；第十六刀尾部读取指纹闸；LaTeX 编辑 8x 级（release 8.1–8.7x；dev 11–12x）；见 §2 M5 阶段六注） |
 | M9 中文 | 🟡 刀 1–6 全落（`\char` 扩位 + `\utfinputmode` + 宿主端端到端 + CJK 断点/断字/标点挤压 + 中文粗斜体）；遗留见 §5 P1 |
 | 宏包生态 | 🟡 `ntex-pkg` 解析/契约/取料①② + `--auto-pkg` 引擎接线；13 包 CI 回归 **13/13**（基线 [docs/pkg-regression-baseline.md](docs/pkg-regression-baseline.md)） |
 | M2 字节码 | 🟡 双轨等价全绿；吞吐 **1.01x**，≥2x 结构性不可达 → 转 M7 `.fmt` v2 |
@@ -947,6 +947,24 @@ E `\halign` + `\parshape`），每种 quick 24 轮 / deep 300 轮随机编辑，
 header-only 段 0 规避、留后续单刀）、parshape 文档暂牺牲复用率。
 见 [战报](docs/archive/m5-stage6-blade19-fuzz-shapes-2026-12-14.md)。
 
+**阶段六第二十刀 ✅（2026-12-15，复用注入参数播种 + 「材料之后改页构建参数」时序闸）**：
+①**接缝 F**（第十九刀残留）：首段混放头定义 + 正文时，段 0 被复用注入的缓存节点流是在
+段内 `\hsize`/`\vsize` 生效后产出的，而注入期活 builder 的 `params` 还是段前值
+（`\vsize=0`）→ 页目标 0、每个行盒断一页（fuzz 现场 `base=2 / edit=6`，前 5 页 height=0）；
+修法 = `NodeBuilder::seed_params_for_injection` 在注入**前**把参数面（`params` 镜像 +
+`\vsize` 事件面 `PageBuilder::set_vsize_live`）推到段后快照值，页面簿记仍等注入结束整体
+对齐。②**时序闸**（review 三轮驱动）：段内**材料之后**改页构建器打包时读取的
+`\vsize`/`\topskip`/`\maxdepth`/`\holdinginserts`（含组尾 restore 回声、`\vsize` 事件面
+同值赋值）则注入无法按时点复现——`NodeBuilder.param_after_material` 录制进
+`SegmentCache.late_param`（含组尾比较 + `MiscInt(50)` + 事件面有效值比对），复用判定
+保守执行；投机分支 `SegSpecResult.param_after_material` 拒绝采纳。`SideEffects` 补
+`vsize_live`。③fuzz：新增形状 **F**（非 `\immediate\write` 延迟落盘 + `\openout`/
+`\closeout` 逐字节对拍）、D/E 恢复「段 0 混头定义 + 正文」、文件流形状加非空守卫。
+新增回归锁 8 把（7 incremental + 1 speculative）+ `page_diff_hint` 诊断；
+core 628 / layout 396 绿、fuzz quick 6 + deep 6（127s）绿、clippy 0、tripos 12 页/750B
+sha 不变、宏包 13/13。残留：`insert_regs` 类滞后（另立刀）、`\input` VFS 注入形状待办。
+见 [战报](docs/archive/m5-stage6-blade20-param-seeding-late-params-2026-12-15.md)。
+
 **阶段六待办**（= M5 全部剩余项）：
 
 1. ~~检查点捕获增量维护~~ → 首刀已落（InsertRegs CoW，加速比 4.3x/1.1x →
@@ -964,12 +982,13 @@ header-only 段 0 规避、留后续单刀）、parshape 文档暂牺牲复用�
    `\lastpenalty`/`\lastnodetype`/`\prevdepth` 尾部读取~~ → 第十六刀已落（入口 `TailReads`
    指纹判等，尾部读取合成文档 0.88x→2.11x）；~~marks 族读取（12 项）~~ →
    第十七刀已落（入口 marks 指纹判等，合成探针 0.85x→1.92x）；
-   `\write` 流内容 → ~~第十九刀 `\immediate\write` 回滚重复行接缝~~（VFS 快照/还原锁死逐字节一致）；`\input` VFS 注入、延迟 `\write` whatsit 重放仍为余项；
+   `\write` 流内容 → ~~第十九刀 `\immediate\write` 回滚重复行接缝~~（VFS 快照/还原锁死逐字节一致）；~~延迟 `\write` whatsit 重放~~ → 第二十刀形状 F 覆盖（pending token 列表在检查点内，随机编辑逐字节对拍绿）；`\input` VFS 注入、`insert_regs` 复用注入期滞后仍为余项；
 3. `Expand(source, snapshot)` **纯函数化**收尾；
 4. 寄存器/参数**槽级归因**（消除偏差全局失效）；
 5. ~~**随机编辑模糊测试进 CI**~~ → 第十八刀已落（`tests/incr_fuzz.rs`：quick 24
    轮默认跑 + deep 300 轮 CI `--ignored`；首跑即抓出页号链镜像与 marks 页作用域
-   两类接缝并当刀修复）；第十九刀扩到 5 种文档形状（B/C/D/E）；
+   两类接缝并当刀修复）；第十九刀扩到 5 种文档形状（B/C/D/E）；第二十刀加形状 F（延迟
+   `\write`）与混合首段恢复；
 6. `.aux`/`.toc` 增量；
 7. 内存：现为 O(文档) 量级。
 

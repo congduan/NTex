@@ -307,6 +307,13 @@ impl PageBuilder {
         self.vsize_live = Some(v);
     }
 
+    /// 恢复 `\vsize` 事件面通道（M5 阶段六第二十刀）：增量段复用时缓存节点流
+    /// 重新注入，事件面是页构建器读 `\vsize` 的优先通道，必须与参数镜像一起
+    /// 对齐到段后快照；`None` 表示尚未发生过显式赋值（退回镜像兜底）。
+    pub fn set_vsize_live(&mut self, v: Option<i64>) {
+        self.vsize_live = v;
+    }
+
     pub fn last_penalty(&self) -> i64 {
         match self.last_contribution {
             Some(LastContribution::Penalty(v)) => v,

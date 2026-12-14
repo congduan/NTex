@@ -7,9 +7,17 @@
 //! - D：`\immediate\write` / `\openout` 文件流（run 结束按落盘字节逐字节对拍）；
 //! - E：`\halign` 对齐表 + `\parshape` 变宽段落。
 //!
+//! 第二十刀：
+//! - **F**：非 `\immediate\write`（token 列表进 `write_streams.pending`，到 shipout
+//!   边界才展开落盘）+ `\openout`/`\closeout`，同样逐字节对拍——覆盖「延迟写」的
+//!   回滚重放路径（`\immediate` 形态由 D 覆盖，两者落盘时点不同）。
+//! - 文件流形状（D/F）加**非空守卫**：全量侧同为空文件时形状已退化为空跑，判据不再有效。
+//! - E 的首段恢复「头定义 + 正文」混合形态（第十九刀规避的接缝已由 `parshape_doc`
+//!   整篇重放闸消除，4 种子 × 300 轮 deep 复验）。
+//!
 //! 每个形状都按同一套「挑段替换/追加/截短」随机编辑，并与全新
 //! `IncrementalTypesetter::compile(expected_doc)` 逐位比较 pages/page_counts/fonts；
-//! 形状 D 另加文件字节比较。每 8 轮对拍 `Typesetter::typeset_dvi` 全量引擎路径。
+//! 形状 D/F 另加文件字节比较。每 8 轮对拍 `Typesetter::typeset_dvi` 全量引擎路径。
 
 use fastrand::Rng;
 
@@ -242,8 +250,17 @@ fn build_c() -> String {
 
 fn build_d() -> String {
     let mut s = String::from(HEADER);
-    s.push_str("\\openout0=b19out.txt\n\n");
-    for i in 0..30 {
+    // 段 0 **故意**混放头定义 + `\openout` + 首个正文段（第二十刀）：缓存段的
+    // 节点流是在**段内**参数（页目标 `\vsize`）生效后产出的，复用注入前必须先把
+    // 参数镜像推到段后值，否则每个行盒各断一张零高页（回归锁见
+    // `incremental_tests::mixed_header_first_segment_identity_edit_matches_base`）。
+    // 第十九刀曾用「header-only 段 0」规避该接缝，本刀修复后恢复混合形态。
+    s.push_str("\\openout0=b19out.txt\n");
+    s.push_str(&format!(
+        "Dfuzz 0 \\immediate\\write0{{D-line-0}} {}\n\n",
+        body(0)
+    ));
+    for i in 1..30 {
         s.push_str(&format!(
             "Dfuzz {} \\immediate\\write0{{D-line-{}}} {}\n\n",
             i,
@@ -257,9 +274,14 @@ fn build_d() -> String {
 
 fn build_e() -> String {
     let mut s = String::from(HEADER);
-    // 段 0 只放头定义（与 A/B/C/D 同形）：头定义与正文混在首段会触发
-    // 一个既有的「首段复用 → 空页」接缝（见战报残留项），与本刀 shapes 无关。
-    s.push('\n');
+    // 段 0 **故意**混放头定义与正文（第二十刀）：第十九刀曾用「header-only 段 0」
+    // 规避「首段复用 → 零高空页」接缝，真根因是注入期参数镜像滞后（页目标），
+    // 已由 `seed_params_for_injection` 修掉（见形状 D 与 `incremental_tests` 的
+    // 混合首段回归锁）。E shape 本身因 `parshape_doc` 保守整篇重放不复用，但仍
+    // 恢复混合形态以覆盖「回滚 → 全量重放」路径。
+    s.push_str("Efuzz 0 ");
+    s.push_str(&body(0));
+    s.push_str("\n\n");
     for i in 0..24 {
         match i % 6 {
             0 | 1 => {
@@ -443,6 +465,55 @@ fn spec_e() -> ShapeSpec {
             _ => unreachable!(),
         },
         write_path: None,
+    }
+}
+
+fn build_f() -> String {
+    let mut s = String::from(HEADER);
+    // 非 `\immediate` 的 `\write`：token 列表进 `write_streams.pending`，到
+    // **shipout 边界**才展开并 append（tex.web write_out 语义）。与形状 D 的
+    // `\immediate\write` 不同，它的落盘时机与分页几何耦合。
+    s.push_str("\\openout0=b20out.txt\n\n");
+    for i in 0..30 {
+        s.push_str(&format!(
+            "Ffuzz {} \\write0{{F-line-{}}} {}\n\n",
+            i,
+            i,
+            body(i)
+        ));
+    }
+    s.push_str("\\par\n\\closeout0\n");
+    s
+}
+
+fn spec_f() -> ShapeSpec {
+    ShapeSpec {
+        name: "F",
+        build: build_f,
+        ops: 5,
+        pick: |segments, op| {
+            if op == 3 {
+                vec![0]
+            } else if op == 4 {
+                segments
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(k, s)| (k > 0 && s.contains("\\write0{")).then_some(k))
+                    .collect()
+            } else {
+                body_candidates(segments, "Ffuzz")
+            }
+        },
+        edit: |old, op, rng| match op {
+            0 => word_edit(old, rng),
+            1 => format!("{} Extra sentence about writes. ", old.trim_end()) + "\n\n",
+            2 => drop_last_sentence(old),
+            3 => toggle(old, "\\vsize 320pt", "\\vsize 280pt"),
+            // 改写延迟写的行内容（token 列表在 flush 时展开——名字在此变化）。
+            4 => old.replacen("F-line-", "F-edit-", 1),
+            _ => unreachable!(),
+        },
+        write_path: Some("b20out.txt"),
     }
 }
 
@@ -654,12 +725,20 @@ fn run_shape(spec: &ShapeSpec, rounds: usize, deep: bool) {
         assert_eq!(out.fonts, reference.fonts, "{mismatch}");
         assert!(!out.pages.is_empty(), "{context}: no pages");
         if let Some(path) = spec.write_path {
+            let incr_bytes = it_obs.bytes(path);
+            let fresh_bytes = fresh_obs.bytes(path);
+            // 非空守卫：写通道若从未真正落盘，两侧同为 0 字节会让本形状静默变成
+            // 「空跑」——文件流形状的判据必须建立在真有内容上。
+            assert!(
+                !fresh_bytes.is_empty(),
+                "{context}: 全量侧写流为空——形状未真正覆盖写通道"
+            );
             assert_eq!(
-                it_obs.bytes(path),
-                fresh_obs.bytes(path),
+                incr_bytes,
+                fresh_bytes,
                 "{context}: 文件字节不一致（增量 vs 全量）\n增量={:?}\n全量={:?}",
-                String::from_utf8_lossy(&it_obs.bytes(path)),
-                String::from_utf8_lossy(&fresh_obs.bytes(path)),
+                String::from_utf8_lossy(&incr_bytes),
+                String::from_utf8_lossy(&fresh_bytes),
             );
         }
         if r % 8 == 0 {
@@ -736,4 +815,14 @@ fn incr_shape_e_quick() {
 #[ignore]
 fn incr_shape_e_deep() {
     run_shape(&spec_e(), 300, true);
+}
+
+#[test]
+fn incr_shape_f_quick() {
+    run_shape(&spec_f(), 24, false);
+}
+#[test]
+#[ignore]
+fn incr_shape_f_deep() {
+    run_shape(&spec_f(), 300, true);
 }
