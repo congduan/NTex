@@ -220,6 +220,8 @@ struct SegSpecResult {
     /// 采纳段若带此标记，其缓存不得走「播种段后参数再注入」的复用通道
     /// （先前的材料会用错页目标/页首胶水）。
     param_after_material: bool,
+    /// 材料后改值的类；窗口内前段可新增已用类，采纳时须用活集合复验。
+    late_insert_regs: std::collections::BTreeSet<usize>,
 }
 
 impl SegSpecResult {
@@ -229,8 +231,15 @@ impl SegSpecResult {
     /// 参数在采纳期重新注入，段内「先出材料、后改页构建参数」（含组尾恢复）
     /// 无法按时点复现（第二十刀 Codex review P1）；拒绝采纳让窗口终止、主线程
     /// 顺序执行该段（与缓存复用同一 `late_param` 口径）。
-    fn adoptable(&self) -> bool {
-        self.error.is_none() && self.neutral && !self.taint && !self.param_after_material
+    fn adoptable(&self, used_insert_classes: &std::collections::HashSet<usize>) -> bool {
+        self.error.is_none()
+            && self.neutral
+            && !self.taint
+            && !self.param_after_material
+            && !self
+                .late_insert_regs
+                .iter()
+                .any(|idx| used_insert_classes.contains(idx))
     }
 }
 
@@ -274,6 +283,7 @@ fn speculate_segment(
     b.spec_taint.set(false);
     b.record_main = Some(Vec::new());
     b.param_after_material = false;
+    b.late_insert_regs.clear();
     let transcript_len = b.io_state.transcript.len();
     let shaped_entry = b.is_shaped();
     e.set_sink(Box::new(b));
@@ -296,6 +306,7 @@ fn speculate_segment(
         shaped_entry,
         shaped_exit: b.is_shaped(),
         param_after_material: b.param_after_material,
+        late_insert_regs: std::mem::take(&mut b.late_insert_regs),
     }
 }
 
@@ -380,7 +391,7 @@ impl IncrementalTypesetter {
                     &self.fonts,
                     &self.segments[i],
                 );
-                let stop = !r.adoptable() || !r.shaped_exit;
+                let stop = !r.adoptable(&s0_builder.page_state.used_insert_classes) || !r.shaped_exit;
                 batch.push(r);
                 if stop {
                     break;
@@ -389,7 +400,7 @@ impl IncrementalTypesetter {
             // ---- 采纳：按段序 ----
             let mut i = j;
             for r in batch {
-                if !r.adoptable() {
+                if !r.adoptable(&sink_builder(&mut self.expander).page_state.used_insert_classes) {
                     // 窗口终止于此段：作废投机结果，主线程顺序执行（现路径原样）
                     self.stats.spec_rejected += 1;
                     if let Err(e) = self.execute_segment(i) {
@@ -487,6 +498,7 @@ impl IncrementalTypesetter {
                 // 投机 fork 的段内参数事件序随结果回传（见 `SegSpecResult`），
                 // 判定与顺序执行同口径。
                 late_param: r.param_after_material,
+                late_insert_regs: r.late_insert_regs,
                 side_pre: None,
             });
         } else {

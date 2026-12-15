@@ -394,4 +394,35 @@ mod spec_tests {
         }
         Box::new(vfs)
     }
+    /// fork 录制时未用的类，在窗口内前段被采纳后变成已用，采纳时须再验。
+    #[test]
+    fn speculative_late_insert_regs_use_live_classes() {
+        use crate::typeset::{sink_builder, speculate_segment, StateSnapshot};
+        let mut inc = IncrementalTypesetter::with_tfm_paginated();
+        inc.compile("\\count200=1000 \\dimen201=1pt\\skip202=1pt\n\n")
+            .unwrap();
+        let state = StateSnapshot::capture(&inc.expander);
+        let builder = sink_builder(&mut inc.expander).clone();
+        let side = builder.side_effects();
+        let result = speculate_segment(
+            &inc.expander,
+            &builder,
+            &state,
+            &side,
+            &inc.fonts,
+            "{\\count200=2000 \\dimen201=2pt\\skip202=2pt\\vskip0pt}\n\n",
+        );
+        // 三类赋值在材料前；只有组尾恢复才构成 late 证据。
+        assert_eq!(
+            result.late_insert_regs,
+            [200, 201, 202].into_iter().collect()
+        );
+        assert!(!result.param_after_material);
+        assert!(result.adoptable(&builder.page_state.used_insert_classes));
+        for class in [200, 201, 202] {
+            let live = [class].into_iter().collect();
+            assert!(!result.adoptable(&live), "活类 {class} 应拒绝投机采纳");
+        }
+        assert!(result.adoptable(&[203].into_iter().collect()));
+    }
 }

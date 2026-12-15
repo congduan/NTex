@@ -791,7 +791,7 @@ struct NodeBuilder {
 
     /// 增量段局部诊断：本段内是否发生过「**已有主列表材料之后**的页构建参数
     /// （[`ParamKind::VSize`] / [`ParamKind::TopSkip`] / [`ParamKind::MaxDepth`]
-    /// / `\holdinginserts`（misc 50））变更」。
+    /// / `\holdinginserts`（misc 50），以及已用 insert 类的三联寄存器）变更」。
     ///
     /// 缓存段复用时节点流是重新注入的，参数镜像若不是整段一致就无法按时点
     /// 复现——注入前播种段后参数只对「参数变更全部发生在材料产出之前」的段
@@ -805,6 +805,8 @@ struct NodeBuilder {
     /// 语义，不计。由 `param_changed`/组尾恢复判定，每段开始时由增量执行器清零；
     /// 不参与任何排版语义分支。
     param_after_material: bool,
+    /// 本段材料后实际变更的 insert 类；入口历史变化时重新校验，不进副作用快照。
+    late_insert_regs: std::collections::BTreeSet<usize>,
 
     /// M6 投机执行标记（`None` = 正常顺序执行；见 [`SpecMode`]）。
     spec_mode: Option<SpecMode>,
@@ -908,6 +910,9 @@ struct PageState {
 
     /// Insert 三联寄存器镜像：页面构建器用它给脚注等插入物预留空间。
     insert_regs: InsertRegs,
+
+    /// 已进入主列表的 insert 类；随贡献（含复用注入）推进，整份 builder 回滚。
+    used_insert_classes: std::rc::Rc<std::collections::HashSet<usize>>,
 
     /// `\shipout`：下一个封装盒子作为页面（DVI shipout，M3-5）。
     shipout_next: bool,
@@ -1191,6 +1196,7 @@ impl NodeBuilder {
             hyph_exceptions: Vec::new(),
             record_main: None,
             param_after_material: false,
+            late_insert_regs: Default::default(),
             spec_mode: None,
             spec_taint: std::cell::Cell::new(false),
             box_state: BoxState {
@@ -1213,6 +1219,7 @@ impl NodeBuilder {
                 defer_page_feed: false,
                 page: PageBuilder::new(),
                 insert_regs: InsertRegs::default(),
+                used_insert_classes: Default::default(),
                 shipout_next: false,
                 shipped: Vec::new(),
                 shipped_counts: Vec::new(),
@@ -1536,6 +1543,7 @@ impl NodeBuilder {
             leaders_box: self.box_state.leaders_box.clone(),
             params: self.params,
             vsize_live: self.page_state.page.vsize_live(),
+            insert_regs: self.page_state.insert_regs.clone(),
             penalty_arrays: self.penalty_arrays.clone(),
             param_stack: self.param_stack.clone(),
             sfcodes: self.sfcodes,
@@ -1604,7 +1612,8 @@ impl NodeBuilder {
     /// 为 0，于是每个行盒各断出一张零高页（M5 阶段六第二十刀 fuzz 现场：
     /// `base=2 / edit=6`，前 5 页 `height=0` 各含一个行盒）。
     ///
-    /// 只提前参数面（`params` 镜像 + `\vsize` 事件面通道）：页面簿记
+    /// 只提前参数面（`params` 镜像 + `\vsize` 事件面通道）与 insert 寄存器镜像：
+    /// 材料之后改值的段由 `param_after_material` 与活 insert 类交集闸拒绝复用。页面簿记
     /// （`pending_pages`/`page_shipped`/页号链）必须等注入结束再整体对齐
     /// （[`Self::restore_side_effects`]），提前写会与注入期新点火的页面打架。
     fn seed_params_for_injection(&mut self, s: &SideEffects) {
@@ -1612,6 +1621,7 @@ impl NodeBuilder {
         // `\vsize` 事件面通道优先于镜像，必须与镜像一起对齐（第二十刀 review P1：
         // 前段曾显式设 `\vsize` 后，仅推 `params` 会被事件面旧值遮蔽）。
         self.page_state.page.set_vsize_live(s.vsize_live);
+        self.page_state.insert_regs = s.insert_regs.clone();
     }
 
     /// 排版副作用字段推进（缓存段复用时）：该段未执行，其排版副作用（盒子寄存器、
@@ -1629,6 +1639,7 @@ impl NodeBuilder {
         self.box_state.leaders_box = s.leaders_box.clone();
         self.params = s.params;
         self.page_state.page.set_vsize_live(s.vsize_live);
+        self.page_state.insert_regs = s.insert_regs.clone();
         self.penalty_arrays = s.penalty_arrays.clone();
         self.param_stack = s.param_stack.clone();
         self.sfcodes = s.sfcodes;
@@ -1914,10 +1925,29 @@ impl NodeBuilder {
         self.lists.last_mut().expect("列表栈非空").push(node);
     }
 
-    /// M5 阶段三录制钩子（[`Self::record_main`]）：只读/追加型，无语义分支。
+    /// 主列表所有贡献入口共用；只在首次遇到类时触发 CoW。
+    fn note_insert_class(&mut self, class: usize) {
+        if !self.page_state.used_insert_classes.contains(&class) {
+            std::rc::Rc::make_mut(&mut self.page_state.used_insert_classes).insert(class);
+        }
+    }
+
+    fn note_insert_classes(&mut self, nodes: &[Node]) {
+        for node in nodes {
+            if let Node::Ins { class, .. } = node {
+                self.note_insert_class(*class);
+            }
+        }
+    }
+
+    /// M5 主列表录制钩子：同时记录已用 insert 类，供寄存器变更时序闸判断。
     /// `push_node`（close_paragraph 的行间惩罚）不经过 `append`，两处都挂。
     fn record_main_node(&mut self, node: &Node) {
         if self.lists.len() == 1 {
+            // 注入期 record_main=None，仍须登记，供后续段的寄存器写入判断。
+            if let Node::Ins { class, .. } = node {
+                self.note_insert_class(*class);
+            }
             if let Some(rec) = &mut self.record_main {
                 rec.push(node.clone());
             }

@@ -62,6 +62,17 @@ pub struct InsertRegs {
     skips: std::rc::Rc<Vec<Glue>>,
 }
 
+impl PartialEq for InsertRegs {
+    fn eq(&self, other: &Self) -> bool {
+        (std::rc::Rc::ptr_eq(&self.counts, &other.counts)
+            || self.counts.as_slice() == other.counts.as_slice())
+            && (std::rc::Rc::ptr_eq(&self.dimens, &other.dimens)
+                || self.dimens.as_slice() == other.dimens.as_slice())
+            && (std::rc::Rc::ptr_eq(&self.skips, &other.skips)
+                || self.skips.as_slice() == other.skips.as_slice())
+    }
+}
+
 impl Default for InsertRegs {
     fn default() -> Self {
         Self {

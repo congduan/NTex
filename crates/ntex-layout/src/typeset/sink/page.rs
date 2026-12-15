@@ -1,5 +1,26 @@
 use super::*;
 
+impl NodeBuilder {
+    /// 页构建器只在处理 Ins 时读三联数组。未出现的类（如 LaTeX 的
+    /// count@/skip@）录制变更证据但不立即置闸；复用时按活已用类重新校验。
+    /// 已产出该类 Ins 且本段已有材料后改值（含组尾恢复），注入不能复现
+    /// 读取时点（也含 hold-over 重试），保守执行。未来段读还原后的段后值。
+    fn note_insert_reg_change(&mut self, idx: usize, changed: bool) {
+        if changed
+            && !self.page_state.in_output_group
+            && self
+                .record_main
+                .as_ref()
+                .is_some_and(|nodes| !nodes.is_empty())
+        {
+            self.late_insert_regs.insert(idx);
+            if self.page_state.used_insert_classes.contains(&idx) {
+                self.param_after_material = true;
+            }
+        }
+    }
+}
+
 impl PageSink for NodeBuilder {
     fn page_dimen(&self, index: u8) -> i64 {
         self.page_state
@@ -59,15 +80,36 @@ impl PageSink for NodeBuilder {
     /// `\count<n>` 赋值镜像（输出例程刀 5 页号链）：shipout 页标签与 DVI bop
     /// 计数的取值源（tex.web ship_out L12694 直接读 count(j)）。
     fn count_changed(&mut self, idx: usize, value: i64) -> Result<()> {
+        let changed = self
+            .page_state
+            .insert_regs
+            .counts()
+            .get(idx)
+            .is_some_and(|old| *old != value);
+        self.note_insert_reg_change(idx, changed);
         self.page_state.insert_regs.set_count(idx, value);
         self.count_changed(idx, value);
         Ok(())
     }
     fn dimen_changed(&mut self, idx: usize, value: i64) -> Result<()> {
+        let changed = self
+            .page_state
+            .insert_regs
+            .dimens()
+            .get(idx)
+            .is_some_and(|old| *old != value);
+        self.note_insert_reg_change(idx, changed);
         self.page_state.insert_regs.set_dimen(idx, value);
         Ok(())
     }
     fn skip_changed(&mut self, idx: usize, value: ntex_core::Glue) -> Result<()> {
+        let changed = self
+            .page_state
+            .insert_regs
+            .skips()
+            .get(idx)
+            .is_some_and(|old| *old != value);
+        self.note_insert_reg_change(idx, changed);
         self.page_state.insert_regs.set_skip(idx, value);
         Ok(())
     }

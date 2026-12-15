@@ -34,7 +34,9 @@
 | `\documentclass` / article.cls | ✅ 最小闭环已通 | **主控实测（fae2350，2026-10-02）**：small2e **0 错** 1 页、sample2e **0 错**（原 Missing number ×2，第十九刀 `scan_dimen` mu 参数内部量臂 + 正号小数臂清零，b497294 同日先修 `\read` 未开流臂）、testpage `\read` 未开流已对齐 GT（Emergency stop 语义，GT nonstop 同 fatal，销账）；transformer-standalone **18 页/87 字体/49245B 与基线一致**、40 错（hypertext/URL 域字符为主） |
 | 结构宏（`\maketitle`/`\section`）+ NFSS 字体 | 🟡 主体已通 | `\section`/`\maketitle`/`\LaTeX` 徽标/字号代换链已通（09-24/25 现场四连）；余 NFSS 长尾（`\ifdim` size range、`try@simples`）见 §5 P1 |
 
-**近期进展**（2026-11-02，新在上）：
+**近期进展**（2026-12-15，新在上）：
+
+- **M5 阶段六第二十一刀**：`insert_regs` 纳入 Rc 共享副作用快照与注入前播种；已用 insert 类在材料后的变更（含组尾恢复）走时序闸，关闭第二十刀残留 #1。主控验收通过（修 1 项 P1：投机 `adoptable` 的 `false &&` 禁用检查；core 628 / layout 405 绿、fuzz quick 6 / deep 6、clippy / TRIP 177B+750B SHA / 宏包 13/13；Codex review 通道额度尽不可用已登记，主控独立走读代行）；见 [战报](docs/archive/m5-stage6-blade21-insert-regs-seed-2026-12-15.md)。
 
 1. **vlist 宽度口径对齐 tex.web vpackage**（2026-11-02）：竖直列表宽度从「max 全部子节点
    width」修正为 tex.web `vpackage`（L13187-13218）口径——只有 box（width+shift）/rule/
@@ -438,7 +440,7 @@ Missing number 与 R17 归因表逐条吻合，全部为 TRIP 折磨构造（`\s
 | 主线：LaTeX/expl3 兼容 | ✅ 主墙已越（2026-10-02 口径刷新）；`\documentclass` 最小闭环已通；余长尾见 §0.1/§5 |
 | 输出例程战 | ✅ 刀 1–5 全落（`\outputpenalty`/box255/insert 分配/`\newinsert`/页号链） |
 | 格式预载（G 线） | ✅ G0–G3；剩 G4/G5 |
-| M5 增量计算 | 🟡 阶段一~五完成 + 阶段六刀 1–4、7–20（最新：第二十刀复用注入参数播种 + 「材料之后改页构建参数」时序闸（`\vsize`/`\topskip`/`\maxdepth`/`\holdinginserts`）+ fuzz 形状 F 延迟 `\write` + 混合首段恢复；第十九刀 fuzz 扩 B/C/D/E 四形状 + 修 `\immediate\write` 回滚重复行 / `\parshape` 旧行宽复用两处接缝；第十八刀段内 shipout 可见状态闸 + 增量编辑 fuzz 常驻 CI；第十七刀 marks 族读取按入口指纹复用，42 段探针 0.85x→1.92x；第十六刀尾部读取指纹闸；LaTeX 编辑 8x 级（release 8.1–8.7x；dev 11–12x）；见 §2 M5 阶段六注） |
+| M5 增量计算 | 🟡 阶段一~五完成 + 阶段六刀 1–4、7–21（最新：第二十一刀 insert 寄存器快照 / 注入播种 / 已用类时序闸；第二十刀复用注入参数播种 + 「材料之后改页构建参数」时序闸（`\vsize`/`\topskip`/`\maxdepth`/`\holdinginserts`）+ fuzz 形状 F 延迟 `\write` + 混合首段恢复；第十九刀 fuzz 扩 B/C/D/E 四形状 + 修 `\immediate\write` 回滚重复行 / `\parshape` 旧行宽复用两处接缝；第十八刀段内 shipout 可见状态闸 + 增量编辑 fuzz 常驻 CI；第十七刀 marks 族读取按入口指纹复用，42 段探针 0.85x→1.92x；第十六刀尾部读取指纹闸；LaTeX 编辑 8x 级（release 8.1–8.7x；dev 11–12x）；见 §2 M5 阶段六注） |
 | M9 中文 | 🟡 刀 1–6 全落（`\char` 扩位 + `\utfinputmode` + 宿主端端到端 + CJK 断点/断字/标点挤压 + 中文粗斜体）；遗留见 §5 P1 |
 | 宏包生态 | 🟡 `ntex-pkg` 解析/契约/取料①② + `--auto-pkg` 引擎接线；13 包 CI 回归 **13/13**（基线 [docs/pkg-regression-baseline.md](docs/pkg-regression-baseline.md)） |
 | M2 字节码 | 🟡 双轨等价全绿；吞吐 **1.01x**，≥2x 结构性不可达 → 转 M7 `.fmt` v2 |
@@ -965,6 +967,17 @@ core 628 / layout 396 绿、fuzz quick 6 + deep 6（127s）绿、clippy 0、trip
 sha 不变、宏包 13/13。残留：`insert_regs` 类滞后（另立刀）、`\input` VFS 注入形状待办。
 见 [战报](docs/archive/m5-stage6-blade20-param-seeding-late-params-2026-12-15.md)。
 
+**阶段六第二十一刀（2026-12-15，insert 寄存器注入播种；✅ 已收口）**：
+`SideEffects` 补 `InsertRegs`（Rc CoW、指针快路判等），捕获 / 还原 / 注入前播种同步。
+主列表贡献（含缓存注入）记录已用 insert 类；三联寄存器真正改值且该类已用、
+段内已有材料、非输出组时置 `late_param`，覆盖组尾恢复，不误杀无关寄存器与同值赋值。
+回归锁 10 把（5 把反事实实跑 + 4 把追加 + CoW 语义锁）；core 628 / layout 405、
+fuzz quick 6 / deep 6（串行）、clippy / fmt 全绿，TRIP 177B / 750B SHA 不变、宏包 13/13；
+第二十刀残留 #1 关闭。主控验收发现并修 1 项 P1（投机 `adoptable` 的 `false &&`
+硬编码禁用 late 类检查，其自带测试红）。Codex review 通道额度尽不可用（登记），
+主控独立走读 review + 原始输出复测代行。
+见 [战报](docs/archive/m5-stage6-blade21-insert-regs-seed-2026-12-15.md)。
+
 **阶段六待办**（= M5 全部剩余项）：
 
 1. ~~检查点捕获增量维护~~ → 首刀已落（InsertRegs CoW，加速比 4.3x/1.1x →
@@ -982,7 +995,7 @@ sha 不变、宏包 13/13。残留：`insert_regs` 类滞后（另立刀）、`\
    `\lastpenalty`/`\lastnodetype`/`\prevdepth` 尾部读取~~ → 第十六刀已落（入口 `TailReads`
    指纹判等，尾部读取合成文档 0.88x→2.11x）；~~marks 族读取（12 项）~~ →
    第十七刀已落（入口 marks 指纹判等，合成探针 0.85x→1.92x）；
-   `\write` 流内容 → ~~第十九刀 `\immediate\write` 回滚重复行接缝~~（VFS 快照/还原锁死逐字节一致）；~~延迟 `\write` whatsit 重放~~ → 第二十刀形状 F 覆盖（pending token 列表在检查点内，随机编辑逐字节对拍绿）；`\input` VFS 注入、`insert_regs` 复用注入期滞后仍为余项；
+   `\write` 流内容 → ~~第十九刀 `\immediate\write` 回滚重复行接缝~~（VFS 快照/还原锁死逐字节一致）；~~延迟 `\write` whatsit 重放~~ → 第二十刀形状 F 覆盖（pending token 列表在检查点内，随机编辑逐字节对拍绿）；`\input` VFS 注入仍为余项；
 3. `Expand(source, snapshot)` **纯函数化**收尾；
 4. 寄存器/参数**槽级归因**（消除偏差全局失效）；
 5. ~~**随机编辑模糊测试进 CI**~~ → 第十八刀已落（`tests/incr_fuzz.rs`：quick 24

@@ -324,7 +324,8 @@ fn main_above_depth(b: &NodeBuilder) -> InterlineContext {
 /// 字段清单 = [`NodeBuilder`] 上随执行演化、但不进节点流/页面产出的状态。不进
 /// 快照：`lists`/`list_modes`（主列表）、`page`（页面构建器）、`shipped`（页面
 /// 产出）、`transcript`（转录不参与逐位一致口径）、`nodes_appended`/`last_char`/
-/// `last_tag`（惰性诊断标量）、`pagination`/`fonts`/`record_main`（配置与共享设施）。
+/// `last_tag`（惰性诊断标量）、`pagination`/`fonts`/`record_main`（配置与共享设施）；
+/// `used_insert_classes` 随主列表贡献推进，随整份 builder 回滚，不从段后快照覆盖。
 /// **新增 builder 字段时同步 [`NodeBuilder::side_effects`] /
 /// [`NodeBuilder::restore_side_effects`] 两处。**
 ///
@@ -347,6 +348,8 @@ struct SideEffects {
     /// （第二十刀 review P1：前段已设 `\vsize` 后，本段段首改 `\vsize` 的缓存
     /// 注入仍按旧值断页）。`None` = 尚无显式赋值。
     vsize_live: Option<i64>,
+    /// 页构建器实时读取的 insert 三联寄存器，Rc 共享快照。
+    insert_regs: InsertRegs,
     penalty_arrays: [Vec<i64>; 4],
     param_stack: Vec<Params>,
     sfcodes: [u32; 256],
@@ -758,6 +761,8 @@ struct SegmentCache {
     /// 参数会让先前材料用错页目标/页首胶水（第二十刀 review P1 探针：
     /// 恒等编辑页首 `\topskip` 胶水 30pt vs 10pt）。这类段一律保守执行。
     late_param: bool,
+    /// 与活 builder 已用类求交，避免旧录制历史漏闸。
+    late_insert_regs: std::collections::BTreeSet<usize>,
     record_exp: std::rc::Rc<StateSnapshot>,
     record_post: std::rc::Rc<StateSnapshot>,
     deps: SegmentDeps,
@@ -1298,7 +1303,15 @@ impl IncrementalTypesetter {
                 // `\parshape` 改行宽，其后段的缓存行盒按旧宽度烘焙；词法依赖闸
                 // 覆盖不到间接折行影响，整篇保守重放（战报登记）。
                 Err("含 \\parshape 文档：行宽影响间接折行，保守全量重放")
-            } else if self.cache[j].as_ref().is_some_and(|c| c.late_param) {
+            } else if self.cache[j].as_ref().is_some_and(|c| {
+                c.late_param
+                    || c.late_insert_regs.iter().any(|idx| {
+                        sink_builder(&mut self.expander)
+                            .page_state
+                            .used_insert_classes
+                            .contains(idx)
+                    })
+            }) {
                 // 段内先出材料、后改排版参数（`\vsize`/`\topskip`…）：注入只能
                 // 整段用一套参数镜像，先前材料会用错页目标/页首胶水（第二十刀
                 // review P1 探针）。保守执行，参数变更全部在材料之前（头定义）
@@ -1386,7 +1399,7 @@ impl IncrementalTypesetter {
                 .map(|b| &b.side);
             {
                 let b = sink_builder(&mut self.expander);
-                // 注入前先把页构建器可见的参数镜像推到该段**执行后**的值：缓存
+                // 注入前先把页构建器可见的参数面与 insert 寄存器镜像推到该段**执行后**的值：缓存
                 // 节点流是段内执行时产出的（`\vsize`/`\hsize`/罚分那时已生效），
                 // 在段前参数下注入会让页构建器按旧目标断页——首段混头定义与
                 // 正文时页目标还是 0，每个行盒各断出一张零高页（第二十刀 fuzz
@@ -2095,6 +2108,7 @@ impl IncrementalTypesetter {
         let deps = incr_timed!(1, lex_deps(&source).attach_versions(self.expander.intern(), self.expander.eqtb()));
         self.builder_mut().record_main = Some(Vec::new());
         sink_builder(&mut self.expander).param_after_material = false;
+        sink_builder(&mut self.expander).late_insert_regs.clear();
         self.expander.feed_source(source);
         let result = incr_timed!(2, self.expander.run());
         let contrib = self.builder_mut().record_main.take().unwrap_or_default();
@@ -2135,6 +2149,9 @@ impl IncrementalTypesetter {
                     .saturating_sub(resets_before),
                 ship_writes,
                 late_param: sink_builder(&mut self.expander).param_after_material,
+                late_insert_regs: std::mem::take(
+                    &mut sink_builder(&mut self.expander).late_insert_regs,
+                ),
                 record_exp,
                 record_post,
                 deps,

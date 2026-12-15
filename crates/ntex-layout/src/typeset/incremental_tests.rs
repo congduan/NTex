@@ -3347,4 +3347,211 @@ mod incremental_tests {
     }
 
 
+
+    /// **第二十一刀回归锁**：段 0 混放材料与 `\count200=2000`（insert 缩放），
+    /// 编辑末段，段 0 真复用；去掉 insert_regs 播种即首个页高不等。
+    #[test]
+    fn insert_regs_seeded_for_injected_segment() {
+        let mut doc = String::from("\\hsize200pt\\vsize100pt\\parindent0pt\\topskip0pt\n");
+        doc.push_str(&font_preamble());
+        doc.push_str("\\count200=2000 \\dimen200=0pt \\skip200=0pt\n");
+        for i in 0..4 {
+            doc.push_str(&format!("Probe {i} "));
+            for _ in 0..8 {
+                doc.push_str("\\hbox{\\vrule width10pt height10pt depth0pt}\\insert200{\\hbox{\\vrule width10pt height10pt depth0pt}}");
+            }
+            doc.push_str("\n\n");
+        }
+        doc.push_str("\\hbox{\\vrule width10pt height10pt depth0pt}\\par\n");
+        let mut inc = IncrementalTypesetter::with_tfm_paginated();
+        let base = inc.compile(&doc).expect("compile");
+        let segs = inc.segments().to_vec();
+        let last = segs.len() - 1;
+        let got = inc.edit(last, &segs[last]).expect("identity edit");
+        assert!(base.pages.len() >= 2);
+        assert!(inc.stats().reused > 0);
+        assert!(inc.last_rejects()[0].is_none());
+        assert!(
+            got.pages == base.pages,
+            "insert_regs 滞后：页数 {} vs {}；{}",
+            got.pages.len(),
+            base.pages.len(),
+            page_diff_hint(&got.pages, &base.pages)
+        );
+    }
+
+    /// 全新全量 compile 是页树 oracle；几何比较先于拒绝原因检查，
+    /// 确保反事实失效不仅是一个诊断字符串变化。
+    fn check_insert_regs_segment(body: &str, late: bool) {
+        let material = "\\hbox{\\vrule width10pt height10pt depth0pt}\\insert200{\\hbox{\\vrule width10pt height10pt depth0pt}}";
+        let doc = format!(
+            "\\hsize200pt\\vsize100pt\\parindent0pt\\topskip0pt\n{}\\count200=1000 \\dimen200=1000pt \\skip200=0pt\n\n{}\n\n{}\n\n\\hbox{{\\vrule width10pt height10pt depth0pt}}\\par\n",
+            font_preamble(), body.replace("MATERIAL", &material.repeat(16)), material.repeat(16),
+        );
+        let mut inc = IncrementalTypesetter::with_tfm_paginated();
+        let base = inc.compile(&doc).expect("compile");
+        let segs = inc.segments().to_vec();
+        let target = segs
+            .iter()
+            .position(|s| s.contains("count200") && s.contains("hbox"))
+            .expect("target segment");
+        let last = segs.len() - 1;
+        assert!(target < last);
+        let got = inc.edit(last, &segs[last]).expect("identity edit");
+        let mut fresh = IncrementalTypesetter::with_tfm_paginated();
+        let reference = fresh.compile(&doc).expect("fresh compile");
+        assert!(base.pages == reference.pages);
+        assert!(base.pages.len() >= 2);
+        assert!(
+            got.pages == reference.pages,
+            "insert geometry: pages {} vs {}; {}",
+            got.pages.len(),
+            reference.pages.len(),
+            page_diff_hint(&got.pages, &reference.pages)
+        );
+        if late {
+            assert!(
+                inc.last_rejects()[target]
+                    .as_ref()
+                    .is_some_and(|s| s.contains("材料之后变更排版参数")),
+                "rejects={:?}",
+                inc.last_rejects()
+            );
+        } else {
+            assert!(
+                inc.last_rejects()[target].is_none(),
+                "rejects={:?}",
+                inc.last_rejects()
+            );
+            assert!(inc.stats().reused > 0);
+        }
+    }
+
+    #[test]
+    fn insert_regs_late_change_after_material_rejects_reuse() {
+        check_insert_regs_segment("% target\nMATERIAL\\count200=2000", true);
+    }
+
+    #[test]
+    fn group_scoped_insert_regs_restore_after_material_rejects_reuse() {
+        check_insert_regs_segment("% target\n{\\count200=2000 MATERIAL}", true);
+    }
+
+    #[test]
+    fn insert_regs_written_before_material_segment_reused_and_matches() {
+        check_insert_regs_segment("% target\n\\count200=500 MATERIAL", false);
+    }
+
+    #[test]
+    fn insert_regs_same_value_write_after_material_not_late() {
+        check_insert_regs_segment("% target\nMATERIAL\\count200=1000", false);
+    }
+    /// 旧录制时类 200 未用；真实前缀编辑新增 hold-over，必须按活历史复验。
+    #[test]
+    fn late_insert_regs_rechecked_after_prefix_edit() {
+        let material = "\\hbox{\\vrule width10pt height10pt depth0pt}";
+        let doc = format!(
+            "\\hsize200pt\\vsize100pt\\topskip0pt\\parindent0pt\\count200=1000 \\dimen200=15pt\\skip200=0pt\n\n{material}\\vskip0pt\n\n{}\\count200=2000\n\n{}\n\n",
+            material.repeat(16), material.repeat(16)
+        );
+        let mut inc = IncrementalTypesetter::with_tfm_paginated();
+        inc.compile(&doc).expect("旧文档");
+        let mut segs = inc.segments().to_vec();
+        let prefix = segs.iter().position(|s| s.contains("vskip0pt")).unwrap();
+        let target = segs
+            .iter()
+            .position(|s| s.contains("count200=2000"))
+            .unwrap();
+        let cache = inc.cache[target].as_ref().unwrap();
+        assert!(!cache.late_param, "录制时类 200 未用");
+        assert!(cache.late_insert_regs.contains(&200));
+        // 真编辑但仍未用类 200：不得把所有材料后寄存器写一概拒绝。
+        let unused = format!("{material}\\vskip1pt\n\n");
+        segs[prefix] = unused.clone();
+        let got = inc.edit(prefix, &unused).expect("未用类对照编辑");
+        assert!(
+            inc.last_rejects()[target].is_none(),
+            "{:?}",
+            inc.last_rejects()
+        );
+        let mut fresh = IncrementalTypesetter::with_tfm_paginated();
+        assert!(got.pages == fresh.compile(&segs.concat()).unwrap().pages);
+        // 类最大高度 15pt，小于插入体；前段不改变寄存器值状态。
+        let inserted = format!("{material}\\insert200{{{}}}\n\n", material.repeat(4));
+        segs[prefix] = inserted.clone();
+        let got = inc.edit(prefix, &inserted).expect("新增 insert 的真编辑");
+        let mut fresh = IncrementalTypesetter::with_tfm_paginated();
+        let want = fresh.compile(&segs.concat()).unwrap();
+        assert!(
+            fresh.cache[target]
+                .as_ref()
+                .unwrap()
+                .tail_pre
+                .insert_state
+                .1
+                > 0,
+            "目标段入口必须存在 hold-over"
+        );
+        assert!(
+            got.pages == want.pages,
+            "页数 {} vs {}；目标拒绝 {:?}；{}",
+            got.pages.len(),
+            want.pages.len(),
+            inc.last_rejects()[target],
+            page_diff_hint(&got.pages, &want.pages)
+        );
+        assert!(
+            inc.last_rejects()[target]
+                .as_ref()
+                .is_some_and(|s| s.contains("材料之后变更排版参数")),
+            "活类交集应拒复用：{:?}",
+            inc.last_rejects()
+        );
+    }
+
+    /// 两种批量回投均须在进入主列表时登记；后段改值沿既有时序闸拒复用。
+    fn check_bulk_insert_classes(output: bool) {
+        let material = "\\hbox{\\vrule width10pt height10pt depth0pt}";
+        let prefixes = [
+            format!("\\output={{\\shipout\\box255\\global\\output={{\\shipout\\box255}}\\insert200{{{material}}}}}{material}\\penalty-10000"),
+            format!("\\halign{{#\\cr {material}\\cr\\noalign{{\\insert200{{{material}}}}}}}"),
+        ];
+        let prefix = &prefixes[usize::from(!output)];
+        {
+            let doc = format!("\\hsize200pt\\vsize100pt\\topskip0pt\\count200=1000 \\dimen200=1000pt\\skip200=0pt\\holdinginserts=1\n\n{prefix}\n\n{material}\\count200=2000\n\n{material}\n\n");
+            let mut inc = IncrementalTypesetter::with_tfm_paginated();
+            inc.compile(&doc).expect("批量贡献探针");
+            assert!(
+                inc.builder_mut()
+                    .page_state
+                    .used_insert_classes
+                    .contains(&200),
+                "批量入口未登记：{prefix}"
+            );
+            let segs = inc.segments().to_vec();
+            let target = segs
+                .iter()
+                .position(|s| s.contains("count200=2000"))
+                .unwrap();
+            let last = segs.len() - 1;
+            inc.edit(last, &segs[last]).unwrap();
+            assert!(
+                inc.last_rejects()[target]
+                    .as_ref()
+                    .is_some_and(|s| s.contains("材料之后变更排版参数")),
+                "{:?}",
+                inc.last_rejects()
+            );
+        }
+    }
+
+    #[test]
+    fn output_bulk_insert_class_registered() {
+        check_bulk_insert_classes(true);
+    }
+
+    #[test]
+    fn align_bulk_insert_class_registered() {
+        check_bulk_insert_classes(false);
+    }
 }

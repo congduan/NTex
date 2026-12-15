@@ -543,6 +543,9 @@ impl CoreSink for NodeBuilder {
                 // 对齐组列表（group_begin 的 VBox 路径）弹出——行/材料已走 ctx 流
                 self.lists.pop();
                 self.list_modes.pop();
+                if self.lists.len() == 1 {
+                    self.note_insert_classes(&nodes);
+                }
                 if let Some(outer) = self.lists.last_mut() {
                     outer.extend(nodes);
                 }
@@ -592,6 +595,7 @@ impl CoreSink for NodeBuilder {
                 let nodes = self.lists.pop().unwrap_or_default();
                 self.list_modes.pop();
                 let returned = !nodes.is_empty();
+                self.note_insert_classes(&nodes);
                 self.lists[0].extend(nodes);
                 self.page_state.in_output_group = false;
                 if returned {
