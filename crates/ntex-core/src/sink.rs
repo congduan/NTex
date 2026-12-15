@@ -168,6 +168,12 @@ pub trait CoreSink {
     /// LaTeX `\list` 的 `\parshape \@ne \@totalleftmargin \linewidth` 是
     /// quotation/abstract 等 list 环境两侧缩进的唯一机制。
     fn set_parshape(&mut self, _shape: &[(i64, i64)]) {}
+    /// `\global\parshape` 表镜像推送（tex.web unsave retaining：组内全局赋值
+    /// 不被组尾恢复覆盖）。实现方须让所有已开组的存档也跟随新全局值，否则
+    /// 组尾 pop 会把全局形状复原成组前旧值。
+    fn set_parshape_global(&mut self, shape: &[(i64, i64)]) {
+        self.set_parshape(shape);
+    }
     /// e-TeX `\currentgrouptype`：当前组类型码（bottom=0 ... math_left=16）。
     fn current_group_type(&self) -> i64 {
         0

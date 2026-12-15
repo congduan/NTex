@@ -543,8 +543,10 @@ impl CoreSink for NodeBuilder {
                 // 对齐组列表（group_begin 的 VBox 路径）弹出——行/材料已走 ctx 流
                 self.lists.pop();
                 self.list_modes.pop();
-                if self.lists.len() == 1 {
-                    self.note_insert_classes(&nodes);
+                // 对齐行批量进入主列表也必须录制；否则缓存复用会漏掉整张表。
+                // record_main_node 同时登记 insert 类，嵌套列表不会录成主贡献。
+                for node in &nodes {
+                    self.record_main_node(node);
                 }
                 if let Some(outer) = self.lists.last_mut() {
                     outer.extend(nodes);
@@ -1071,6 +1073,16 @@ impl CoreSink for NodeBuilder {
     /// `\parshape` 镜像推送（`\list`/quotation 两侧缩进的唯一机制）。
     fn set_parshape(&mut self, shape: &[(i64, i64)]) {
         self.parshape = shape.to_vec();
+    }
+    /// `\global\parshape`：同步覆盖组栈里的旧快照（retaining）——组尾
+    /// `parshape_stack.pop()` 因而回到全局形状而不是组前旧值（GT 探针
+    /// `{\global\parshape 1 0pt 60pt}` 出组后仍 60pt）。
+    fn set_parshape_global(&mut self, shape: &[(i64, i64)]) {
+        self.parshape = shape.to_vec();
+        for saved in &mut self.parshape_stack {
+            saved.clear();
+            saved.extend_from_slice(shape);
+        }
     }
     /// 开段（tex.web `new_graf`）：`\parskip`（空页上被页面构建器丢弃）→
     /// 新水平列表 → spacefactor 复位 → 缩进盒。

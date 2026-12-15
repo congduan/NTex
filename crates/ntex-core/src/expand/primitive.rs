@@ -722,19 +722,31 @@ impl Expander {
     /// `\parshape=<n> <indent1> <width1> ...`：设置段落形状（n≤0 清空）。
     fn exec_parshape(&mut self) -> Result<()> {
         let n = self.scan_number()?; // 可选 `=`
-        if n <= 0 {
-            self.parshape = Vec::new();
-            self.sink.set_parshape(&self.parshape);
-            return Ok(());
-        }
-        let mut shape = Vec::with_capacity(n as usize);
+        let mut shape = Vec::with_capacity(n.max(0) as usize);
         for _ in 0..n {
             let indent = self.scan_dimen()?;
             let width = self.scan_dimen()?;
             shape.push((indent, width));
         }
+        let global = self.is_global();
+        if global {
+            self.invalidate_saved_parshape();
+        } else if self.group_level > 0 {
+            self.save_stack.push((
+                self.group_level,
+                SavedValue::Parshape {
+                    prev: self.parshape.clone(),
+                    retained: false,
+                },
+            ));
+        }
         self.parshape = shape;
-        self.sink.set_parshape(&self.parshape);
+        if global {
+            // 全局赋值：排版侧组栈存档须同步（否则组尾恢复覆盖全局形状）。
+            self.sink.set_parshape_global(&self.parshape);
+        } else {
+            self.sink.set_parshape(&self.parshape);
+        }
         Ok(())
     }
 

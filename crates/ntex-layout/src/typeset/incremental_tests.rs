@@ -2891,11 +2891,8 @@ mod incremental_tests {
         assert!(obs.text("b19reg.txt").contains("line-EDIT-15"));
     }
 
-    /// **接缝 E 回归锁**（第十九刀）：含 `\parshape` 文档编辑后，缓存行盒按旧
-    /// 行宽烘焙会与全新全量编译逐位不等；保守整篇重放锁死一致性。
-    /// 反事实：短路 `parshape_doc` 闸 → 复用旧行盒 → 本测试红。
-    #[test]
-    fn parshape_doc_edit_replays_and_matches_fresh() {
+    // 第二十二刀：纯头段 + 多处形状赋值，赋值间保留两段正文以观测失效传播。
+    fn parshape_reuse_doc() -> String {
         let mut doc = String::from("\\hsize 300pt\n\\vsize 320pt\n\\parindent 0pt\n");
         doc.push_str(&font_preamble());
         doc.push('\n'); // header-only 段 0
@@ -2911,6 +2908,40 @@ mod incremental_tests {
             }
         }
         doc.push_str("\\par\n");
+        doc
+    }
+
+    /// 同时撤掉 core 组恢复与同步快路防御闸时，本锁应红（复用旧 260pt 行盒）；
+    /// 只留防御闸或只修 core 均绿。
+    #[test]
+    fn parshape_group_scoped_assignment_edit_matches_fresh() {
+        let mut doc = format!("\\hsize 300pt\n\\vsize 320pt\n\\parindent 0pt\n{}\n", font_preamble());
+        doc.push_str("\\parshape 1 0pt 260pt {\\parshape 1 0pt 100pt}\n\n");
+        for i in 0..8 {
+            doc.push_str(&format!("{}\n\n", words_paragraph(i)));
+        }
+        doc.push_str("\\par\n");
+        let mut it = IncrementalTypesetter::with_tfm_paginated();
+        it.compile(&doc).expect("compile");
+        let segs = it.segments().to_vec();
+        let k = segs.iter().position(|s| s.contains("\\parshape 1 0pt 260pt")).expect("形状段");
+        let new_text = segs[k].replace("260pt", "220pt");
+        let expected = replace_segment(&doc, &segs, k, &new_text);
+        let got = it.edit(k, &new_text).expect("edit");
+        let reference = IncrementalTypesetter::with_tfm_paginated().compile(&expected).expect("fresh compile");
+        eprintln!("group: stats={:?}; rejects={:?}", it.stats(), it.last_rejects());
+        assert!(got.pages == reference.pages, "{}", page_diff_hint(&got.pages, &reference.pages));
+        assert_eq!(got.page_counts, reference.page_counts);
+        assert_eq!(it.last_rejects()[k], Some("被编辑段（必算）"));
+        assert!(it.last_rejects()[k + 1].is_some(), "首个正文段入口形状已变");
+        assert!(it.stats().reused > 0, "stats={:?}", it.stats());
+    }
+
+    /// 文档级闸已退役；参数编辑靠值摘要/逐段副作用闸拒绝旧行宽段，
+    /// 后续显式赋回原形状后可重新同步，不能再断言整篇 reused == 0。
+    #[test]
+    fn parshape_parameter_edit_matches_fresh() {
+        let doc = parshape_reuse_doc();
         let mut inc = IncrementalTypesetter::with_tfm_paginated();
         let out = inc.compile(&doc).expect("compile");
         assert!(out.pages.len() >= 2);
@@ -2930,9 +2961,227 @@ mod incremental_tests {
         let got = inc.edit(k, &new_text).expect("edit");
         let mut fresh = IncrementalTypesetter::with_tfm_paginated();
         let reference = fresh.compile(&expected).expect("fresh compile");
-        assert_eq!(got.pages, reference.pages, "parshape 编辑后必须逐位一致");
+        assert!(got.pages == reference.pages, "parshape 编辑后必须逐位一致：{}", page_diff_hint(&got.pages, &reference.pages));
         assert_eq!(got.page_counts, reference.page_counts);
-        assert_eq!(inc.stats().reused, 0, "含 parshape 文档应保守整篇重放");
+        assert_eq!(inc.last_rejects()[k], Some("被编辑段（必算）"));
+        for j in k + 1..k + 3 {
+            assert!(inc.last_rejects()[j].is_some(), "段 {j} 的入口形状已变");
+        }
+        eprintln!("parameter: stats={:?}; rejects={:?}", inc.stats(), inc.last_rejects());
+    }
+
+    /// `\global\parshape` 组内赋值必须存活到组外（tex.web unsave retaining；
+    /// 排版镜像的 `parshape_stack` 存档同步覆盖）：结果与顶层赋值逐位一致，
+    /// 普通组内局部赋值的形状则在组尾恢复为空。
+    /// 几何材料用显式 rule/skip（不依赖 TFM）：60pt 下 8 根 10pt 规则折 2 行，
+    /// 恢复为空后 200pt 单行——两形页树必然可区分。
+    #[test]
+    fn parshape_global_inside_group_survives_group_end() {
+        let rules = (0..8)
+            .map(|_| "\\vrule width10pt height1pt depth0pt")
+            .collect::<Vec<_>>()
+            .join("\\hskip2pt ");
+        let doc = |shape: &str| {
+            format!(
+                "\\hsize 200pt\n\\vsize 30pt\n\\parindent 0pt\n\\baselineskip 10pt\n\\topskip 0pt\n{shape}\n\n\\noindent {rules}\\par\n"
+            )
+        };
+        let top = IncrementalTypesetter::with_tfm_paginated()
+            .compile(&doc("\\parshape 1 0pt 60pt"))
+            .expect("compile");
+        let global = IncrementalTypesetter::with_tfm_paginated()
+            .compile(&doc("{\\global\\parshape 1 0pt 60pt}"))
+            .expect("compile");
+        let local = IncrementalTypesetter::with_tfm_paginated()
+            .compile(&doc("{\\parshape 1 0pt 60pt}"))
+            .expect("compile");
+        assert!(
+            top.pages == global.pages,
+            "{}",
+            page_diff_hint(&top.pages, &global.pages)
+        );
+        assert_eq!(top.page_counts, global.page_counts);
+        assert!(
+            top.pages != local.pages,
+            "组内局部 \\parshape 必须在组尾恢复为空（60pt 两行 vs 200pt 单行）"
+        );
+    }
+
+    /// 递归收集盒维度摘要（kind, width, 直接 HBox 子节点数）——几何断言用
+    /// （探针用显式 vrule/hskip 宽度，不依赖字体度量）。
+    fn collect_box_dims(
+        nodes: &[crate::node::Node],
+        out: &mut Vec<(crate::node::BoxKind, i64, usize)>,
+    ) {
+        use crate::node::{BoxKind, Node};
+        for n in nodes {
+            if let Node::Box(b) = n {
+                let hboxes = b
+                    .children
+                    .iter()
+                    .filter(|c| matches!(c, Node::Box(k) if k.kind == BoxKind::HBox))
+                    .count();
+                out.push((b.kind, b.width, hboxes));
+                collect_box_dims(&b.children, out);
+            }
+        }
+    }
+
+    /// **review P1 回归锁**：组内 `\parshape` 的开放段落须用组内形状折行。
+    /// `\parshape 200pt` 之后 `\vbox{\parshape 30pt \noindent …}` 在组尾
+    /// `sink.group_end` 里**先折行、后弹 parshape_stack**（tex.web L21059-21069
+    /// end_graf 先于 unsave）；core restore 若提前推 sink 会把形状盖成外层值。
+    /// GT 同构探针（真 `tex`）：`\parshape 200pt` +
+    /// `\vbox{\parshape 60pt \noindent A…}` → `\vbox(18.83331+0.0)x60.0` 两行。
+    /// 反事实：save.rs restore 臂恢复 `sink.set_parshape` → vbox 变 200pt 单行。
+    #[test]
+    fn vbox_parshape_restores_after_paragraph_linebreak() {
+        let rules = (0..8)
+            .map(|_| "\\vrule width10pt height1pt depth0pt")
+            .collect::<Vec<_>>()
+            .join("\\hskip2pt ");
+        let doc = format!(
+            "\\hsize 300pt\n\\vsize 300pt\n\\parindent 0pt\n\\topskip 0pt\n\
+             \\parshape 1 0pt 200pt\n\
+             \\setbox0=\\vbox{{\\parshape 1 0pt 30pt \\noindent {rules}}}\\box0\\par\n"
+        );
+        let out = IncrementalTypesetter::with_tfm_paginated()
+            .compile(&doc)
+            .expect("compile");
+        let mut dims = Vec::new();
+        collect_box_dims(&out.pages[0].children, &mut dims);
+        let vbox = dims
+            .iter()
+            .find(|(k, _, _)| *k == crate::node::BoxKind::VBox)
+            .expect("页面应含 \\vbox");
+        assert_eq!(
+            vbox.1,
+            30 * 65536,
+            "组内段落须按内层 \\parshape 30pt 折行（GT: \\vbox x60.0 / 两行）；dims={dims:?}"
+        );
+        assert_eq!(
+            vbox.2, 4,
+            "8×10pt 规则 + 2pt skip 在 30pt 行宽下应为 4 行 hbox"
+        );
+    }
+
+    /// 对齐单元是静默 eqtb 组（无 group_begin/group_end 事件）：单元内
+    /// `\parshape 30pt` 必须在 `align_cell_end` 收段后回落外层 200pt。
+    /// 同一对齐的下一单元放 `\vbox` 正文（单元本身受限水平不折行，vbox 内
+    /// 段落按当时的 builder 形状折行）：形状正确回落 → vbox 宽 200pt（单行）；
+    /// 撤去 align_cell_begin/end 的 parshape_stack 推弹 → 下一单元继承 30pt
+    /// （vbox 宽 30pt / 4 行）——故本锁能区分「单元作用域」而不仅是外层组恢复。
+    #[test]
+    fn parshape_align_cell_group_scope() {
+        let rules = (0..8)
+            .map(|_| "\\vrule width10pt height1pt depth0pt")
+            .collect::<Vec<_>>()
+            .join("\\hskip2pt ");
+        let doc = format!(
+            "\\hsize 300pt\n\\vsize 300pt\n\\parindent 0pt\n\\topskip 0pt\n\
+             \\parshape 1 0pt 200pt\n\
+             \\halign{{#\\cr \\parshape 1 0pt 30pt \\vrule width5pt height1pt depth0pt\\cr \\vbox{{\\noindent {rules}}}\\cr}}\n\
+             \\noindent {rules}\\par\n"
+        );
+        let out = IncrementalTypesetter::with_tfm_paginated()
+            .compile(&doc)
+            .expect("compile");
+        let mut dims = Vec::new();
+        collect_box_dims(&out.pages[0].children, &mut dims);
+        assert!(
+            dims.iter()
+                .any(|(k, w, _)| *k == crate::node::BoxKind::VBox && *w == 200 * 65536),
+            "单元内形状必须回落外层 200pt（下一单元 vbox 宽 200pt）；dims={dims:?}"
+        );
+        assert!(
+            !dims.iter()
+                .any(|(k, w, _)| *k == crate::node::BoxKind::VBox && *w == 30 * 65536),
+            "单元形状不得泄漏到下一单元（不应出现 30pt vbox）；dims={dims:?}"
+        );
+        assert!(
+            dims.iter()
+                .any(|(k, w, _)| *k == crate::node::BoxKind::HBox && *w == 200 * 65536),
+            "单元后正文应按外层 200pt 折行（单行）；dims={dims:?}"
+        );
+    }
+
+    /// 同一形状文档的纯正文词编辑必须恢复段复用；加回文档级闸即红。
+    #[test]
+    fn parshape_doc_word_edit_reuses_segments_and_matches_fresh() {
+        let doc = parshape_reuse_doc();
+        let mut it = IncrementalTypesetter::with_tfm_paginated();
+        it.compile(&doc).expect("compile");
+        let segs = it.segments().to_vec();
+        let k = segs.iter().position(|s| s.starts_with("E 10 ")).expect("正文段");
+        assert!(!segs[k].contains("\\parshape"));
+        let word = words_paragraph(10).split_whitespace().next().expect("词").to_owned();
+        let new_text = segs[k].replacen(&word, "replacement", 1);
+        assert_ne!(new_text, segs[k]);
+        let expected = replace_segment(&doc, &segs, k, &new_text);
+        let got = it.edit(k, &new_text).expect("edit");
+        let reference = IncrementalTypesetter::with_tfm_paginated().compile(&expected).expect("fresh compile");
+        assert!(got.pages == reference.pages, "{}", page_diff_hint(&got.pages, &reference.pages));
+        assert_eq!(got.page_counts, reference.page_counts);
+        assert!(it.stats().reused > 0, "stats={:?}", it.stats());
+        assert_eq!(it.last_rejects()[k], Some("被编辑段（必算）"));
+        eprintln!("word: stats={:?}", it.stats());
+    }
+
+    /// 编辑靠后的形状段：此前正文可注入；其后两段沿用新形状必须拒绝，
+    /// 下一处显式形状赋值再把状态收敛到原值。检查缓存存在，避免把未重放误作复用。
+    #[test]
+    fn parshape_parameter_edit_invalidates_changed_region_only() {
+        let doc = parshape_reuse_doc();
+        let mut it = IncrementalTypesetter::with_tfm_paginated();
+        it.compile(&doc).expect("compile");
+        let segs = it.segments().to_vec();
+        let k = segs.iter().position(|s| s.starts_with("E 12 ")).expect("靠后形状段");
+        let start = (0..=k).rev().find(|&j|
+            it.bounds[j].as_ref().is_some_and(|b| b.rollback.is_some())
+        ).expect("回滚点");
+        assert!(start < k, "编辑点前必须有实际重放的正文段");
+        let new_text = segs[k].replace("20pt 260pt 40pt 220pt", "24pt 250pt 44pt 210pt");
+        assert_ne!(new_text, segs[k]);
+        let expected = replace_segment(&doc, &segs, k, &new_text);
+        let got = it.edit(k, &new_text).expect("edit");
+        let reference = IncrementalTypesetter::with_tfm_paginated().compile(&expected).expect("fresh compile");
+        assert!(got.pages == reference.pages, "{}", page_diff_hint(&got.pages, &reference.pages));
+        assert_eq!(got.page_counts, reference.page_counts);
+        assert_eq!(it.last_rejects()[k], Some("被编辑段（必算）"));
+        for j in k + 1..k + 3 {
+            assert!(it.last_rejects()[j].is_some(), "段 {j} 的入口形状已变");
+        }
+        eprintln!("region resync: stats={:?}; rejects={:?}", it.stats(), it.last_rejects());
+        assert!(segs[k + 3].contains("\\parshape"));
+        assert!(segs[k + 4].starts_with("E "));
+        assert!(it.cache[k + 4].is_some());
+        assert_eq!(it.last_rejects()[k + 4], None);
+        // 仅检查实际回滚点 start 与编辑点之间的段，排除未访问前缀的 None。
+        assert!(it.stats().reused > 0, "stats={:?}", it.stats());
+        assert!((start..k).any(|j| segs[j].starts_with("E ")
+            && !segs[j].contains("\\parshape")
+            && it.cache[j].is_some() && it.last_rejects()[j].is_none()), "rejects={:?}", it.last_rejects());
+        eprintln!("region: stats={:?}; rejects={:?}", it.stats(), it.last_rejects());
+    }
+
+    /// E 暴露的独立接缝：对齐行直接 extend 主列表也要录入贡献缓存。
+    /// 不含 parshape，恒等编辑后必须复用表格且与全新 compile 逐位一致。
+    #[test]
+    fn halign_cached_contribution_matches_fresh() {
+        let mut doc = format!("\\hsize 300pt\n\\vsize 320pt\n{}\n", font_preamble());
+        doc.push_str("\\halign{#\\hfil&\\hfil#\\cr alpha&beta\\cr gamma&delta\\cr}\n\n");
+        for i in 0..12 { doc.push_str(&format!("{}\n\n", words_paragraph(i))); }
+        let mut it = IncrementalTypesetter::with_tfm_paginated();
+        it.compile(&doc).expect("compile");
+        let segs = it.segments().to_vec();
+        let table = segs.iter().position(|s| s.contains("\\halign")).expect("表格段");
+        let got = it.edit(0, &segs[0]).expect("identity edit");
+        let reference = IncrementalTypesetter::with_tfm_paginated().compile(&doc).expect("fresh compile");
+        assert!(got.pages == reference.pages, "{}", page_diff_hint(&got.pages, &reference.pages));
+        assert_eq!(got.page_counts, reference.page_counts);
+        assert!(it.stats().reused > 0);
+        assert!(it.cache[table].is_some());
+        assert_eq!(it.last_rejects()[table], None);
     }
 
     /// **接缝 F 回归锁**（第二十刀）：文档首段把「头定义（含 `\vsize`/`\hsize`）

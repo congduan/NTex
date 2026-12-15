@@ -367,7 +367,13 @@ pub(crate) enum SavedValue {
         /// unsave 时若当前层级为 level_one 则保留全局值、丢弃陈旧存档。
         retained: bool,
     },
-    /// ETRIP 第二波：e-TeX 惩罚数组（\interlinepenalties 等；组内局部保存）。
+    /// `\parshape`：组局部保存（tex.web `par_shape_loc` 是 eqtb 槽，`define`
+    /// 走 eq_define 组级保存/恢复）；全局赋值使旧存档 retained。
+    Parshape {
+        prev: Vec<(i64, i64)>,
+        retained: bool,
+    },
+    /// ETRIP 第二波：e-TeX 惩罚数组（`\interlinepenalties` 等；组内局部保存）。
     /// `kind`：0=interline/1=club/2=widow/3=displaywidow。
     PenaltyArray {
         kind: u8,

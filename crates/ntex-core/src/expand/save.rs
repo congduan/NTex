@@ -115,6 +115,16 @@ impl Expander {
         }
     }
 
+    /// 全局 `\parshape` 赋值使旧保存项失效（tex.web retaining；`\parshape`
+    /// 走 `eq_define(par_shape_loc, shape_ref, p)`，组级保存同 eqtb 槽）。
+    fn invalidate_saved_parshape(&mut self) {
+        for (_, saved) in &mut self.save_stack {
+            if let SavedValue::Parshape { retained, .. } = saved {
+                *retained = true;
+            }
+        }
+    }
+
     /// 全局 `\output` 赋值使旧保存项失效（同上，`\output` 亦是 eqtb toks 槽）。
     fn invalidate_saved_output(&mut self) {
         for (_, saved) in &mut self.save_stack {
@@ -1088,6 +1098,7 @@ impl Expander {
             SavedValue::Register { retained, .. } => *retained,
             SavedValue::EveryToks { retained, .. } => *retained,
             SavedValue::Output { retained, .. } => *retained,
+            SavedValue::Parshape { retained, .. } => *retained,
             _ => false,
         };
         // \tracingrestores>0：恢复动作输出 `{restoring ...}` / `{retaining ...}`
@@ -1166,6 +1177,19 @@ impl Expander {
             SavedValue::Sfcode { byte, prev } => {
                 self.sfcodes[byte as usize] = prev;
                 let _ = self.sink.sfcode_changed(byte, prev);
+            }
+            SavedValue::Parshape { prev, retained } => {
+                if !retained {
+                    // 只恢复 VM 镜像，不推 sink（review P1）：end_group 的 restore
+                    // 先于 sink.group_end，而排版侧开放段落在 sink.group_end 里
+                    // **先折行、后弹 parshape_stack**（tex.web L21059-21069：
+                    // end_graf 先于 unsave）。提前 set_parshape 会让组内末段按外层
+                    // 形状折行（GT 探针 `\parshape 200pt` 后
+                    // `\vbox{\parshape 60pt \noindent …}` 应为 60pt 两行）。
+                    // 非静默组由 group_end 的 parshape_stack.pop 恢复；静默的
+                    // 对齐单元组由 align_cell_begin/end 自管 parshape_stack。
+                    self.parshape = prev;
+                }
             }
             SavedValue::Output { prev, retained } => {
                 // 组内已有 `\global\output` 时，陈旧存档不覆盖全局值

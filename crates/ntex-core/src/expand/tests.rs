@@ -1229,6 +1229,24 @@ I changed this one to zero.
     }
 
     #[test]
+    fn parshape_is_group_scoped_and_global_is_retained() {
+        let pre = "\\parshape 1 0pt 100pt ";
+        for (assignment, length, indent) in [
+            ("{\\parshape 1 50pt 20pt}", "100.0pt", "0.0pt"),
+            ("{\\global\\parshape 1 50pt 20pt}", "20.0pt", "50.0pt"),
+            ("{\\parshape 0}", "100.0pt", "0.0pt"),
+            ("{\\parshape -1}", "100.0pt", "0.0pt"),
+            ("{\\parshape 1 10pt 30pt {\\global\\parshape 1 50pt 20pt}}", "20.0pt", "50.0pt"),
+            ("{\\parshape 1 10pt 30pt \\global\\parshape 0}", "0.0pt", "0.0pt"),
+        ] {
+            assert_eq!(expand(&format!("{pre}{assignment}\\the\\parshapelength1")).unwrap(), length);
+            assert_eq!(expand(&format!("{pre}{assignment}\\the\\parshapeindent1")).unwrap(), indent);
+        }
+        // n<=0 也必须消费 global 前缀，后续局部赋值不能泄漏出组。
+        assert_eq!(expand("\\count0=7 {\\global\\parshape 0 \\count0=9}\\the\\count0").unwrap(), "7");
+    }
+
+    #[test]
     fn the_parshape_internals_read_arm() {
         // 刀J 回归锁：`\the\parshapelength/indent/dimen` 读取臂
         // （the_tokens_after 的 ParshapeLength/Indent/Dimen 臂——任务假设

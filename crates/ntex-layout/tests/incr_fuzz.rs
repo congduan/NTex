@@ -12,8 +12,8 @@
 //!   边界才展开落盘）+ `\openout`/`\closeout`，同样逐字节对拍——覆盖「延迟写」的
 //!   回滚重放路径（`\immediate` 形态由 D 覆盖，两者落盘时点不同）。
 //! - 文件流形状（D/F）加**非空守卫**：全量侧同为空文件时形状已退化为空跑，判据不再有效。
-//! - E 的首段恢复「头定义 + 正文」混合形态（第十九刀规避的接缝已由 `parshape_doc`
-//!   整篇重放闸消除，4 种子 × 300 轮 deep 复验）。
+//! - E 的首段恢复「头定义 + 正文」混合形态。第二十二刀删除文档级 parshape 闸，
+//!   补齐对齐行贡献录制；E 的正文编辑 op 0/1/2 同时检查段复用。
 //!
 //! 每个形状都按同一套「挑段替换/追加/截短」随机编辑，并与全新
 //! `IncrementalTypesetter::compile(expected_doc)` 逐位比较 pages/page_counts/fonts；
@@ -277,8 +277,8 @@ fn build_e() -> String {
     // 段 0 **故意**混放头定义与正文（第二十刀）：第十九刀曾用「header-only 段 0」
     // 规避「首段复用 → 零高空页」接缝，真根因是注入期参数镜像滞后（页目标），
     // 已由 `seed_params_for_injection` 修掉（见形状 D 与 `incremental_tests` 的
-    // 混合首段回归锁）。E shape 本身因 `parshape_doc` 保守整篇重放不复用，但仍
-    // 恢复混合形态以覆盖「回滚 → 全量重放」路径。
+    // 混合首段回归锁）。第二十二刀 E 恢复段复用，同时覆盖头段参数播种与
+    // 对齐行的缓存贡献录制。
     s.push_str("Efuzz 0 ");
     s.push_str(&body(0));
     s.push_str("\n\n");
@@ -705,6 +705,14 @@ fn run_shape(spec: &ShapeSpec, rounds: usize, deep: bool) {
 
         let out = it.edit(k, &new_text).expect("legal edit");
         let context = format!("{} round={r} op={op} seg={k} seed={seed}", spec.name);
+        if spec.name == "E" && op <= 2 {
+            assert!(old.starts_with("Efuzz") && !old.contains("\\parshape"));
+            assert!(
+                it.stats().reused > 0,
+                "{context}: 正文编辑应复用段，stats={:?}",
+                it.stats()
+            );
+        }
         assert_eq!(
             it.segments().concat(),
             expected_doc,

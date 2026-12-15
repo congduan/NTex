@@ -64,6 +64,9 @@ impl AlignSink for NodeBuilder {
             _ => Mode::RestrictedHorizontal,
         };
         self.list_modes.push(mode);
+        // 对齐单元是静默 eqtb 组（core begin_silent_group，无 group_begin/group_end
+        // 事件）——排版侧形状在此自存，`align_cell_end` 收段后回落。
+        self.parshape_stack.push(self.parshape.clone());
         Ok(())
     }
     /// M4-5 对齐单元结束（tex.web fin_col 的单元封装时机）：单元列表出栈，
@@ -74,6 +77,11 @@ impl AlignSink for NodeBuilder {
         // \valign 单元（垂直列表）内开段时先收段
         if self.mode() == Mode::Horizontal {
             self.close_paragraph();
+        }
+        // 单元形状组作用域回落——须在 close_paragraph 之后（组内段按组内形状
+        // 折行，与 group_end 的 box 臂同序；core restore 已不提前推 sink）。
+        if let Some(p) = self.parshape_stack.pop() {
+            self.parshape = p;
         }
         let nodes = self.lists.pop().unwrap_or_default();
         self.list_modes.pop();

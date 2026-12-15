@@ -850,11 +850,6 @@ pub struct IncrementalTypesetter {
     /// 观测到 `\output` 例程：页面改道 box255 + 例程，注入路径不执行例程，
     /// 此后禁用缓存复用（保守全量重排，正确性优先）。
     output_routine: bool,
-    /// 文档含 `\parshape`：段缓存的节点流按录制时的行宽烘焙，而 `\parshape`
-    /// 改变行宽后**后续非 parshape 段**也会间接重新折行（第十九刀形状 E 现场：
-    /// 编辑一个 `\parshape` 段后复用其后 23 段 → 页 0 逐位不等）。词法依赖闸
-    /// 覆盖不到这种间接影响，保守全量重放，正确性优先（战报登记为何不能安全复用）。
-    parshape_doc: bool,
     /// 最近一次 `edit` 重放中各段的缓存拒绝原因（判定时刻记录；`None` = 复用了
     /// 缓存，或该段无可复用缓存——被编辑段/首次执行/合并段）。
     rejects: Vec<Option<&'static str>>,
@@ -908,7 +903,6 @@ impl IncrementalTypesetter {
             bounds: Vec::new(),
             cache: Vec::new(),
             output_routine: false,
-            parshape_doc: false,
             rejects: Vec::new(),
             stats: IncrementalStats::default(),
             fallback_font: None,
@@ -1139,7 +1133,6 @@ impl IncrementalTypesetter {
         self.bounds = (0..=n).map(|_| None).collect();
         self.cache = (0..n).map(|_| None).collect();
         self.output_routine = false;
-        self.parshape_doc = source.contains("\\parshape");
         self.rejects = vec![None; n];
         self.stats = IncrementalStats::default();
         // 格式开关先落引擎（与 `Typesetter::typeset*` 同序）：UTF-8 输入要在
@@ -1299,10 +1292,6 @@ impl IncrementalTypesetter {
             // 其余按复用判定。
             let outcome: std::result::Result<ReuseVerdict, &'static str> = if j == index {
                 Err("被编辑段（必算）")
-            } else if self.parshape_doc {
-                // `\parshape` 改行宽，其后段的缓存行盒按旧宽度烘焙；词法依赖闸
-                // 覆盖不到间接折行影响，整篇保守重放（战报登记）。
-                Err("含 \\parshape 文档：行宽影响间接折行，保守全量重放")
             } else if self.cache[j].as_ref().is_some_and(|c| {
                 c.late_param
                     || c.late_insert_regs.iter().any(|idx| {
@@ -1744,6 +1733,16 @@ impl IncrementalTypesetter {
         }
         if delta.is_empty() {
             self.entry_ctx_verdict(j)?;
+            // core 的 ValueState 此前不含组恢复，builder 形状可与其失步。
+            // 即使 core 已修，仍防御性检查行宽烘焙上下文这一不变量。
+            // 直接借 builder 字段比较，不克隆整份 SideEffects（review 建议）。
+            let cache_pre = self.cache[j].as_ref().and_then(|c| c.side_pre.as_ref());
+            if let Some(pre) = cache_pre {
+                let b = sink_builder(&mut self.expander);
+                if pre.parshape != b.parshape || pre.parshape_stack != b.parshape_stack {
+                    return Err("段入口 \\parshape 偏离录制状态（行宽烘焙上下文漂移）");
+                }
+            }
             return Ok(ReuseVerdict::Synced);
         }
         if delta.value_differs {

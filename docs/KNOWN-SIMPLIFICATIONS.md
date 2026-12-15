@@ -403,3 +403,15 @@ demo1 六刀 + 输出例程刀 2/3/5 的修复登记；全部已提交，留作�
   增量闸余集现为 7 项（`\pagetotal`+`\pagegoal` / `\lastbox` /
   `\insertpenalties` / `\unskip`+`\unpenalty`+`\unkern`）保守执行；
   `\lastbox`/`\un*` 是改写而非纯读，放开需要「主列表尾部可重建」，与当前注入模型冲突。
+
+## 2026-12-15 `\parshape` 数学移位组作用域缺口（M5 阶段六第二十二刀终审登记）
+- 位置：`ntex-core/src/expand/dispatch.rs`（`$` 进数学仅 `scope_stack.push(true)`，
+  不增 `group_level`）、`expand/save.rs::close_math_scope`（弹 scope 不恢复赋值）、
+  `ntex-layout/src/typeset/math.rs::enter_math`（不保存/恢复 builder 形状）。
+- 现状：`$…\parshape…$` 的赋值会泄漏出公式（外层有普通组时延迟到该组结束才恢复）；
+  core 与 builder 两侧同步泄漏（非失步），但偏离 tex.web `math_shift_group` 的组作用域
+  保存/恢复（`eq_save(par_shape_loc)` + `unsave`）。
+- 影响面：数学模式内显式改写 `\parshape` 的罕见构造；常见 `\parshape` 用法（段落前后
+  赋值、普通组/盒组/对齐单元作用域）已由第二十二刀修复并锁定。
+- 收口方向（单独成刀）：`$` 数学作用域纳入保存栈（或显式 math scope 保存/恢复臂）+
+  builder 对应栈，成对补回归锁（公式内赋值不泄漏、公式内段落/`\hbox` 内形状一致）。

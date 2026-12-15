@@ -36,6 +36,8 @@
 
 **近期进展**（2026-12-15，新在上）：
 
+- **M5 阶段六第二十二刀**：解除 `\parshape` 文档级整篇重放闸；E 实测先红，定位并补齐 `halign` 批量行盒贡献录制后恢复复用；三轮独立 Codex review 还补齐 core `\parshape` 组级保存/恢复 + `\global` retaining、builder 恢复时序（先收段后弹栈）与对齐单元静默组栈，终审修正两处测试弱化。词编辑锁 reused=17，靠后参数编辑 reused=14；新增 8 锁（core 1 + layout 7）、更新 1 锁与 E 正文复用断言，反事实亲跑红。核心/终测：core 629 / layout 412、fuzz quick 6 / deep 6 + E 三种子各 300 轮、clippy（排除 GUI 两 crate）/ fmt / TRIP 177B+750B SHA / 宏包 13/13 全绿；终审 review「可继续」（无 P0/P1），数学移位组 `$…\parshape…$` 既有作用域缺口登记 KNOWN-SIMPLIFICATIONS。见 [战报](docs/archive/m5-stage6-blade22-parshape-reuse-2026-12-15.md)。
+
 - **M5 阶段六第二十一刀**：`insert_regs` 纳入 Rc 共享副作用快照与注入前播种；已用 insert 类在材料后的变更（含组尾恢复）走时序闸，关闭第二十刀残留 #1。主控验收通过（修 1 项 P1：投机 `adoptable` 的 `false &&` 禁用检查；core 628 / layout 405 绿、fuzz quick 6 / deep 6、clippy / TRIP 177B+750B SHA / 宏包 13/13；Codex review 通道额度尽不可用已登记，主控独立走读代行）；见 [战报](docs/archive/m5-stage6-blade21-insert-regs-seed-2026-12-15.md)。
 
 1. **vlist 宽度口径对齐 tex.web vpackage**（2026-11-02）：竖直列表宽度从「max 全部子节点
@@ -440,7 +442,7 @@ Missing number 与 R17 归因表逐条吻合，全部为 TRIP 折磨构造（`\s
 | 主线：LaTeX/expl3 兼容 | ✅ 主墙已越（2026-10-02 口径刷新）；`\documentclass` 最小闭环已通；余长尾见 §0.1/§5 |
 | 输出例程战 | ✅ 刀 1–5 全落（`\outputpenalty`/box255/insert 分配/`\newinsert`/页号链） |
 | 格式预载（G 线） | ✅ G0–G3；剩 G4/G5 |
-| M5 增量计算 | 🟡 阶段一~五完成 + 阶段六刀 1–4、7–21（最新：第二十一刀 insert 寄存器快照 / 注入播种 / 已用类时序闸；第二十刀复用注入参数播种 + 「材料之后改页构建参数」时序闸（`\vsize`/`\topskip`/`\maxdepth`/`\holdinginserts`）+ fuzz 形状 F 延迟 `\write` + 混合首段恢复；第十九刀 fuzz 扩 B/C/D/E 四形状 + 修 `\immediate\write` 回滚重复行 / `\parshape` 旧行宽复用两处接缝；第十八刀段内 shipout 可见状态闸 + 增量编辑 fuzz 常驻 CI；第十七刀 marks 族读取按入口指纹复用，42 段探针 0.85x→1.92x；第十六刀尾部读取指纹闸；LaTeX 编辑 8x 级（release 8.1–8.7x；dev 11–12x）；见 §2 M5 阶段六注） |
+| M5 增量计算 | 🟡 阶段一~五完成 + 阶段六刀 1–22（最新：第二十二刀恢复 `\parshape` 文档段复用，补齐对齐行贡献录制；第二十一刀 insert 寄存器快照 / 注入播种 / 已用类时序闸；第二十刀复用注入参数播种 + 「材料之后改页构建参数」时序闸（`\vsize`/`\topskip`/`\maxdepth`/`\holdinginserts`）+ fuzz 形状 F 延迟 `\write` + 混合首段恢复；第十九刀 fuzz 扩 B/C/D/E 四形状 + 修 `\immediate\write` 回滚重复行 / `\parshape` 旧行宽复用两处接缝；第十八刀段内 shipout 可见状态闸 + 增量编辑 fuzz 常驻 CI；第十七刀 marks 族读取按入口指纹复用，42 段探针 0.85x→1.92x；第十六刀尾部读取指纹闸；LaTeX 编辑 8x 级（release 8.1–8.7x；dev 11–12x）；见 §2 M5 阶段六注） |
 | M9 中文 | 🟡 刀 1–6 全落（`\char` 扩位 + `\utfinputmode` + 宿主端端到端 + CJK 断点/断字/标点挤压 + 中文粗斜体）；遗留见 §5 P1 |
 | 宏包生态 | 🟡 `ntex-pkg` 解析/契约/取料①② + `--auto-pkg` 引擎接线；13 包 CI 回归 **13/13**（基线 [docs/pkg-regression-baseline.md](docs/pkg-regression-baseline.md)） |
 | M2 字节码 | 🟡 双轨等价全绿；吞吐 **1.01x**，≥2x 结构性不可达 → 转 M7 `.fmt` v2 |
@@ -978,6 +980,21 @@ fuzz quick 6 / deep 6（串行）、clippy / fmt 全绿，TRIP 177B / 750B SHA �
 主控独立走读 review + 原始输出复测代行。
 见 [战报](docs/archive/m5-stage6-blade21-insert-regs-seed-2026-12-15.md)。
 
+**阶段六第二十二刀（2026-12-15，\parshape 文档复用恢复）**：
+删除 `parshape_doc` 四处文档级闸，保留形状副作用快照、摘要与逐段失效判定。
+直接删闸的 E quick/deep 第 0 轮先红：对齐行批量 `extend` 漏录贡献，复用会丢表；
+补齐 `record_main_node`（同时保留 insert 类登记）后通过。三轮独立 Codex review 的
+两轮 P1 均修复：core `\parshape` 组级保存/恢复 + `\global` retaining；builder 恢复时序
+改为 group_end 先收段后弹栈（对齐单元静默组由 align_cell_begin/end 管栈）；同步快路
+补 `side_pre` 的 parshape/parshape_stack 防御比对。终审 review「可继续」；
+主控改写对齐单元几何锁并亲跑反事实红、全局锁去环境弱化。
+词编辑复用 17 段，靠后参数编辑复用 14 段，受影响区域拒绝；新增 8 把回归锁
+（core 1 + layout 7）、更新 1 把既有锁，E op 0/1/2 每轮断言复用。
+core 629 / layout 412、fuzz quick 6 / deep 6 + E 三种子各 300 轮、clippy / fmt 全绿，
+TRIP 177B / 750B SHA 不变、宏包 13/13。只恢复此类文档段复用，不更新 100x 目标口径。
+数学移位组 `$…\parshape…$` 既有作用域缺口登记 KNOWN-SIMPLIFICATIONS（本刀不扩范围）。
+见 [战报](docs/archive/m5-stage6-blade22-parshape-reuse-2026-12-15.md)。
+
 **阶段六待办**（= M5 全部剩余项）：
 
 1. ~~检查点捕获增量维护~~ → 首刀已落（InsertRegs CoW，加速比 4.3x/1.1x →
@@ -995,7 +1012,7 @@ fuzz quick 6 / deep 6（串行）、clippy / fmt 全绿，TRIP 177B / 750B SHA �
    `\lastpenalty`/`\lastnodetype`/`\prevdepth` 尾部读取~~ → 第十六刀已落（入口 `TailReads`
    指纹判等，尾部读取合成文档 0.88x→2.11x）；~~marks 族读取（12 项）~~ →
    第十七刀已落（入口 marks 指纹判等，合成探针 0.85x→1.92x）；
-   `\write` 流内容 → ~~第十九刀 `\immediate\write` 回滚重复行接缝~~（VFS 快照/还原锁死逐字节一致）；~~延迟 `\write` whatsit 重放~~ → 第二十刀形状 F 覆盖（pending token 列表在检查点内，随机编辑逐字节对拍绿）；`\input` VFS 注入仍为余项；
+   `\write` 流内容 → ~~第十九刀 `\immediate\write` 回滚重复行接缝~~（VFS 快照/还原锁死逐字节一致）；~~延迟 `\write` whatsit 重放~~ → 第二十刀形状 F 覆盖（pending token 列表在检查点内，随机编辑逐字节对拍绿）；~~`\parshape` 文档保守整篇重放~~ → 第二十二刀已解除（补齐对齐行贡献录制、正文词编辑恢复段复用）；`\input` VFS 注入随机编辑形状仍为余项；
 3. `Expand(source, snapshot)` **纯函数化**收尾；
 4. 寄存器/参数**槽级归因**（消除偏差全局失效）；
 5. ~~**随机编辑模糊测试进 CI**~~ → 第十八刀已落（`tests/incr_fuzz.rs`：quick 24
