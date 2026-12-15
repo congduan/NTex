@@ -119,7 +119,8 @@ const EXTERNAL_INPUT_CS: &[&str] = &[
 /// 外部 I/O 原语：执行期直接**读写 VFS**，缓存节点流里没有可重放的等价物。
 ///
 /// 复用闸（`IncrementalTypesetter::reuse_verdict` / `output_reuse_verdict`）沿
-/// 读依赖闭包查本表：
+/// 读依赖闭包查本表：`\input`/`\include` 由非空 VFS 读指纹判等放行，
+/// 其余仍一律拒绝。投机路径继续使用原有输入黑名单，不放行 input。
 ///
 /// - **输入族**（`\input`/`\include`/`\read`/`\openin`/`\readline`/`\endinput`/
 ///   `\documentclass`）：文件内容可被前段 `\immediate\write` 改写，而注入缓存
@@ -479,6 +480,7 @@ impl IncrementalTypesetter {
             let deps =
                 lex_deps(source).attach_versions(self.expander.intern(), self.expander.eqtb());
             self.cache[j] = Some(SegmentCache {
+                vfs_reads: None,
                 contrib: full,
                 entry_ctx,
                 tail_pre,

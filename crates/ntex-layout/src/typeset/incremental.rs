@@ -89,8 +89,10 @@
 //   「两次捕获 + 词法依赖 ~55µs/段」已不适用。第六刀在旧、新段均状态中性
 //   时沿用前一段链偏差，61 次重扫降为 1 次；post 仍须精确捕获以供回滚。
 // - **副作用边界**：`\output` 例程（页面改道 box255+例程产出，注入路径不执行
-//   例程——观测到即禁用复用，保守全量重排）、`\write` 流内容、`\input`（本
-//   管线未注入 VFS）不在逐位一致口径内；字体表随管线单调增长（编辑删除
+//   例程——观测到即禁用复用，保守全量重排）、`\write` 流内容由 VFS 写日志回滚；
+//   `\input`/`\include` 仅在注入 VFS 且读指纹非空、逐路径判等时复用。
+//   外部直接改 VFS 文件不在 compile/edit 源文本编辑契约内（不支持任意文件热更新）；
+//   未进入重放窗口的段不会主动重新探测文件。字体表随管线单调增长（编辑删除
 //   `\font` 定义可能改变字体编号，与全新全量编译不逐位一致——本阶段测试
 //   不做此类编辑）。marks 族（`\topmark` 等）在断页轮转、随副作用字段整体
 //   对齐旧值——读 marks 的段不在本阶段逐位一致口径内（与阶段三同口径）。
@@ -124,6 +126,8 @@ use ntex_core::incremental::snapshot::{
 struct WriteJournal {
     inner: Box<dyn ntex_io::Vfs>,
     touched: std::collections::BTreeSet<String>,
+    reads: std::collections::BTreeMap<String, (u64, Option<Vec<u8>>)>,
+    read_seq: u64,
 }
 
 impl WriteJournal {
@@ -131,7 +135,27 @@ impl WriteJournal {
         Self {
             inner,
             touched: std::collections::BTreeSet::new(),
+            reads: std::collections::BTreeMap::new(),
+            read_seq: 0,
         }
+    }
+
+    fn read_mark(&self) -> u64 {
+        self.read_seq
+    }
+
+    fn reads_since(&self, mark: u64) -> VfsReads {
+        self.reads
+            .iter()
+            .filter(|(_, (seq, _))| *seq > mark)
+            .map(|(path, (_, bytes))| (path.clone(), bytes.clone()))
+            .collect()
+    }
+
+    // 直接查询内层，不污染执行期日志；缺失与读取错误不能混同。
+    fn read_matches(&mut self, want: &VfsReads) -> bool {
+        want.iter()
+            .all(|(path, bytes)| matches!(self.inner.read(path), Ok(got) if &got == bytes))
     }
 
     fn snapshot(&mut self) -> Vec<(String, Option<Vec<u8>>)> {
@@ -155,13 +179,20 @@ impl WriteJournal {
     }
 }
 
-/// `Vfs` 装饰器：写侧登记路径后透传给内层；读侧原样透传。
+/// `Vfs` 装饰器：写侧登记路径；读侧按路径保留最近结果（含缺失），不按读取次数增长。
 #[derive(Debug, Clone)]
 struct JournalVfs(std::rc::Rc<std::cell::RefCell<WriteJournal>>);
 
 impl ntex_io::Vfs for JournalVfs {
     fn read(&mut self, path: &str) -> std::io::Result<Option<Vec<u8>>> {
-        self.0.borrow_mut().inner.read(path)
+        let mut j = self.0.borrow_mut();
+        let bytes = j.inner.read(path)?;
+        // 序号耗尽时拒绝本次读取，不能回绕后错误遗漏指纹。
+        j.read_seq = j.read_seq.checked_add(1)
+            .ok_or_else(|| std::io::Error::other("VFS 读取序号耗尽"))?;
+        let seq = j.read_seq;
+        j.reads.insert(path.to_owned(), (seq, bytes.clone()));
+        Ok(bytes)
     }
     fn write(&mut self, path: &str, bytes: &[u8]) -> std::io::Result<()> {
         let mut j = self.0.borrow_mut();
@@ -183,6 +214,8 @@ impl ntex_io::Vfs for JournalVfs {
         self
     }
 }
+
+type VfsReads = std::collections::BTreeMap<String, Option<Vec<u8>>>;
 
 type VfsSnapshot = Vec<(String, Option<Vec<u8>>)>;
 
@@ -733,6 +766,8 @@ const ROLLBACK_EVERY: usize = 8;
 /// 回滚点共享旧 post 后第二轮 edit 的转录与全量不一致（P1-1）。
 #[derive(Debug, Clone)]
 struct SegmentCache {
+    /// 无注入日志时为 None；空表不能证明 input 可复用。
+    vfs_reads: Option<VfsReads>,
     contrib: Vec<Node>,
     entry_ctx: InterlineContext,
     tail_pre: TailReads,
@@ -1725,12 +1760,8 @@ impl IncrementalTypesetter {
             readdiag_note(j, cache.deps.dynamic_cs, "marks writer entry drift");
             return Err("段入口 marks 漂移且本段写入或轮转 marks，须重算");
         }
-        // 外部 I/O 段不复用（第十三刀 Codex review P1-1/P1-2）：`\immediate\write`
-        // 直写 VFS、`\input` 读文件内容——注入缓存节点流不会重放执行期 I/O；
-        // 中间接（宏体）调用同样由闭包闸拦下。
-        if self.deps_touch_external_io(&cache.deps) {
-            return Err("段触及外部 I/O（\\input/\\write 族，缓存节点流不重放 VFS 读写）");
-        }
+        // 同步快路也必须验证外部读；其余 I/O 仍拒绝复用。
+        self.external_io_verdict(cache)?;
         if delta.is_empty() {
             self.entry_ctx_verdict(j)?;
             // core 的 ValueState 此前不含组恢复，builder 形状可与其失步。
@@ -1914,10 +1945,26 @@ impl IncrementalTypesetter {
         Ok(())
     }
 
-    /// 段读依赖闭包是否触及外部 I/O 原语（[`EXTERNAL_IO_CS`]）：`\immediate\write`
-    /// 直写 VFS、`\input` 读文件内容——缓存节点流都不重放这些执行期副作用。
-    fn deps_touch_external_io(&self, deps: &SegmentDeps) -> bool {
-        self.deps_touch_cs(deps, EXTERNAL_IO_CS)
+    /// 两条复用路径共用的 VFS 闸；宏闭包和 let 别名仍按原语值匹配。
+    fn external_io_verdict(&self, cache: &SegmentCache) -> std::result::Result<(), &'static str> {
+        let conservative: Vec<&str> = EXTERNAL_IO_CS
+            .iter()
+            .copied()
+            .filter(|name| !["input", "include"].contains(name))
+            .collect();
+        if self.deps_touch_cs(&cache.deps, &conservative) {
+            return Err("段触及外部 I/O（\\input/\\write 族，缓存节点流不重放 VFS 读写）");
+        }
+        if self.deps_touch_cs(&cache.deps, &["input", "include"]) {
+            let (journal, want) = match (&self.vfs_journal, &cache.vfs_reads) {
+                (Some(journal), Some(want)) if !want.is_empty() => (journal, want),
+                _ => return Err("段 \\input 缺少非空 VFS 读指纹，须重算"),
+            };
+            if !journal.borrow_mut().read_matches(want) {
+                return Err("段 \\input 读指纹漂移（文件内容或读取路径改变）");
+            }
+        }
+        Ok(())
     }
 
     /// `\output` 文档的复用判定：**段状态中性 + 排版副作用中性**，且链偏差
@@ -1947,11 +1994,8 @@ impl IncrementalTypesetter {
             None => return Err("无缓存（合并段 / 前轮执行止于此段之前）"),
         };
         self.assembly_read_verdict(j)?;
-        if self.deps_touch_external_io(&self.cache[j].as_ref().expect("已判 Some").deps) {
-            // 外部 I/O（`\immediate\write` 直写 VFS / `\input` 读文件）：注入缓存
-            // 节点流不重放这些执行期副作用，跳过即丢写/用旧内容（Codex review
-            // P1-1/P1-2）。与顺序路径同一闭包闸。
-            return Err("段触及外部 I/O（\\input/\\write 族，缓存节点流不重放 VFS 读写）");
+        if let Some(cache) = self.cache[j].as_ref() {
+            self.external_io_verdict(cache)?;
         }
         if !delta.is_empty() {
             if delta.value_differs {
@@ -2104,16 +2148,32 @@ impl IncrementalTypesetter {
         });
         let source = self.segments[j].clone();
         // 词法读/写依赖（超近似；`read_versions` 仅诊断留痕）。
-        let deps = incr_timed!(1, lex_deps(&source).attach_versions(self.expander.intern(), self.expander.eqtb()));
+        let mut deps = incr_timed!(1, lex_deps(&source).attach_versions(self.expander.intern(), self.expander.eqtb()));
         self.builder_mut().record_main = Some(Vec::new());
         sink_builder(&mut self.expander).param_after_material = false;
         sink_builder(&mut self.expander).late_insert_regs.clear();
+        let read_mark = self.vfs_journal.as_ref().map(|j| j.borrow().read_mark());
         self.expander.feed_source(source);
         let result = incr_timed!(2, self.expander.run());
         let contrib = self.builder_mut().record_main.take().unwrap_or_default();
         // 出错即终止后续段（与全量 `run_source` 语义一致）；出错段的边界/缓存
         // 不更新——管线停在错误前状态，下次 `compile` 重建。
         result?;
+        let vfs_reads = self.vfs_journal.as_ref().zip(read_mark)
+            .map(|(j, mark)| j.borrow().reads_since(mark));
+        // input 的文件内容也是本段执行输入。只记录路径/字节会漏掉文件内的
+        // 宏读取、装配状态读取和写操作；合并所有实读文件（含嵌套 input）的
+        // 词法依赖，继续走原有闭包/写集/外部 I/O 闸。版本字段仅供诊断。
+        if let Some(reads) = &vfs_reads {
+            for bytes in reads.values().flatten() {
+                let file_deps = lex_deps(&String::from_utf8_lossy(bytes))
+                    .attach_versions(self.expander.intern(), self.expander.eqtb());
+                deps.read_cs.extend(file_deps.read_cs);
+                deps.write_cs.extend(file_deps.write_cs);
+                deps.dynamic_cs |= file_deps.dynamic_cs;
+                deps.read_versions.extend(file_deps.read_versions);
+            }
+        }
         // 段后快照（与 `record_exp` 同源成对：同步态复用推进 + 状态中性判定都用它；
         // 独立于 `bounds[j+1]`——边界会被偏差路径复用刷新成当轮活状态）。
         let record_post = incr_timed!(3, std::rc::Rc::new(StateSnapshot::capture(&self.expander)));
@@ -2138,6 +2198,7 @@ impl IncrementalTypesetter {
             None
         } else {
             Some(SegmentCache {
+                vfs_reads,
                 contrib,
                 entry_ctx,
                 tail_pre,

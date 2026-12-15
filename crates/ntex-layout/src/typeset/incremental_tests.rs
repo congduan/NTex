@@ -2818,6 +2818,9 @@ mod incremental_tests {
             let rc = std::rc::Rc::new(std::cell::RefCell::new(ntex_io::MemVfs::new()));
             (Self(rc.clone()), Self(rc))
         }
+        fn put(&self, path: &str, bytes: &[u8]) {
+            ntex_io::Vfs::write(&mut *self.0.borrow_mut(), path, bytes).unwrap();
+        }
         fn text(&self, path: &str) -> String {
             String::from_utf8_lossy(self.0.borrow().get(path).unwrap_or(b"")).into_owned()
         }
@@ -3802,5 +3805,210 @@ mod incremental_tests {
     #[test]
     fn align_bulk_insert_class_registered() {
         check_bulk_insert_classes(false);
+    }
+
+    // 第二十三刀：编辑段在 boundary 0 的重放窗口内，input 段必须真正接受复用判定。
+    fn input_fingerprint_case(alias: bool, change_file: bool, write_edit: bool) {
+        let mut doc = format!(
+            "\\hsize300pt\\vsize320pt\\parindent0pt\n{}",
+            font_preamble()
+        );
+        assert!(doc.contains("cmr10"), "必须使用真实字体度量");
+        if alias {
+            doc.push_str("\\let\\inp=\\input\n");
+        }
+        doc.push('\n');
+        doc.push_str(&format!("Before {}\n\n", words_paragraph(0)));
+        if write_edit {
+            doc.push_str("\\openout0=gwritten.tex\n\n\\immediate\\write0{Old Written text.}\n\n\\closeout0\n\n");
+        }
+        let input = if alias {
+            "\\inp{gpart}"
+        } else if write_edit {
+            "\\input{gwritten.tex}"
+        } else {
+            "\\input{gpart}"
+        };
+        doc.push_str(&format!("{input}\n\n"));
+        doc.push_str(&format!("After {}\n\n", words_paragraph(1)));
+        if !write_edit {
+            doc.push_str("Mark value: \\gmark\\par\n\n");
+        }
+        for i in 2..12 {
+            doc.push_str(&format!("Tail {}\n\n", words_paragraph(i)));
+        }
+        let old_file = "\\def\\gmark{MARK-G} Original included words.\\par\n";
+        let new_file = "\\def\\gmark{MARK-NEW} Changed included words with extra material.\\par\n";
+        let (vfs, obs) = ObsVfs::pair();
+        obs.put("gpart.tex", old_file.as_bytes());
+        let mut it = IncrementalTypesetter::with_tfm_paginated();
+        it.set_vfs(Box::new(vfs));
+        let initial = it.compile(&doc).unwrap();
+        assert!(!initial.pages.is_empty());
+        let segs = it.segments().to_vec();
+        let input_idx = segs.iter().position(|s| s.contains(input)).unwrap();
+        let k = segs
+            .iter()
+            .position(|s| {
+                s.contains(if write_edit {
+                    "\\immediate\\write"
+                } else {
+                    "After "
+                })
+            })
+            .unwrap();
+        assert!((1..8).contains(&k));
+        assert!(input_idx < 8);
+        if !write_edit {
+            assert!(input_idx < k);
+        }
+        let new_text = segs[k].replace(
+            if write_edit {
+                "Old Written text."
+            } else {
+                "After "
+            },
+            if write_edit {
+                "New Written text with more words."
+            } else {
+                "Edited After "
+            },
+        );
+        let expected_doc = replace_segment(&doc, &segs, k, &new_text);
+        if change_file {
+            obs.put("gpart.tex", new_file.as_bytes());
+        }
+        let got = it.edit(k, &new_text).unwrap();
+        let (fresh_vfs, fresh_obs) = ObsVfs::pair();
+        fresh_obs.put(
+            "gpart.tex",
+            if change_file { new_file } else { old_file }.as_bytes(),
+        );
+        let mut fresh = IncrementalTypesetter::with_tfm_paginated();
+        fresh.set_vfs(Box::new(fresh_vfs));
+        let want = fresh.compile(&expected_doc).unwrap();
+        assert!(
+            got.pages == want.pages,
+            "页树不一致；stats={:?}; rejects={:?}",
+            it.stats(),
+            it.last_rejects()
+        );
+        assert_eq!(got.page_counts, want.page_counts);
+        assert_eq!(got.fonts, want.fonts);
+        if change_file || write_edit {
+            assert!(
+                it.last_rejects()[input_idx].is_some_and(|m| m.contains("读指纹")),
+                "rejects={:?}",
+                it.last_rejects()
+            );
+            assert!(it.stats().executed >= 2);
+        } else {
+            assert!(it.stats().reused > 0);
+            assert!(
+                it.last_rejects()[input_idx].is_none(),
+                "rejects={:?}",
+                it.last_rejects()
+            );
+        }
+        println!(
+            "input_idx={input_idx} edit_idx={k} stats={:?} input_reject={:?}",
+            it.stats(),
+            it.last_rejects()[input_idx]
+        );
+    }
+
+    #[test]
+    fn input_segment_reused_when_file_unchanged() {
+        input_fingerprint_case(false, false, false);
+    }
+    #[test]
+    fn input_file_change_invalidates_cached_segment() {
+        input_fingerprint_case(false, true, false);
+    }
+    #[test]
+    fn let_aliased_input_uses_read_fingerprint() {
+        input_fingerprint_case(true, true, false);
+    }
+    #[test]
+    fn write_then_input_rereads_after_write_edit() {
+        input_fingerprint_case(false, false, true);
+    }
+
+    /// 文件字节不变也必须追踪其读取的宏和执行的写操作。
+    fn input_contents_case(writes: bool) {
+        let doc = format!("\\hsize300pt\\vsize320pt\n{}\\def\\topic{{OLD}}\n\n\\input{{inner}}\n\nAfter words.\n\n", font_preamble());
+        let file = if writes {
+            "\\openout0=innerout.txt \\immediate\\write0{written}\\closeout0 Included words.\\par"
+        } else {
+            "Topic: \\topic.\\par"
+        };
+        let (vfs, obs) = ObsVfs::pair();
+        obs.put("inner.tex", file.as_bytes());
+        let mut it = IncrementalTypesetter::with_tfm_paginated();
+        it.set_vfs(Box::new(vfs));
+        it.compile(&doc).unwrap();
+        let segs = it.segments().to_vec();
+        // 按内容定位段下标，不依赖 segmentize 的具体切法（导言微调不致假红）。
+        let input_idx = segs
+            .iter()
+            .position(|s| s.contains("\\input{inner}"))
+            .unwrap();
+        let k = segs
+            .iter()
+            .position(|s| {
+                if writes {
+                    s.contains("After words.")
+                } else {
+                    s.contains("\\def\\topic{OLD}")
+                }
+            })
+            .unwrap();
+        let new_text = if writes {
+            segs[k].replace("After", "Edited")
+        } else {
+            segs[k].replace("OLD", "NEW")
+        };
+        let expected = replace_segment(&doc, &segs, k, &new_text);
+        let got = it.edit(k, &new_text).unwrap();
+        let (fv, fo) = ObsVfs::pair();
+        fo.put("inner.tex", file.as_bytes());
+        let mut fresh = IncrementalTypesetter::with_tfm_paginated();
+        fresh.set_vfs(Box::new(fv));
+        let want = fresh.compile(&expected).unwrap();
+        assert!(
+            got.pages == want.pages,
+            "文件内宏依赖遗漏；rejects={:?}",
+            it.last_rejects()
+        );
+        assert_eq!(got.page_counts, want.page_counts);
+        assert_eq!(got.fonts, want.fonts);
+        if writes {
+            assert_eq!(
+                obs.text("innerout.txt"),
+                fo.text("innerout.txt"),
+                "文件内写操作未重放"
+            );
+            assert!(
+                it.last_rejects()[input_idx].is_some_and(|m| m.contains("外部 I/O")),
+                "rejects={:?}",
+                it.last_rejects()
+            );
+        } else {
+            // 文件字节不变，失效只能来自文件内容读取的宏槽（`\topic`）变化。
+            assert!(
+                it.last_rejects()[input_idx]
+                    .is_some_and(|m| m.contains("读依赖闭包触及变化槽")),
+                "rejects={:?}",
+                it.last_rejects()
+            );
+        }
+    }
+    #[test]
+    fn input_contents_macro_dependency_invalidates() {
+        input_contents_case(false);
+    }
+    #[test]
+    fn input_contents_write_is_not_reused() {
+        input_contents_case(true);
     }
 }

@@ -15,6 +15,9 @@
 //! - E 的首段恢复「头定义 + 正文」混合形态。第二十二刀删除文档级 parshape 闸，
 //!   补齐对齐行贡献录制；E 的正文编辑 op 0/1/2 同时检查段复用。
 //!
+//! 第二十三刀：G 为块状/行内 `\input` VFS 注入、文件切换与后续宏读取，
+//! 覆盖读指纹复用；每个全量 oracle 使用新 VFS 播种相同的三文件。
+//!
 //! 每个形状都按同一套「挑段替换/追加/截短」随机编辑，并与全新
 //! `IncrementalTypesetter::compile(expected_doc)` 逐位比较 pages/page_counts/fonts；
 //! 形状 D/F 另加文件字节比较。每 8 轮对拍 `Typesetter::typeset_dvi` 全量引擎路径。
@@ -30,6 +33,10 @@ impl SharedMemVfs {
     fn pair() -> (Self, Self) {
         let rc = std::rc::Rc::new(std::cell::RefCell::new(ntex_io::MemVfs::new()));
         (Self(rc.clone()), Self(rc))
+    }
+
+    fn put(&self, path: &str, bytes: &[u8]) {
+        ntex_io::Vfs::write(&mut *self.0.borrow_mut(), path, bytes).unwrap();
     }
 
     fn bytes(&self, path: &str) -> Vec<u8> {
@@ -313,8 +320,12 @@ fn build_e() -> String {
     s
 }
 
+/// 形状所需的 VFS 输入文件（每次编译实例独立播种一份）。
+type VfsFixture = fn() -> Vec<(&'static str, String)>;
+
 /// 形状规格：`ops` 个编辑操作；`pick` 返回该操作可用段下标（header 操作固定 [0]）；
 /// `edit` 据操作与随机数生成新段文本；`write_path` 为需要逐字节对拍的落盘文件。
+/// `vfs` 提供每个编译实例都需独立播种的输入文件。
 struct ShapeSpec {
     name: &'static str,
     build: fn() -> String,
@@ -322,6 +333,7 @@ struct ShapeSpec {
     pick: fn(&[String], usize) -> Vec<usize>,
     edit: fn(&str, usize, &mut Rng) -> String,
     write_path: Option<&'static str>,
+    vfs: Option<VfsFixture>,
 }
 
 fn body_candidates(segments: &[String], marker: &str) -> Vec<usize> {
@@ -364,6 +376,7 @@ fn spec_b() -> ShapeSpec {
             _ => unreachable!(),
         },
         write_path: None,
+        vfs: None,
     }
 }
 
@@ -407,6 +420,7 @@ fn spec_c() -> ShapeSpec {
             _ => unreachable!(),
         },
         write_path: None,
+        vfs: None,
     }
 }
 
@@ -431,6 +445,7 @@ fn spec_d() -> ShapeSpec {
             _ => unreachable!(),
         },
         write_path: Some("b19out.txt"),
+        vfs: None,
     }
 }
 
@@ -465,6 +480,7 @@ fn spec_e() -> ShapeSpec {
             _ => unreachable!(),
         },
         write_path: None,
+        vfs: None,
     }
 }
 
@@ -514,6 +530,95 @@ fn spec_f() -> ShapeSpec {
             _ => unreachable!(),
         },
         write_path: Some("b20out.txt"),
+        vfs: None,
+    }
+}
+
+fn part_text(marker: &str, n: usize) -> String {
+    let mut s = format!("\\def\\gmark{{MARK-{marker}}}\n\n");
+    for i in 0..n {
+        s.push_str(&format!("{marker} {i} "));
+        for sentence in 0..3 {
+            for word in 0..10 {
+                s.push_str(WORDS[(i * 5 + sentence * 7 + word * 3) % WORDS.len()]);
+                s.push(' ');
+            }
+            s.pop();
+            s.push_str(". ");
+        }
+        s.push_str("\n\n");
+    }
+    s
+}
+
+fn build_g() -> String {
+    let mut s = String::from(HEADER);
+    s.push('\n');
+    for i in 0..8 {
+        s.push_str(&format!(
+            "Gfuzz {i} {}\n\n",
+            body(i).trim_start_matches("Fuzz ")
+        ));
+    }
+    s.push_str("\\input{gpart}\n\n");
+    for i in 8..16 {
+        s.push_str(&format!(
+            "Gfuzz {i} {}\n\n",
+            body(i).trim_start_matches("Fuzz ")
+        ));
+    }
+    s.push_str("Mark value: \\gmark\\par\n\n");
+    s.push_str("Inline include: \\input{ginline} tail words here.\n\n");
+    s.push_str("\\par\n");
+    s
+}
+
+fn fixtures_g() -> Vec<(&'static str, String)> {
+    vec![
+        ("gpart.tex", part_text("Gpart", 8)),
+        ("gpart2.tex", part_text("Gpart2", 5)),
+        ("ginline.tex", part_text("Ginline", 1).replace("\n\n", " ")),
+    ]
+}
+
+fn seed_vfs(spec: &ShapeSpec, vfs: &SharedMemVfs) {
+    if let Some(files) = spec.vfs {
+        for (path, contents) in files() {
+            vfs.put(path, contents.as_bytes());
+        }
+    }
+}
+
+fn spec_g() -> ShapeSpec {
+    ShapeSpec {
+        name: "G",
+        build: build_g,
+        ops: 6,
+        pick: |segments, op| {
+            segments
+                .iter()
+                .enumerate()
+                .filter_map(|(k, s)| {
+                    let ok = match op {
+                        3 => k == 0,
+                        4 => s.contains("\\input{gpart"),
+                        5 => s.contains("\\input{ginline}"),
+                        _ => k > 0 && s.starts_with("Gfuzz"),
+                    };
+                    ok.then_some(k)
+                })
+                .collect()
+        },
+        edit: |old, op, rng| match op {
+            0 | 5 => word_edit(old, rng),
+            1 => format!("{} Extra sentence $x+y=z$ ends here. \n\n", old.trim_end()),
+            2 => drop_last_sentence(old),
+            3 => toggle(old, "\\vsize 320pt", "\\vsize 280pt"),
+            4 => toggle(old, "\\input{gpart}", "\\input{gpart2}"),
+            _ => unreachable!(),
+        },
+        write_path: None,
+        vfs: Some(fixtures_g),
     }
 }
 
@@ -655,9 +760,10 @@ fn run_shape(spec: &ShapeSpec, rounds: usize, deep: bool) {
     let rounds = env_rounds(rounds);
     let mut rng = Rng::with_seed(seed);
     let mut doc = (spec.build)();
-    let needs_vfs = spec.write_path.is_some();
+    let needs_vfs = spec.write_path.is_some() || spec.vfs.is_some();
 
     let (it_vfs, it_obs) = SharedMemVfs::pair();
+    seed_vfs(spec, &it_obs);
     let mut it = IncrementalTypesetter::with_tfm_paginated();
     if needs_vfs {
         it.set_vfs(Box::new(it_vfs));
@@ -698,6 +804,7 @@ fn run_shape(spec: &ShapeSpec, rounds: usize, deep: bool) {
         let expected_doc = replace(&doc, &segments, k, &new_text);
 
         let (fresh_vfs, fresh_obs) = SharedMemVfs::pair();
+        seed_vfs(spec, &fresh_obs);
         let mut fresh = IncrementalTypesetter::with_tfm_paginated();
         if needs_vfs {
             fresh.set_vfs(Box::new(fresh_vfs));
@@ -705,8 +812,12 @@ fn run_shape(spec: &ShapeSpec, rounds: usize, deep: bool) {
 
         let out = it.edit(k, &new_text).expect("legal edit");
         let context = format!("{} round={r} op={op} seg={k} seed={seed}", spec.name);
-        if spec.name == "E" && op <= 2 {
-            assert!(old.starts_with("Efuzz") && !old.contains("\\parshape"));
+        if ["E", "G"].contains(&spec.name) && op <= 2 {
+            if spec.name == "E" {
+                assert!(old.starts_with("Efuzz") && !old.contains("\\parshape"));
+            } else {
+                assert!(old.starts_with("Gfuzz") && !old.contains("\\input"));
+            }
             assert!(
                 it.stats().reused > 0,
                 "{context}: 正文编辑应复用段，stats={:?}",
@@ -753,6 +864,7 @@ fn run_shape(spec: &ShapeSpec, rounds: usize, deep: bool) {
             let mut ts = Typesetter::with_tfm_paginated();
             if needs_vfs {
                 let (probe_vfs, _) = SharedMemVfs::pair();
+                seed_vfs(spec, &probe_vfs);
                 ts.set_vfs(Box::new(probe_vfs));
             }
             let (pages, fonts) = ts.typeset_dvi(&expected_doc).expect("engine full compile");
@@ -833,4 +945,14 @@ fn incr_shape_f_quick() {
 #[ignore]
 fn incr_shape_f_deep() {
     run_shape(&spec_f(), 300, true);
+}
+
+#[test]
+fn incr_shape_g_quick() {
+    run_shape(&spec_g(), 24, false);
+}
+#[test]
+#[ignore]
+fn incr_shape_g_deep() {
+    run_shape(&spec_g(), 300, true);
 }
