@@ -4119,6 +4119,8 @@ mod incremental_tests {
 
 
     const REGISTER_READ_REJECT: &str = "读依赖闭包触及变化寄存器（该段引用的寄存器被改动）";
+    const PARAM_TOUCH_REJECT: &str = "读/写闭包触及变化参数（该段引用或写入被改参数）";
+    const PARAM_GLOBAL_REJECT: &str = "参数变化（未归因参数，全局失效）";
 
     /// 寄存器编辑只重算写段与相关读段；30 个中性段必须复用。
     #[test]
@@ -4359,6 +4361,189 @@ mod incremental_tests {
             "探针对 count200 值须敏感（否则锁无区分度）"
         );
         assert_eq!(got.pages, want.pages);
+        assert_eq!(got.page_counts, want.page_counts);
+        assert_eq!(got.fonts, want.fonts);
+    }
+
+    // ---------- 第二十七刀：参数槽级归因（白名单首片：escapechar / pdfrandomseed）----------
+
+    /// 编辑白名单参数后，30 个中性段仍复用（executed=2 / reused=31），只有
+    /// 触及该参数的尾段重算。`tail_text` 是尾段源（`\string\relax` 即「不含参数
+    /// 名但隐式读参数」的形态；名字集合命中在 `\string`，不在 `escapechar`）。
+    fn check_attributed_param_edit(old: &str, new: &str, tail_text: &str) {
+        ensure_tfm_dir();
+        let mut doc = format!(
+            "\\hsize300pt\\vsize320pt\\parindent0pt\n{}Initial read: done.\n\n{old}\n\n",
+            font_preamble()
+        );
+        for i in 0..30 {
+            doc.push_str(&format!("Plain body paragraph {i} with enough words to wrap a line in the measure.\n\n"));
+        }
+        doc.push_str(&format!("Tail: {tail_text} done.\n\n"));
+        let (mut it, base) = pipeline_compile(&doc);
+        let segs = it.segments().to_vec();
+        assert_eq!(segs.len(), 33, "expected 33 segments, got {}", segs.len());
+        let k = segs
+            .iter()
+            .position(|s| s.contains(old))
+            .expect("write segment");
+        assert_eq!(k, 1, "write segment must be index 1");
+        let tail = segs
+            .iter()
+            .position(|s| s.contains("Tail:"))
+            .expect("tail segment");
+        assert_eq!(tail, 32);
+        let new_text = segs[k].replace(old, new);
+        let got = it.edit(k, &new_text).expect("param edit");
+        println!(
+            "param attribution {old}: segments={} reused={} executed={}",
+            segs.len(),
+            it.stats().reused,
+            it.stats().executed
+        );
+        assert_eq!(it.stats().executed, 2, "{:?}", it.last_rejects());
+        assert_eq!(it.stats().reused, 31);
+        for j in k + 1..tail {
+            assert_eq!(
+                it.last_rejects()[j],
+                None,
+                "neutral segment {j}: {:?}",
+                it.last_rejects()
+            );
+        }
+        assert_eq!(
+            it.last_rejects()[tail],
+            Some(PARAM_TOUCH_REJECT),
+            "{:?}",
+            it.last_rejects()
+        );
+        let edited = replace_segment(&doc, &segs, k, &new_text);
+        let mut fresh = IncrementalTypesetter::with_tfm_paginated();
+        let want = fresh.compile(&edited).unwrap();
+        assert_ne!(
+            base.0, want.pages,
+            "probe must be output-sensitive to the edited param (otherwise lock is vacuous)"
+        );
+        assert_eq!(got.pages, want.pages);
+        assert_eq!(got.page_counts, want.page_counts);
+        assert_eq!(got.fonts, want.fonts);
+    }
+
+    /// 核心收益锁：`\escapechar` 编辑只重算写段 + `\string` 读段，30 个中性段复用。
+    #[test]
+    fn escapechar_edit_reuses_neutral_body() {
+        check_attributed_param_edit(
+            "\\escapechar=92",
+            "\\escapechar=33",
+            "\\string\\relax",
+        );
+    }
+
+    /// misc 64 收益锁：`\pdfrandomseed` 编辑只重算写段 + `\the\pdfrandomseed` 读段。
+    #[test]
+    fn pdfrandomseed_edit_reuses_neutral_body() {
+        check_attributed_param_edit(
+            "\\pdfsetrandomseed=123",
+            "\\pdfsetrandomseed=456",
+            "\\the\\pdfrandomseed",
+        );
+    }
+
+    /// misc 64 读+写锁：`\pdfuniformdeviate` 推进种子（既读又写），含它的段必须重算。
+    #[test]
+    fn pdfuniformdeviate_segment_reruns_on_seed_edit() {
+        check_attributed_param_edit(
+            "\\pdfsetrandomseed=123",
+            "\\pdfsetrandomseed=456",
+            "\\pdfuniformdeviate1000 \\the\\pdfrandomseed",
+        );
+    }
+
+    /// 否定锁：白名单外参数（\parindent，具名字段）编辑 → param_global 全局
+    /// 失效，编辑段之后全部重算（executed=32），拒绝原因是全局参数原因。
+    #[test]
+    fn non_whitelisted_param_edit_global_invalidates_layout() {
+        ensure_tfm_dir();
+        let old = "\\parindent=10pt";
+        let new = "\\parindent=20pt";
+        let mut doc = format!(
+            "\\hsize300pt\\vsize320pt\\parindent0pt\n{}Initial.\n\n{old}\n\n",
+            font_preamble()
+        );
+        for i in 0..30 {
+            doc.push_str(&body(i, false));
+            doc.push_str("\n\n");
+        }
+        doc.push_str("Tail: plain text done.\n\n");
+        let (mut it, _) = pipeline_compile(&doc);
+        let segs = it.segments().to_vec();
+        assert_eq!(segs.len(), 33);
+        let k = segs
+            .iter()
+            .position(|s| s.contains(old))
+            .expect("write segment");
+        assert_eq!(k, 1);
+        let new_text = segs[k].replace(old, new);
+        let got = it.edit(k, &new_text).expect("param edit");
+        println!(
+            "param global {old}: segments={} reused={} executed={}",
+            segs.len(),
+            it.stats().reused,
+            it.stats().executed
+        );
+        assert_eq!(it.stats().executed, 32, "{:?}", it.last_rejects());
+        assert_eq!(it.last_rejects()[k + 1], Some(PARAM_GLOBAL_REJECT));
+        assert_eq!(it.last_rejects()[32], Some(PARAM_GLOBAL_REJECT));
+        let edited = replace_segment(&doc, &segs, k, &new_text);
+        let mut fresh = IncrementalTypesetter::with_tfm_paginated();
+        let want = fresh.compile(&edited).unwrap();
+        assert_eq!(got.pages, want.pages);
+        assert_eq!(got.page_counts, want.page_counts);
+        assert_eq!(got.fonts, want.fonts);
+    }
+
+    /// review P1 锁（layout 侧）：`\special` 载荷经 `expand_to_string` 隐式读
+    /// escapechar（节点 `Whatsit{text}`）——改 escapechar 后该段必须重算，载荷
+    /// 与全量逐位相等（题目见 `params.escapechar` 白名单登记）。
+    #[test]
+    fn escapechar_edit_reruns_special_payload_node() {
+        ensure_tfm_dir();
+        let old = "\\escapechar=92";
+        let new = "\\escapechar=33";
+        let mut doc = format!(
+            "\\hsize300pt\\vsize320pt\\parindent0pt\n{}Initial.\n\n{old}\n\n",
+            font_preamble()
+        );
+        for i in 0..30 {
+            doc.push_str(&format!(
+                "Plain body paragraph {i} with enough words to wrap a line in the measure.\n\n"
+            ));
+        }
+        doc.push_str("\\special{\\relax}\n\n");
+        let (mut it, base) = pipeline_compile(&doc);
+        let segs = it.segments().to_vec();
+        assert_eq!(segs.len(), 33);
+        let k = segs.iter().position(|s| s.contains(old)).expect("write segment");
+        assert_eq!(k, 1);
+        let tail = 32;
+        assert!(segs[tail].contains("\\special"));
+        let new_text = segs[k].replace(old, new);
+        let got = it.edit(k, &new_text).expect("param edit");
+        println!(
+            "special payload {old}: segments={} reused={} executed={}",
+            segs.len(),
+            it.stats().reused,
+            it.stats().executed
+        );
+        assert_eq!(it.stats().executed, 2, "{:?}", it.last_rejects());
+        assert_eq!(it.stats().reused, 31);
+        assert_eq!(it.last_rejects()[tail], Some(PARAM_TOUCH_REJECT));
+        let edited = replace_segment(&doc, &segs, k, &new_text);
+        let mut fresh = IncrementalTypesetter::with_tfm_paginated();
+        let want = fresh.compile(&edited).unwrap();
+        // 几何不变（special 零墨），载荷差异经 `Node::Whatsit{text}` 体现。
+        assert_eq!(base.0.len(), want.pages.len());
+        assert_eq!(got.pages, want.pages, "special 载荷必须随 escapechar 重排");
         assert_eq!(got.page_counts, want.page_counts);
         assert_eq!(got.fonts, want.fonts);
     }

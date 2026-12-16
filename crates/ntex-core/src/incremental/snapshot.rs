@@ -5,7 +5,9 @@
 //!   （值状态精确比较 + eqtb 槽级比较 + 回滚用真值/控制状态）；
 //! - [`ChainDelta`]：活状态相对旧缓存链的偏差（一次全量扫描，各段判定只查
 //!   偏差集 ∩ 依赖，免每段全状态比较）；寄存器按 dirty 影子表键并集做槽级
-//!   归因（`reg_changes`，第二十五刀），其余 ValueState 字段仍整体比较；
+//!   归因（`reg_changes`，第二十五刀），参数按已审计白名单做槽级归因
+//!   （`param_changes` / `param_global`，第二十七刀；白名单外仍全局失效），
+//!   其余 ValueState 字段仍整体比较；
 //! - [`SegmentDeps`]：该段**读过**哪些 cs（词法超近似）与**写过**哪些 cs，
 //!   以及缓存时各读依赖的宏槽版本。
 
@@ -15,6 +17,7 @@ use std::sync::Arc;
 use crate::eqtb::EqSlot;
 use crate::expand::{EngineCheckpoint, Expander, ValueState};
 use crate::intern::InternTable;
+use crate::param::{is_attributed_param, ParamKey, ATTRIBUTED_PARAMS};
 use crate::register::{RegKind, RegisterValue};
 
 /// 段边界引擎状态快照（缓存失效判定的基准）。
@@ -94,10 +97,16 @@ pub fn snapshot_states_equal(a: &StateSnapshot, b: &StateSnapshot) -> bool {
 /// 偏差为空 = 活状态与参照精确一致（同步态，缓存段免判定）。
 #[derive(Debug, Clone)]
 pub struct ChainDelta {
-    /// 非寄存器值状态有偏差（参数/catcode/编码表/流，全局失效）。
+    /// 非寄存器、**非参数**值状态有偏差（catcode/编码表/流，全局失效）。
+    /// 参数单独走 [`Self::param_changes`] / [`Self::param_global`]。
     pub value_differs: bool,
     /// dirty 影子表键并集上的变化；单侧缺键保守算变化，不假定基线为零。
     pub reg_changes: HashSet<(u8, usize)>,
+    /// 已归因白名单参数的变化键（空 = 无白名单参数变化）。
+    /// 是否命中某段的读/写依赖闭包由 `reads_touch_param_changes` 判定。
+    pub param_changes: BTreeSet<ParamKey>,
+    /// 至少一个变化参数**不在**白名单 → 全局失效（保持第二十六刀前的行为）。
+    pub param_global: bool,
     /// 语义有偏差的 eqtb 槽（含槽规模变化时多出的尾部槽）。
     pub slots: HashSet<u32>,
     /// **输出可见控制态**有偏差（转录模式/追踪抑制/诊断行号/`ended`）。
@@ -117,6 +126,8 @@ impl ChainDelta {
         Self {
             value_differs: false,
             reg_changes: HashSet::new(),
+            param_changes: BTreeSet::new(),
+            param_global: false,
             slots: HashSet::new(),
             control_differs: false,
         }
@@ -130,6 +141,26 @@ impl ChainDelta {
         let value = e.value_state();
         let value_differs = non_register_values_differ(&value, reference.value());
         let reg_changes = register_changes(&value.registers, &reference.value().registers);
+        // 参数穷举比较 → 按键分拣：白名单内进 param_changes（可归因），
+        // 任一白名单外变化则 param_global=true（全局失效，保持现状行为）。
+        let changed = value.params.changed_keys(&reference.value().params);
+        let mut param_changes = BTreeSet::new();
+        let mut param_global = false;
+        for key in &changed {
+            if is_attributed_param(key) {
+                param_changes.insert(*key);
+            } else {
+                param_global = true;
+            }
+        }
+        // `\escapechar` 变化 + 任一侧 tracing（`\tracingassigns`/`\tracingrestores`
+        // 等）开启 → 赋值/恢复追踪行经 `esc()` 隐式读 escapechar，重放旧段转录会
+        // 漂移；原语名不必在段内出现，名字集合闸覆盖不到 → 全局失效（review P1）。
+        if changed.contains(&ParamKey::Misc(34))
+            && (value.params.tracing_esc_active() || reference.value().params.tracing_esc_active())
+        {
+            param_global = true;
+        }
         // 输出可见控制态：只比字段（免整份 `ControlState` 克隆），口径见
         // `Expander::control_output_visible_equal`（与 `snapshot_states_equal`
         // 的 `ControlState::output_visible_equal` 同一字段清单）。
@@ -149,15 +180,19 @@ impl ChainDelta {
         Self {
             value_differs,
             reg_changes,
+            param_changes,
+            param_global,
             slots,
             control_differs,
         }
     }
 
-    /// 是否无偏差（值状态一致 + 无变化槽 + 输出可见控制态一致）。
+    /// 是否无偏差（值状态一致 + 参数一致 + 无变化槽 + 输出可见控制态一致）。
     pub fn is_empty(&self) -> bool {
         !self.value_differs
             && self.reg_changes.is_empty()
+            && self.param_changes.is_empty()
+            && !self.param_global
             && self.slots.is_empty()
             && !self.control_differs
     }
@@ -385,13 +420,86 @@ pub fn reads_touch_slots(
     false
 }
 
+/// 读/写依赖闭包是否触及**已归因白名单参数的变化键**。
+///
+/// 变化键 → 白名单里登记的 cs 名字集合（读 ∪ 写，超近似）；从段的读/写依赖
+/// 出发走与 [`reads_touch_slots`] 同款闭包（宏体逐 token、`\let` 别名跟目标、
+/// `\csname` 保守真），任一节点的规范名落在集合里即必须重算。
+///
+/// 为什么需要名字集合而非"参数名词法闭包"：第二十六刀实证 `\string` 隐式读
+/// `\escapechar`、`\the\pdfrandomseed` 的 `pdfrandomseed` 不在 `int_param_index`
+/// ——这些隐式读取在词法依赖里只体现为原语名（`string`/`pdfrandomseed`），故按
+/// 白名单登记的名字集合匹配。报错消息会嵌入 escapechar，但那部分由 core 的
+/// 「出错段一律不复用」闸覆盖（`CachedSegment::error`），不在这里登记全部报错原语。
+pub fn reads_touch_param_changes(
+    intern: &InternTable,
+    eqtb: &[EqSlot],
+    deps: &SegmentDeps,
+    changes: &BTreeSet<ParamKey>,
+) -> bool {
+    if changes.is_empty() {
+        return false;
+    }
+    // 变化键 → 触及名字集合（并集，超近似）。
+    let mut names: HashSet<&str> = HashSet::new();
+    for key in changes {
+        if let Some((_, ns)) = ATTRIBUTED_PARAMS.iter().find(|(k, _)| k == key) {
+            names.extend(ns.iter().copied());
+        }
+    }
+    if names.is_empty() {
+        return false;
+    }
+    if deps.dynamic_cs {
+        return true;
+    }
+    let csname_csid = intern.lookup("csname");
+    let mut visited: HashSet<u32> = HashSet::new();
+    let mut queue: Vec<u32> = deps
+        .read_cs
+        .iter()
+        .chain(deps.write_cs.iter())
+        .filter_map(|n| intern.lookup(n))
+        .collect();
+    while let Some(csid) = queue.pop() {
+        if !visited.insert(csid) {
+            continue;
+        }
+        if Some(csid) == csname_csid {
+            return true;
+        }
+        if names.contains(intern.name(csid)) {
+            return true;
+        }
+        match eqtb.get(csid as usize) {
+            Some(EqSlot::Macro(v)) => {
+                if let Some(csn) = csname_csid {
+                    if v.value.body.iter().any(|t| t.csid() == Some(csn)) {
+                        return true;
+                    }
+                }
+                for t in v.value.body.iter() {
+                    if let Some(c) = t.csid() {
+                        queue.push(c);
+                    }
+                }
+            }
+            Some(EqSlot::Alias(target)) => queue.push(*target),
+            _ => {}
+        }
+    }
+    false
+}
+
 /// 穷举字段，新增 ValueState 字段必须显式决定归因口径。
+/// 参数不在此列：第二十七刀起单独走 `ChainDelta::param_changes` / `param_global`
+/// 归因（白名单内槽级、白名单外全局失效）。
 fn non_register_values_differ(a: &ValueState, b: &ValueState) -> bool {
     let ValueState {
         catcodes,
         catcode_tables,
         sfcodes,
-        params,
+        params: _,
         lccodes,
         uccodes,
         output_toks,
@@ -409,7 +517,6 @@ fn non_register_values_differ(a: &ValueState, b: &ValueState) -> bool {
     catcodes != &b.catcodes
         || catcode_tables != &b.catcode_tables
         || sfcodes != &b.sfcodes
-        || params != &b.params
         || lccodes != &b.lccodes
         || uccodes != &b.uccodes
         || output_toks != &b.output_toks
@@ -558,5 +665,314 @@ mod register_attribution_tests {
             assert!(register_changes(&a, &a).is_empty());
             assert_eq!(register_changes(&a, &b), HashSet::from([key]));
         }
+    }
+}
+
+/// 第二十六刀勘察锁（第二十七刀参数归因后转正式锁）：参数名闭包并不包含 VM
+/// 的全部隐式参数读取（`\string` → escapechar、misc 64 不在 `int_param_index`），
+/// 必须由白名单名字集合 + 闭包闸归因后才能真正复用中性段。
+#[cfg(test)]
+mod param_implicit_read_tests {
+    use super::*;
+    use crate::eqtb::Primitive;
+    use crate::incremental::SegmentEngine;
+
+    const PARAM_TOUCH_REJECT: &str = "读/写闭包触及变化参数（该段引用或写入被改参数）";
+    const PARAM_GLOBAL_REJECT: &str = "参数变化（未归因参数，全局失效）";
+    const PARAM_ERROR_REJECT: &str = "参数变化且缓存段为出错段（报错消息随参数变化，保守重算）";
+
+    #[test]
+    fn escapechar_edit_must_invalidate_string_without_parameter_name() {
+        let old = "\\escapechar=92\n\n";
+        let new = "\\escapechar=33\n\n";
+        let tail = "\\string\\relax\n\n";
+        let deps = lex_deps(tail);
+        assert!(!deps.dynamic_cs);
+        assert!(!deps.read_cs.contains("escapechar"));
+        assert!(deps.write_cs.is_empty());
+        // 写侧落点：`escapechar` 不在 DEFINING_CS，词法上落进 read_cs；归因闭包取
+        // read_cs ∪ write_cs，故写也算触及（超近似，多报无害）——回答简报 §2.d。
+        assert!(lex_deps(old).read_cs.contains("escapechar"));
+        assert!(lex_deps(old).write_cs.is_empty());
+        assert_eq!(crate::expand::param_kind_of(Primitive::String_), None);
+        assert_eq!(crate::expand::param_kind_of(Primitive::Relax), None);
+        println!(
+            "implicit escapechar: read_cs={:?}, write_cs={:?}, dynamic_cs={}",
+            deps.read_cs, deps.write_cs, deps.dynamic_cs
+        );
+
+        let mut inc = SegmentEngine::new();
+        assert!(inc
+            .run(&format!("{old}{tail}"))
+            .iter()
+            .all(|r| r.error.is_none()));
+        let before = inc.text();
+        let base_executed = inc.stats().executed;
+        assert!(inc.edit(0, new).unwrap().iter().all(|r| r.error.is_none()));
+        // 编辑段 + `\string` 读段重算；中性段（若插在中间）复用。
+        assert_eq!(
+            inc.stats().executed - base_executed,
+            2,
+            "{:?}",
+            inc.last_rejects()
+        );
+        assert_eq!(
+            inc.last_rejects()[1],
+            Some(PARAM_TOUCH_REJECT),
+            "{:?}",
+            inc.last_rejects()
+        );
+        let mut fresh = SegmentEngine::new();
+        assert!(fresh
+            .run(&format!("{new}{tail}"))
+            .iter()
+            .all(|r| r.error.is_none()));
+        assert!(before.contains("\\relax"), "{before:?}");
+        assert!(fresh.text().contains("!relax"), "{:?}", fresh.text());
+        println!(
+            "implicit escapechar: incremental={:?}, fresh={:?}, rejects={:?}",
+            inc.text(),
+            fresh.text(),
+            inc.last_rejects()
+        );
+        assert_eq!(
+            inc.text(),
+            fresh.text(),
+            "implicit escapechar read must rerun"
+        );
+    }
+
+    #[test]
+    fn randomseed_read_is_outside_named_parameter_mapping() {
+        // free.rs 明确排除 int_param_index 的 misc 64：只读原语不能进入赋值分派。
+        assert_eq!(crate::expand::param_kind_of(Primitive::PdfRandomSeed), None);
+        let old = "\\pdfsetrandomseed=123\n\n";
+        let new = "\\pdfsetrandomseed=456\n\n";
+        let tail = "\\the\\pdfrandomseed\n\n";
+        let deps = lex_deps(tail);
+        println!(
+            "randomseed: read_cs={:?}, write_cs={:?}, dynamic_cs={}",
+            deps.read_cs, deps.write_cs, deps.dynamic_cs
+        );
+        let mut inc = SegmentEngine::new();
+        assert!(inc
+            .run(&format!("{old}{tail}"))
+            .iter()
+            .all(|r| r.error.is_none()));
+        assert!(inc.text().contains("123"));
+        let base_executed = inc.stats().executed;
+        assert!(inc.edit(0, new).unwrap().iter().all(|r| r.error.is_none()));
+        assert_eq!(
+            inc.stats().executed - base_executed,
+            2,
+            "{:?}",
+            inc.last_rejects()
+        );
+        assert_eq!(
+            inc.last_rejects()[1],
+            Some(PARAM_TOUCH_REJECT),
+            "{:?}",
+            inc.last_rejects()
+        );
+        let mut fresh = SegmentEngine::new();
+        assert!(fresh
+            .run(&format!("{new}{tail}"))
+            .iter()
+            .all(|r| r.error.is_none()));
+        assert!(fresh.text().contains("456"));
+        println!(
+            "randomseed: incremental={:?}, fresh={:?}, rejects={:?}",
+            inc.text(),
+            fresh.text(),
+            inc.last_rejects()
+        );
+        assert_eq!(inc.text(), fresh.text(), "misc 64 read must rerun");
+    }
+
+    /// misc 64 读写原语 `\pdfuniformdeviate` 推进种子：读+写种子，编辑种子后
+    /// 该段必须重算（命中白名单名字集合），且输出与全量一致。
+    #[test]
+    fn pdfuniformdeviate_segment_reruns_on_seed_edit() {
+        let old = "\\pdfsetrandomseed=123\n\n";
+        let new = "\\pdfsetrandomseed=456\n\n";
+        // 该段读+写 misc 64（名字集合含 pdfuniformdeviate），并回读结果。
+        let tail = "\\pdfuniformdeviate1000 \\the\\pdfrandomseed\n\n";
+        let mut inc = SegmentEngine::new();
+        assert!(inc
+            .run(&format!("{old}{tail}"))
+            .iter()
+            .all(|r| r.error.is_none()));
+        let base_executed = inc.stats().executed;
+        assert!(inc.edit(0, new).unwrap().iter().all(|r| r.error.is_none()));
+        assert_eq!(
+            inc.stats().executed - base_executed,
+            2,
+            "{:?}",
+            inc.last_rejects()
+        );
+        assert_eq!(
+            inc.last_rejects()[1],
+            Some(PARAM_TOUCH_REJECT),
+            "{:?}",
+            inc.last_rejects()
+        );
+        let mut fresh = SegmentEngine::new();
+        assert!(fresh
+            .run(&format!("{new}{tail}"))
+            .iter()
+            .all(|r| r.error.is_none()));
+        assert_eq!(inc.text(), fresh.text());
+    }
+
+    /// 否定锁：白名单外参数（\parindent，具名字段）编辑 → param_global 全局
+    /// 失效，后续所有段重算（executed 增量 = 32），拒绝原因是全局参数原因。
+    #[test]
+    fn non_whitelisted_param_edit_global_invalidates_all() {
+        let old = "\\parindent=10pt\n\n";
+        let new = "\\parindent=20pt\n\n";
+        let mut doc = String::from(old);
+        for _ in 0..30 {
+            doc.push_str("Neutral body paragraph with ordinary words.\n\n");
+        }
+        doc.push_str("Tail: plain text.\n\n");
+        let mut inc = SegmentEngine::new();
+        inc.run(&doc);
+        let base_executed = inc.stats().executed;
+        inc.edit(0, new).unwrap();
+        // 编辑段 + 31 后续段全部重算（共 32 段）。
+        assert_eq!(
+            inc.stats().executed - base_executed,
+            32,
+            "{:?}",
+            inc.last_rejects()
+        );
+        assert_eq!(
+            inc.last_rejects()[1],
+            Some(PARAM_GLOBAL_REJECT),
+            "{:?}",
+            inc.last_rejects()
+        );
+        assert_eq!(inc.last_rejects()[31], Some(PARAM_GLOBAL_REJECT));
+    }
+
+    /// 出错段闸锁：缓存中出错的段在白名单参数变化后必须重算。错误用段末
+    /// `\let`（fetch 到输入末尾 → Err "缺少控制序列"），其词法依赖只有
+    /// `let`（不在 escapechar 名字集合里）——若没有出错段闸它会被错误复用。
+    #[test]
+    fn error_segment_reruns_when_attributed_param_changes() {
+        let old = "\\escapechar=92\n\n";
+        let new = "\\escapechar=33\n\n";
+        let neutral = "\\relax\n\n";
+        let bad = "\\let\n\n"; // 段末 \let：扫描到输入末尾 → Err
+        let mut inc = SegmentEngine::new();
+        let results = inc.run(&format!("{old}{neutral}{bad}"));
+        assert!(results[2].error.is_some(), "{results:?}");
+        assert!(results[..2].iter().all(|r| r.error.is_none()));
+        let base_executed = inc.stats().executed;
+        inc.edit(0, new).unwrap();
+        assert_eq!(
+            inc.stats().executed - base_executed,
+            2,
+            "{:?}",
+            inc.last_rejects()
+        );
+        assert_eq!(
+            inc.last_rejects()[1],
+            None,
+            "中性段应复用：{:?}",
+            inc.last_rejects()
+        );
+        assert_eq!(
+            inc.last_rejects()[2],
+            Some(PARAM_ERROR_REJECT),
+            "{:?}",
+            inc.last_rejects()
+        );
+    }
+
+    /// review P1 锁：`\tracingassigns` 开启时赋值追踪行经 `esc()` 隐式读
+    /// escapechar（段内不必出现白名单名字）——改 escapechar 必须全局失效，
+    /// 重放后的转录与全量逐字一致。
+    #[test]
+    fn escapechar_edit_globals_invalidates_when_tracing_assigns_active() {
+        let first = "\\tracingassigns=1 \\let\\a\\relax\n\n";
+        let old = "\\escapechar=92\n\n";
+        let new = "\\escapechar=33\n\n";
+        let tail = "\\let\\a\\relax\n\n";
+        let tail_deps = lex_deps(tail);
+        assert!(!tail_deps.read_cs.contains("escapechar"), "{tail_deps:?}");
+        let mut inc = SegmentEngine::new();
+        let rs = inc.run(&format!("{first}{old}{tail}"));
+        assert!(rs.iter().all(|r| r.error.is_none()), "{rs:?}");
+        let before = inc.transcript();
+        assert!(before.contains("{reassigning \\a=\\relax}"), "{before:?}");
+        assert!(inc.edit(1, new).unwrap().iter().all(|r| r.error.is_none()));
+        let mut fresh = SegmentEngine::new();
+        let rs = fresh.run(&format!("{first}{new}{tail}"));
+        assert!(rs.iter().all(|r| r.error.is_none()), "{rs:?}");
+        let want = fresh.transcript();
+        assert!(want.contains("{reassigning !a=\\relax}"), "{want:?}");
+        assert_eq!(
+            inc.last_rejects()[2],
+            Some(PARAM_GLOBAL_REJECT),
+            "{:?}",
+            inc.last_rejects()
+        );
+        assert_eq!(
+            inc.transcript(),
+            want,
+            "tracing transcript must match fresh"
+        );
+    }
+
+    /// review P1 锁：`\special` 载荷经 `expand_to_string` 隐式读 escapechar，白名单
+    /// 必须登记 `special`——改 escapechar 后该段必须重算（不能沿用旧载荷）。
+    #[test]
+    fn escapechar_edit_reruns_special_payload_segment() {
+        let old = "\\escapechar=92\n\n";
+        let new = "\\escapechar=33\n\n";
+        let tail = "\\special{\\relax}\n\n";
+        assert!(lex_deps(tail).read_cs.contains("special"));
+        let mut inc = SegmentEngine::new();
+        let rs = inc.run(&format!("{old}{tail}"));
+        assert!(rs.iter().all(|r| r.error.is_none()), "{rs:?}");
+        let base = inc.stats().executed;
+        assert!(inc.edit(0, new).unwrap().iter().all(|r| r.error.is_none()));
+        assert_eq!(inc.stats().executed - base, 2, "{:?}", inc.last_rejects());
+        assert_eq!(
+            inc.last_rejects()[1],
+            Some(PARAM_TOUCH_REJECT),
+            "{:?}",
+            inc.last_rejects()
+        );
+    }
+
+    /// review P1 锁：`\showtokens` 转录经 `expand_to_string` 隐式读 escapechar；
+    /// 编辑 escapechar 后增量转录必须与全量逐字一致。
+    #[test]
+    fn escapechar_edit_reproduces_showtokens_transcript() {
+        let old = "\\escapechar=92\n\n";
+        let new = "\\escapechar=33\n\n";
+        let tail = "\\showtokens{\\relax}\n\n";
+        let mut inc = SegmentEngine::new();
+        let rs = inc.run(&format!("{old}{tail}"));
+        assert!(rs.iter().all(|r| r.error.is_none()), "{rs:?}");
+        let before = inc.transcript();
+        assert!(before.contains("\\relax ."), "{before:?}");
+        let base = inc.stats().executed;
+        assert!(inc.edit(0, new).unwrap().iter().all(|r| r.error.is_none()));
+        assert_eq!(inc.stats().executed - base, 2, "{:?}", inc.last_rejects());
+        assert_eq!(
+            inc.last_rejects()[1],
+            Some(PARAM_TOUCH_REJECT),
+            "{:?}",
+            inc.last_rejects()
+        );
+        let mut fresh = SegmentEngine::new();
+        let rs = fresh.run(&format!("{new}{tail}"));
+        assert!(rs.iter().all(|r| r.error.is_none()), "{rs:?}");
+        let want = fresh.transcript();
+        assert!(want.contains("!relax ."), "{want:?}");
+        assert_eq!(inc.transcript(), want);
     }
 }

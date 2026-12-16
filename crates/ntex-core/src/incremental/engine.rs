@@ -71,9 +71,9 @@ use crate::token::{Token, TokenKind};
 
 use super::segment::segmentize;
 use super::snapshot::{
-    lex_deps, reads_touch_register_changes, reads_touch_slots, snapshot_states_equal,
-    state_matches, writes_touch_register_changes, writes_touch_slots, ChainDelta, SegmentDeps,
-    StateSnapshot,
+    lex_deps, reads_touch_param_changes, reads_touch_register_changes, reads_touch_slots,
+    snapshot_states_equal, state_matches, writes_touch_register_changes, writes_touch_slots,
+    ChainDelta, SegmentDeps, StateSnapshot,
 };
 
 /// 缓存的段：输出 + 失效判定所需信息。
@@ -522,9 +522,28 @@ impl SegmentEngine {
         if !self.expander.boundary_is_clean() {
             return Some("段边界不干净（跨段构造：未闭合组/条件/数学/参数扫描）");
         }
-        // 非寄存器值状态偏差：保守全局失效
+        // 非寄存器、非参数值状态偏差：保守全局失效
         if delta.value_differs {
-            return Some("值状态变化（非寄存器类别：参数/catcode/编码表/流）");
+            return Some("值状态变化（非寄存器/非参数类别：catcode/编码表/流）");
+        }
+        // 参数：白名单外变化 → 全局失效（默认拒绝，保持第二十六刀前行为）。
+        if delta.param_global {
+            return Some("参数变化（未归因参数，全局失效）");
+        }
+        // 出错段的转录会嵌入 escapechar（报错消息里打印 cs 名）；参数变化时
+        // 若复用出错段，转录停在旧 escapechar 上 → 一律重算。该闸独立于名字
+        // 集合（报错原语不必登记进白名单）。
+        if !delta.param_changes.is_empty() && cached.error.is_some() {
+            return Some("参数变化且缓存段为出错段（报错消息随参数变化，保守重算）");
+        }
+        // 已归因参数：读/写依赖闭包命中白名单名字集合 → 重算。
+        if reads_touch_param_changes(
+            self.expander.intern(),
+            self.expander.eqtb().slots(),
+            &cached.deps,
+            &delta.param_changes,
+        ) {
+            return Some("读/写闭包触及变化参数（该段引用或写入被改参数）");
         }
         if reads_touch_register_changes(
             self.expander.intern(),

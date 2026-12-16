@@ -106,8 +106,8 @@
 // （[`NodeBuilder`] / [`Fonts`] / [`Mode`] / [`TfmLoader`]）。
 use ntex_core::incremental::segmentize;
 use ntex_core::incremental::snapshot::{
-    lex_deps, reads_touch_register_changes, reads_touch_slots, snapshot_states_equal,
-    writes_touch_register_changes, writes_touch_slots, ChainDelta,
+    lex_deps, reads_touch_param_changes, reads_touch_register_changes, reads_touch_slots,
+    snapshot_states_equal, writes_touch_register_changes, writes_touch_slots, ChainDelta,
     SegmentDeps, StateSnapshot,
 };
 
@@ -462,9 +462,9 @@ struct TailReads {
     /// 页构建器的最后盒子深度（页侧 interline 依据，保守取指纹面）。
     ///
     /// 注意 `\prevdepth` **原语**读的是 `Expander.params.prevdepth`（save.rs），
-    /// 不在页构建器里——参数变化由 `ValueState.params`（`delta.value_differs`）
-    /// 另行覆盖，故这里的页侧字段只作保守加严（可能多拒、不会误收，Codex
-    /// review19 P2）。
+    /// 不在页构建器里——参数变化由 `ChainDelta` 的参数维（`param_changes`/
+    /// `param_global`，第二十七刀）另行覆盖，故这里的页侧字段只作保守加严
+    /// （可能多拒、不会误收，Codex review19 P2）。
     prev_depth: i64,
     page_total: i64,
     /// 页目标与累计拉伸/收缩/深度：段内断页点取决于它们，断页会重置页最近贡献
@@ -679,6 +679,15 @@ impl SideEffects {
             return false;
         }
         let mut live = b.side_effects();
+        // 参数按已审计白名单归因（第二十七刀）：活 params 相对录制快照只在
+        // 白名单参数上不同（如编辑段改的 escapechar/pdfrandomseed，排版器不读）
+        // → 视为相等；任何白名单外差异必须拒绝（保持现状行为）。
+        if !self.params.equal_except_attributed(&live.params) {
+            return false;
+        }
+        // 已按白名单核验；比较其余字段时把 params 换成同一值跳过差异（不相关
+        // 白名单参数的值可能不同，不能直接整体比较）。
+        live.params = self.params;
         // insert 三联寄存器按「已用类 ∪ 待注入节点类」归因：页构建器只在处理
         // 该类的 Ins 节点时读对应下标；其余下标的值变化不影响本段布局输出。
         if !live.insert_regs.equals_on(&self.insert_regs, insert_classes) {
@@ -1528,8 +1537,22 @@ impl IncrementalTypesetter {
                 if let (Some(d), Some(c)) = (delta.as_ref(), self.cache[j].as_ref()) {
                     let recheck = ChainDelta::capture(&self.expander, &c.record_exp);
                     assert_eq!(
-                        (d.value_differs, d.control_differs, &d.slots, &d.reg_changes),
-                        (recheck.value_differs, recheck.control_differs, &recheck.slots, &recheck.reg_changes),
+                        (
+                            d.value_differs,
+                            d.control_differs,
+                            &d.slots,
+                            &d.reg_changes,
+                            &d.param_changes,
+                            d.param_global,
+                        ),
+                        (
+                            recheck.value_differs,
+                            recheck.control_differs,
+                            &recheck.slots,
+                            &recheck.reg_changes,
+                            &recheck.param_changes,
+                            recheck.param_global,
+                        ),
                         "链偏差参照漂移：段 {j} 携带偏差与 record_exp 实差不等"
                     );
                 }
@@ -1646,8 +1669,9 @@ impl IncrementalTypesetter {
                 // 结束整体对齐（见下 `restore_side_effects`）。
                 if let Some(side) = post_side {
                     if verdict != ReuseVerdict::OutputSynced {
-                        // 依赖判定复用（DepsCleared）段状态中性 ⇒ 段内未写寄存器，
-                        // insert 镜像保持活值（编辑过的无关类不能回写旧快照）。
+                        // 依赖判定复用（DepsCleared）段状态中性 ⇒ 净状态不变（段内
+                        // 可能临时写过并已恢复），insert 镜像保持活值（编辑过的
+                        // 无关类不能回写旧快照）。
                         b.seed_params_for_injection(side, verdict == ReuseVerdict::Synced);
                     }
                 }
@@ -1810,6 +1834,8 @@ impl IncrementalTypesetter {
                 delta = Some(ChainDelta {
                     value_differs: false,
                     reg_changes: Default::default(),
+                    param_changes: Default::default(),
+                    param_global: false,
                     slots: std::collections::HashSet::new(),
                     control_differs: false,
                 });
@@ -1994,7 +2020,20 @@ impl IncrementalTypesetter {
             return Ok(ReuseVerdict::Synced);
         }
         if delta.value_differs {
-            return Err("值状态变化（非寄存器类别：参数/catcode/编码表/流）");
+            return Err("值状态变化（非寄存器/非参数类别：catcode/编码表/流）");
+        }
+        // 参数归因闸（第二十七刀；core `cache_reject_reason_inner` 同款，layout
+        // 缓存不存 error 故无「出错段」闸——出错段不进缓存）。
+        if delta.param_global {
+            return Err("参数变化（未归因参数，全局失效）");
+        }
+        if reads_touch_param_changes(
+            self.expander.intern(),
+            self.expander.eqtb().slots(),
+            &cache.deps,
+            &delta.param_changes,
+        ) {
+            return Err("读/写闭包触及变化参数（该段引用或写入被改参数）");
         }
         if reads_touch_register_changes(self.expander.intern(), self.expander.eqtb().slots(), &cache.deps, &delta.reg_changes) {
             return Err("读依赖闭包触及变化寄存器（该段引用的寄存器被改动）");
@@ -2247,7 +2286,20 @@ impl IncrementalTypesetter {
         }
         if !delta.is_empty() {
             if delta.value_differs {
-                return Err("值状态变化（非寄存器类别：参数/catcode/编码表/流）");
+                return Err("值状态变化（非寄存器/非参数类别：catcode/编码表/流）");
+            }
+            if delta.param_global {
+                return Err("参数变化（未归因参数，全局失效）");
+            }
+            if let Some(cache) = self.cache[j].as_ref() {
+                if reads_touch_param_changes(
+                    self.expander.intern(),
+                    self.expander.eqtb().slots(),
+                    &cache.deps,
+                    &delta.param_changes,
+                ) {
+                    return Err("读/写闭包触及变化参数（该段引用或写入被改参数）");
+                }
             }
             if delta.control_differs {
                 return Err("输出可见控制态变化（\\tracingcommands 等转录模式，未做段级归因）");

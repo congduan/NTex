@@ -1616,12 +1616,18 @@ impl NodeBuilder {
     /// 材料之后改值的段由 `param_after_material` 与活 insert 类交集闸拒绝复用。页面簿记
     /// （`pending_pages`/`page_shipped`/页号链）必须等注入结束再整体对齐
     /// （[`Self::restore_side_effects`]），提前写会与注入期新点火的页面打架。
-    fn seed_params_for_injection(&mut self, s: &SideEffects, seed_insert_regs: bool) {
-        self.params = s.params;
-        // `\vsize` 事件面通道优先于镜像，必须与镜像一起对齐（第二十刀 review P1：
-        // 前段曾显式设 `\vsize` 后，仅推 `params` 会被事件面旧值遮蔽）。
+    fn seed_params_for_injection(&mut self, s: &SideEffects, mirror_snapshot: bool) {
+        // `mirror_snapshot = verdict == Synced`：只有同步态（活状态与录制快照
+        // 精确一致，delta 为空）才回写录制的 params。依赖判定复用（DepsCleared）
+        // 时活 params 相对录制快照只在已归因白名单参数上不同（编辑改的 escapechar
+        // 等），无条件回写会把编辑值冲回旧值 → 后续段错（第二十七刀参数归因）。
+        if mirror_snapshot {
+            self.params = s.params;
+        }
+        // `\vsize` 事件面通道不是白名单参数，state_neutral 下恒定：无论同步/归因
+        // 复用都不变，保留原样（无条件和旧值对齐即恒等）。
         self.page_state.page.set_vsize_live(s.vsize_live);
-        if seed_insert_regs {
+        if mirror_snapshot {
             self.page_state.insert_regs = s.insert_regs.clone();
         }
     }
@@ -1633,19 +1639,24 @@ impl NodeBuilder {
     ///
     /// **字段清单与 [`Self::side_effects`] 必须一致，新增字段两处同步。**
     ///
-    /// `restore_insert_regs=false`：依赖判定复用（段状态中性、寄存器槽级归因
-    /// 通过）时不回写录制的 insert 镜像，保留活镜像（当前寄存器真值）——否则
-    /// 无关类寄存器被编辑后，后续段会按回写的旧镜像误判上下文相等。
-    fn restore_side_effects(&mut self, s: &SideEffects, restore_insert_regs: bool) {
+    /// `mirror_snapshot=false`：依赖判定复用（段状态中性、寄存器/参数槽级归因
+    /// 通过）时不回写录制的 insert 镜像与 params，保留活镜像/活参数（当前真值）
+    /// ——否则无关类寄存器/白名单参数被编辑后，后续段会按回写的旧值误判上下文
+    /// 相等或在注入时把编辑值冲回旧值。
+    fn restore_side_effects(&mut self, s: &SideEffects, mirror_snapshot: bool) {
         self.box_state.pending_box = s.pending_box;
         self.box_state.pending_kind = s.pending_kind;
         self.box_state.pending_shift = s.pending_shift;
         self.box_state.pending_hshift = s.pending_hshift;
         self.box_state.pending_leaders = s.pending_leaders;
         self.box_state.leaders_box = s.leaders_box.clone();
-        self.params = s.params;
+        // 同 `seed_params_for_injection`：DepsCleared 复用不回写录制的 params，
+        // 保留编辑后的活值（白名单参数除外——它们排版器不读，无需回写）。
+        if mirror_snapshot {
+            self.params = s.params;
+        }
         self.page_state.page.set_vsize_live(s.vsize_live);
-        if restore_insert_regs {
+        if mirror_snapshot {
             self.page_state.insert_regs = s.insert_regs.clone();
         }
         self.penalty_arrays = s.penalty_arrays.clone();

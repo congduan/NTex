@@ -6,13 +6,18 @@
 //! （`SavedValue::Param`），值变化经 [`CoreSink::param_changed`] 事件
 //! 镜像给排版器（ntex-layout），排版器据此计算段落缩进、interline glue 与折行。
 
+use std::collections::BTreeSet;
+
 use crate::register::{Glue, SP_PER_PT};
 
 /// `\interactionmode` 在 misc int 表中的槽位。
 pub const MISC_INTERACTION_MODE: usize = 19;
 
 /// 参数种类。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// `Ord/PartialOrd`：增量参数归因把变化键收进 `BTreeSet<ParamKey>`（`ParamKey::Named`
+/// 直接包 `ParamKind`），需要全序。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ParamKind {
     ParIndent,
     BaselineSkip,
@@ -185,6 +190,115 @@ pub const MISC_LEFT_HYPHEN_MIN: usize = 10;
 /// `\righthyphenmin` 在 [`Params::misc`] 中的下标（tex.web `right_hyphen_min_code`
 /// = int_base+52，本地内部整数序号 11）。语义见 [`MISC_LEFT_HYPHEN_MIN`]。
 pub const MISC_RIGHT_HYPHEN_MIN: usize = 11;
+
+// ---------- 参数槽级归因（M5 阶段六第二十七刀）----------
+//
+// 第二十五刀把**寄存器**从"全局失效"改成槽级归因；参数此前仍整体比较。
+// 第二十六刀勘察证明照抄寄存器方案不够：`\string` 隐式读 `\escapechar`（名字闭包
+// 不含 escapechar），且 `\pdfrandomseed` 是 misc 64 不在 `int_param_index`。
+// 本刀采用**默认全局 + 已审计白名单**的首片：`ATTRIBUTED_PARAMS` 列出的参数按
+// 名字集合（读 ∪ 写，超近似）做槽级归因，其余参数一律走全局失效（默认拒绝）。
+
+/// 参数变化键：`Named` = 54 个具名字段之一，`Misc` = `misc` 数组下标。
+/// 可进 `BTreeSet`（`ParamKind` 已 `Ord`），便于穷举比较结果去重 + 确定性排序。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ParamKey {
+    Named(ParamKind),
+    Misc(usize),
+}
+
+/// 已审计可归因参数：键 → 触及该参数的 cs 名字集合（读 ∪ 写，超近似）。
+///
+/// **不在表里的参数一律走全局失效**（`ChainDelta::param_global`），保持现状行为。
+/// 白名单名字集合宁多勿漏：多报只会多算几个段（性能损失），漏报会让缓存错（正确性
+/// 铁律不允许）。报错消息会嵌入 escapechar，但那部分由 core 侧「出错段一律不复用」
+/// 闸覆盖，不依赖这里的名字集合。
+pub const ATTRIBUTED_PARAMS: &[(ParamKey, &[&str])] = &[
+    // misc 64 = \pdfrandomseed：读点 scan.rs/primitive_expand.rs/expr.rs/save.rs，
+    // 写点 \pdfsetrandomseed 与 \pdfuniformdeviate（后者推进种子）。
+    (
+        ParamKey::Misc(64),
+        &["pdfrandomseed", "pdfsetrandomseed", "pdfuniformdeviate"],
+    ),
+    // misc 34 = \escapechar：读点分四类（第二十六/二十七刀 + review 补齐）：
+    //   ① string_token / detokenize_token / pdf_detokenize_bytes：
+    //      \string/\detokenize/\scantokens/\pdfstrcmp/\pdfmatch/\pdfmdfivesum；
+    //   ② expand_to_string / escape_char_str 构串入口（io.rs:867、primitive.rs:336、
+    //      align.rs:447）：\show/\showthe/\showbox/\showlists/\showifs/\showgroups/
+    //      \meaning/\message/\errmessage/\write/\showtokens/\special/\pdfliteral/
+    //      \pdfsetmatrix/\pdfximage/\mark(\mark 文本走 detokenize_token)/\marks 族/
+    //      \halign/\valign preamble 名字显示；
+    //   ③ tracing 族：\tracingassigns/\tracingrestores 的 changing/into/reassigning
+    //      /restoring 行经 esc() 读 escapechar——tracing 开启状态本身的变化由
+    //      `Params::tracing_esc_active` 闸全局失效；这里的名字只覆盖「段内临时开启、
+    //      组尾恢复」使净状态中性的情形；
+    //   ④ \shipout/\end/\output 触发的延迟 \write flush（flush_writes →
+    //      expand_to_string）。
+    // 赋值走通用 misc int 臂（词法上进 read_cs/write_cs）。
+    (
+        ParamKey::Misc(34),
+        &[
+            "escapechar",
+            "string",
+            "detokenize",
+            "scantokens",
+            "pdfstrcmp",
+            "pdfmatch",
+            "pdfmdfivesum",
+            "show",
+            "showthe",
+            "showbox",
+            "showlists",
+            "showifs",
+            "showgroups",
+            "showtokens",
+            "meaning",
+            "message",
+            "errmessage",
+            "write",
+            "special",
+            "pdfliteral",
+            "pdfsetmatrix",
+            "pdfximage",
+            "mark",
+            "marks",
+            "topmark",
+            "firstmark",
+            "botmark",
+            "splitfirstmark",
+            "splitbotmark",
+            "topmarks",
+            "firstmarks",
+            "botmarks",
+            "splitfirstmarks",
+            "splittopmarks",
+            "halign",
+            "valign",
+            "tracingstats",
+            "tracinglostchars",
+            "tracingonline",
+            "tracingcommands",
+            "tracingrestores",
+            "tracingassigns",
+            "tracinggroups",
+            "tracingifs",
+            "tracingscantokens",
+            "tracingnesting",
+            "tracingpages",
+            "tracingmacros",
+            "tracingoutput",
+            "tracingparagraphs",
+            "shipout",
+            "end",
+            "output",
+        ],
+    ),
+];
+
+/// 该键是否已审计可归因（在白名单里）。
+pub fn is_attributed_param(key: &ParamKey) -> bool {
+    ATTRIBUTED_PARAMS.iter().any(|(k, _)| k == key)
+}
 
 /// 系统时间 → (日, 月, 年, 自午夜分钟数)（tex.web `date_and_time`；\day/\month/\year/\time）。
 /// 公历转换用 Howard Hinnant 的 days-from-civil 逆算法（无外部依赖）。
@@ -509,6 +623,157 @@ impl Default for Params {
 }
 
 impl Params {
+    /// 逐字段解构比较（54 个具名字段 + misc 71 下标）——新增字段时「全量解构」
+    /// 会在编译期强制在这里决定归因口径，漏比较会编译错。
+    ///
+    /// 相等字段不进集合；misc 逐下标比较（相等不进集合）。产出可进 `BTreeSet`
+    /// 的确定性键集，供 `ChainDelta` 分拣白名单/全局失效。
+    pub fn changed_keys(&self, other: &Params) -> BTreeSet<ParamKey> {
+        let Params {
+            parindent,
+            baselineskip,
+            lineskip,
+            lineskiplimit,
+            hsize,
+            tolerance,
+            vsize,
+            topskip,
+            maxdepth,
+            parskip,
+            parfillskip,
+            xspaceskip,
+            abovedisplayskip,
+            belowdisplayskip,
+            abovedisplayshortskip,
+            belowdisplayshortskip,
+            predisplaypenalty,
+            postdisplaypenalty,
+            leftskip,
+            rightskip,
+            prevdepth,
+            interlinepenalty,
+            clubpenalty,
+            widowpenalty,
+            displaywidowpenalty,
+            hangindent,
+            spaceskip,
+            tabskip,
+            lastskip,
+            hfuzz,
+            vfuzz,
+            boxmaxdepth,
+            splitmaxdepth,
+            splittopskip,
+            emergencystretch,
+            displaywidth,
+            displayindent,
+            delimitershortfall,
+            mathsurround,
+            lastkern,
+            pagestretch,
+            pagefilstretch,
+            pagefillstretch,
+            endlinechar,
+            newlinechar,
+            defaulthyphenchar,
+            defaultskewchar,
+            mag,
+            nulldelimiterspace,
+            scriptspace,
+            overfullrule,
+            voffset,
+            hoffset,
+            pdflinkmargin,
+            misc,
+        } = self;
+        let mut out = BTreeSet::new();
+        macro_rules! named {
+            ($field:ident => $kind:ident) => {
+                if $field != &other.$field {
+                    out.insert(ParamKey::Named(ParamKind::$kind));
+                }
+            };
+        }
+        named!(parindent => ParIndent);
+        named!(baselineskip => BaselineSkip);
+        named!(lineskip => LineSkip);
+        named!(lineskiplimit => LineSkipLimit);
+        named!(hsize => HSize);
+        named!(tolerance => Tolerance);
+        named!(vsize => VSize);
+        named!(topskip => TopSkip);
+        named!(maxdepth => MaxDepth);
+        named!(parskip => ParSkip);
+        named!(parfillskip => ParFillSkip);
+        named!(xspaceskip => XSpaceSkip);
+        named!(abovedisplayskip => AboveDisplaySkip);
+        named!(belowdisplayskip => BelowDisplaySkip);
+        named!(abovedisplayshortskip => AboveDisplayShortSkip);
+        named!(belowdisplayshortskip => BelowDisplayShortSkip);
+        named!(predisplaypenalty => PreDisplayPenalty);
+        named!(postdisplaypenalty => PostDisplayPenalty);
+        named!(leftskip => LeftSkip);
+        named!(rightskip => RightSkip);
+        named!(prevdepth => PrevDepth);
+        named!(interlinepenalty => InterLinePenalty);
+        named!(clubpenalty => ClubPenalty);
+        named!(widowpenalty => WidowPenalty);
+        named!(displaywidowpenalty => DisplayWidowPenalty);
+        named!(hangindent => HangIndent);
+        named!(spaceskip => SpaceSkip);
+        named!(tabskip => TabSkip);
+        named!(lastskip => LastSkip);
+        named!(hfuzz => Hfuzz);
+        named!(vfuzz => Vfuzz);
+        named!(boxmaxdepth => BoxMaxDepth);
+        named!(splitmaxdepth => SplitMaxDepth);
+        named!(splittopskip => SplitTopSkip);
+        named!(emergencystretch => EmergencyStretch);
+        named!(displaywidth => DisplayWidth);
+        named!(displayindent => DisplayIndent);
+        named!(delimitershortfall => DelimiterShortfall);
+        named!(mathsurround => MathSurround);
+        named!(lastkern => LastKern);
+        named!(pagestretch => PageStretch);
+        named!(pagefilstretch => PageFilStretch);
+        named!(pagefillstretch => PageFillStretch);
+        named!(endlinechar => EndlineChar);
+        named!(newlinechar => NewlineChar);
+        named!(defaulthyphenchar => DefaultHyphenChar);
+        named!(defaultskewchar => DefaultSkewChar);
+        named!(mag => Mag);
+        named!(nulldelimiterspace => NullDelimiterSpace);
+        named!(scriptspace => ScriptSpace);
+        named!(overfullrule => OverfullRule);
+        named!(voffset => VOffset);
+        named!(hoffset => HOffset);
+        named!(pdflinkmargin => PdfLinkMargin);
+        for (i, (a, b)) in misc.iter().zip(other.misc.iter()).enumerate() {
+            if a != b {
+                out.insert(ParamKey::Misc(i));
+            }
+        }
+        out
+    }
+
+    /// 当前 `\tracingcommands`(misc 3) / `\tracingrestores`(misc 4) /
+    /// `\tracingassigns`(misc 5) 是否有任一开启。
+    ///
+    /// 这些 tracing 的赋值/恢复追踪行经 `esc()` 读取 `\escapechar`（隐式读，
+    /// 段内不必出现白名单名字）——`Misc(34)` 变化时 `ChainDelta::capture` 用本
+    /// 方法判定是否必须全局失效（第二十七刀 review P1）；原语名集合只覆盖
+    /// 「段内临时开启后组尾恢复」的净中性情形。
+    pub fn tracing_esc_active(&self) -> bool {
+        self.misc[3] > 0 || self.misc[4] > 0 || self.misc[5] > 0
+    }
+
+    /// 除**已审计白名单参数**外全部相等（白名单参数被 layout 忽略——排版器不读
+    /// 它们，见第二十六刀 grep 证据：layout 非测试代码 `misc[34]`/`misc[64]` 零命中）。
+    /// 这是本刀唯一的"忽略"面，不扩大到 layout 读集合推断。
+    pub fn equal_except_attributed(&self, other: &Params) -> bool {
+        self.changed_keys(other).iter().all(is_attributed_param)
+    }
+
     pub fn get(&self, kind: ParamKind) -> ParamValue {
         match kind {
             ParamKind::ParIndent => ParamValue::Dimen(self.parindent),
@@ -675,5 +940,30 @@ mod tests {
         assert_eq!(p.misc[10], 2);
         assert_eq!(p.misc[12], 1000);
         assert_eq!(p.misc[38], 10);
+    }
+
+    #[test]
+    fn changed_keys_exhaustive_named_and_misc() {
+        let a = Params::default();
+        assert!(a.changed_keys(&a).is_empty());
+        assert!(a.equal_except_attributed(&a));
+
+        let mut b = a;
+        b.misc[34] = 33; // escapechar：白名单内
+        assert_eq!(b.changed_keys(&a), BTreeSet::from([ParamKey::Misc(34)]));
+        assert!(b.equal_except_attributed(&a));
+
+        let mut c = a;
+        c.misc[64] = 456; // pdfrandomseed：白名单内
+        assert_eq!(c.changed_keys(&a), BTreeSet::from([ParamKey::Misc(64)]));
+        assert!(c.equal_except_attributed(&a));
+
+        let mut d = a;
+        d.parindent = 20; // 白名单外具名字段
+        assert_eq!(
+            d.changed_keys(&a),
+            BTreeSet::from([ParamKey::Named(ParamKind::ParIndent)])
+        );
+        assert!(!d.equal_except_attributed(&a));
     }
 }
