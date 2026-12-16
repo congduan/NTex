@@ -36,6 +36,7 @@
 
 **近期进展**（2026-12-16，新在上）：
 
+- **M5 阶段六第二十五刀**：寄存器值状态从全局失效改为槽级归因——`ChainDelta` 增 `reg_changes`（dirty 影子表键并集，单侧缺键算变化），读/写依赖闭包 ∩ 变化寄存器（宏体/别名/`countdef` 绑定/五类原语族，动态 `\csname` 保守）决定重算；非寄存器 `ValueState` 等仍全局失效。布局侧 `InsertRegs::equals_on` 按「已用 insert 类 ∪ 缓存段节点流（含 `\adjust` 递归）」归因，`matches_live` 归因比较后句柄比较其余字段；`Synced` 写回 insert 镜像、`DepsCleared` 保留活镜像（`seed_params_for_injection`/`restore_side_effects` 开关），`adopt_matching_side_handles` 不再采纳 insert_regs。33 段文档寄存器编辑 `reused=1/executed=32` → **`reused=31/executed=2`**；新增 7 锁（含真 latex.fmt 写零基线、写回原值重算、insert 相关类拒绝）+ 反事实（回退整份 ValueState 比较两锁红 executed=32）。门禁：core 630 / layout 425、fuzz quick 7 / deep 7（串行 166.41s）、clippy（排除 GUI）/ fmt / TRIP 177B+750B SHA / 宏包 13/13 全绿；CodeBuddy 只读 review「可继续」（无 P0/P1）。见 [战报](docs/archive/m5-stage6-blade25-register-attribution-2026-12-16.md)。
 - **M5 阶段六第二十四刀**：复用判定热路径的读依赖闭包预计算成六类 `DepFlags` 存段缓存（判定读布尔；中性段精确，非中性段回退按活 eqtb 现算，语义逐段等价），`SideEffects` 判等后采纳快照共享句柄（`BoxFile` Rc / `insert_regs`）恢复 `ptr_eq` 快路。旧闭包遍历 4~5 次/复用段消除：改正文 4.97→4.40ms（-11.5%，7.0–7.7x）、改宏体 16.4→15.99ms、LaTeX 增量 38.1→30.4ms（-20%），复用/执行分布逐项不变。新增守恒锁 1 把 + 反事实（标志恒关 22 锁红、恒动态 82 绿）。门禁：core 629 / layout 419、fuzz quick 7 / deep 7（串行；并行 deep 红系 2GB VM 线程 EAGAIN 环境噪声）、clippy（排除 GUI）/ fmt / TRIP 177B+750B SHA / 宏包 13/13 全绿；CodeBuddy review「可继续」（Codex 额度尽、Claude 配置不可用）。见 [战报](docs/archive/m5-stage6-blade24-deps-flags-2026-12-16.md)。
 - **M5 阶段六第二十三刀**：`\input`/`\include` 在非空 VFS 读指纹逐路径判等后可复用，其余外部 I/O 仍拒绝；对抗探针发现并补齐文件内部宏/写依赖合并。形状 G 转正、独立探针删除，正文编辑断言复用；新增六锁与反事实。外部 VFS 热更新不在 edit 契约，投机黑名单与 100x 目标口径不变。主控接管补全门禁（Codex 额度尽，CodeBuddy 独立 review「可继续」），修 clippy `type_complexity` 一处并加固两锁断言；core 629 / layout 418、fuzz quick 7 / deep 7、clippy（排除 GUI）/ fmt / TRIP 177B+750B SHA / 宏包 13/13 全绿。见 [战报](docs/archive/m5-stage6-blade23-input-vfs-reuse-shape-g-2026-12-15.md)。
 - **M5 阶段六第二十二刀**：解除 `\parshape` 文档级整篇重放闸；E 实测先红，定位并补齐 `halign` 批量行盒贡献录制后恢复复用；三轮独立 Codex review 还补齐 core `\parshape` 组级保存/恢复 + `\global` retaining、builder 恢复时序（先收段后弹栈）与对齐单元静默组栈，终审修正两处测试弱化。词编辑锁 reused=17，靠后参数编辑 reused=14；新增 8 锁（core 1 + layout 7）、更新 1 锁与 E 正文复用断言，反事实亲跑红。核心/终测：core 629 / layout 412、fuzz quick 6 / deep 6 + E 三种子各 300 轮、clippy（排除 GUI 两 crate）/ fmt / TRIP 177B+750B SHA / 宏包 13/13 全绿；终审 review「可继续」（无 P0/P1），数学移位组 `$…\parshape…$` 既有作用域缺口登记 KNOWN-SIMPLIFICATIONS。见 [战报](docs/archive/m5-stage6-blade22-parshape-reuse-2026-12-15.md)。
@@ -444,7 +445,7 @@ Missing number 与 R17 归因表逐条吻合，全部为 TRIP 折磨构造（`\s
 | 主线：LaTeX/expl3 兼容 | ✅ 主墙已越（2026-10-02 口径刷新）；`\documentclass` 最小闭环已通；余长尾见 §0.1/§5 |
 | 输出例程战 | ✅ 刀 1–5 全落（`\outputpenalty`/box255/insert 分配/`\newinsert`/页号链） |
 | 格式预载（G 线） | ✅ G0–G3；剩 G4/G5 |
-| M5 增量计算 | 🟡 阶段一~五完成 + 阶段六刀 1–24（最新：第二十四刀复用判定闭包标志预计算 + 共享句柄采纳（改正文 4.97→4.40ms、LaTeX 增量 38.1→30.4ms）；第二十三刀 `\input`/`\include` VFS 读指纹复用 + 文件内容依赖合并 + fuzz 形状 G；第二十二刀恢复 `\parshape` 文档段复用，补齐对齐行贡献录制；第二十一刀 insert 寄存器快照 / 注入播种 / 已用类时序闸；第二十刀复用注入参数播种 + 「材料之后改页构建参数」时序闸（`\vsize`/`\topskip`/`\maxdepth`/`\holdinginserts`）+ fuzz 形状 F 延迟 `\write` + 混合首段恢复；第十九刀 fuzz 扩 B/C/D/E 四形状 + 修 `\immediate\write` 回滚重复行 / `\parshape` 旧行宽复用两处接缝；第十八刀段内 shipout 可见状态闸 + 增量编辑 fuzz 常驻 CI；第十七刀 marks 族读取按入口指纹复用，42 段探针 0.85x→1.92x；第十六刀尾部读取指纹闸；LaTeX 编辑 8x 级（release 8.1–8.7x；dev 11–12x）；见 §2 M5 阶段六注） |
+| M5 增量计算 | 🟡 阶段一~五完成 + 阶段六刀 1–25（最新：第二十五刀寄存器槽级归因 + insert 镜像按类归因（33 段文档编辑走 `reused=31/executed=2`）；第二十四刀复用判定闭包标志预计算 + 共享句柄采纳（改正文 4.97→4.40ms、LaTeX 增量 38.1→30.4ms）；第二十三刀 `\input`/`\include` VFS 读指纹复用 + 文件内容依赖合并 + fuzz 形状 G；第二十二刀恢复 `\parshape` 文档段复用，补齐对齐行贡献录制；第二十一刀 insert 寄存器快照 / 注入播种 / 已用类时序闸；第二十刀复用注入参数播种 + 「材料之后改页构建参数」时序闸（`\vsize`/`\topskip`/`\maxdepth`/`\holdinginserts`）+ fuzz 形状 F 延迟 `\write` + 混合首段恢复；第十九刀 fuzz 扩 B/C/D/E 四形状 + 修 `\immediate\write` 回滚重复行 / `\parshape` 旧行宽复用两处接缝；第十八刀段内 shipout 可见状态闸 + 增量编辑 fuzz 常驻 CI；第十七刀 marks 族读取按入口指纹复用，42 段探针 0.85x→1.92x；第十六刀尾部读取指纹闸；LaTeX 编辑 8x 级（release 8.1–8.7x；dev 11–12x）；见 §2 M5 阶段六注） |
 | M9 中文 | 🟡 刀 1–6 全落（`\char` 扩位 + `\utfinputmode` + 宿主端端到端 + CJK 断点/断字/标点挤压 + 中文粗斜体）；遗留见 §5 P1 |
 | 宏包生态 | 🟡 `ntex-pkg` 解析/契约/取料①② + `--auto-pkg` 引擎接线；13 包 CI 回归 **13/13**（基线 [docs/pkg-regression-baseline.md](docs/pkg-regression-baseline.md)） |
 | M2 字节码 | 🟡 双轨等价全绿；吞吐 **1.01x**，≥2x 结构性不可达 → 转 M7 `.fmt` v2 |
@@ -1008,6 +1009,21 @@ quick 24 轮与 deep 三种子各 300 轮通过，正文 op 0/1/2 均有复用�
 外部直接修改 VFS 不在 edit 契约内，未进入重放窗口的段不主动重探测；
 投机路径仍不投机 input，不改 100x 目标口径。门禁原始输出见 [战报](docs/archive/m5-stage6-blade23-input-vfs-reuse-shape-g-2026-12-15.md)。
 
+**阶段六第二十五刀（2026-12-16，寄存器槽级归因 + insert 布局镜像按类归因）**：
+寄存器值与其余 `ValueState` 拆分：`ChainDelta.reg_changes` 取 dirty 影子表键并集
+（单侧缺键算变化，缺键 ≠ 零），读/写依赖闭包（宏体/`\let` 别名/`\countdef` 绑定/
+五类原语族；动态 `\csname` 保守）∩ 变化寄存器决定是否重算；非寄存器值状态、输出
+控制态仍全局失效。布局侧 `InsertRegs::equals_on` 只比「已用 insert 类 ∪ 缓存段
+节点流（含 `\adjust` 递归）」，`matches_live` 归因比较后替换句柄比其余字段；
+`Synced` 写回录制 insert 镜像、`DepsCleared` 保留活镜像（避免无关类编辑值被旧快照
+冲掉），`adopt_matching_side_handles` 不再采纳 insert_regs；`note_insert_node` 补
+Adjust 递归登记。33 段文档寄存器编辑 `reused=1/executed=32` → `reused=31/executed=2`；
+新增 7 锁覆盖五类寄存器/间接读/latex.fmt 导入基线写零/后续段写回原值/insert 已用类
+拒绝 + 反事实（回退整份 ValueState 比较两锁红）。门禁：core 630 / layout 425、
+fuzz quick 7 / deep 7、clippy（排除 GUI）/ fmt / TRIP 177B+750B SHA / 宏包 13/13
+全绿；CodeBuddy 只读 review「可继续」。见
+[战报](docs/archive/m5-stage6-blade25-register-attribution-2026-12-16.md)。
+
 **阶段六待办**（= M5 全部剩余项）：
 
 1. ~~检查点捕获增量维护~~ → 首刀已落（InsertRegs CoW，加速比 4.3x/1.1x →
@@ -1027,7 +1043,7 @@ quick 24 轮与 deep 三种子各 300 轮通过，正文 op 0/1/2 均有复用�
    第十七刀已落（入口 marks 指纹判等，合成探针 0.85x→1.92x）；
    `\write` 流内容 → ~~第十九刀 `\immediate\write` 回滚重复行接缝~~（VFS 快照/还原锁死逐字节一致）；~~延迟 `\write` whatsit 重放~~ → 第二十刀形状 F 覆盖（pending token 列表在检查点内，随机编辑逐字节对拍绿）；~~`\parshape` 文档保守整篇重放~~ → 第二十二刀已解除（补齐对齐行贡献录制、正文词编辑恢复段复用）；~~`\input` VFS 注入随机编辑形状~~ → 第二十三刀形状 G 转正，读指纹判等恢复 `\input`/`\include` 段复用（其余外部 I/O 仍保守拒绝，外部 VFS 热更新不在 edit 契约）；
 3. `Expand(source, snapshot)` **纯函数化**收尾；
-4. 寄存器/参数**槽级归因**（消除偏差全局失效）；
+4. 寄存器/参数**槽级归因**（消除偏差全局失效）：寄存器已由第二十五刀落地（dirty 键并集 `reg_changes` ∩ 读/写闭包；insert 布局镜像按「已用类 ∪ contrib 类」归因 + `Synced`/`DepsCleared` 播种还原口径）；参数/catcode/编码表等非寄存器 ValueState 仍全局失效，参数归因仍待做；
 5. ~~**随机编辑模糊测试进 CI**~~ → 第十八刀已落（`tests/incr_fuzz.rs`：quick 24
    轮默认跑 + deep 300 轮 CI `--ignored`；首跑即抓出页号链镜像与 marks 页作用域
    两类接缝并当刀修复）；第十九刀扩到 5 种文档形状（B/C/D/E）；第二十刀加形状 F（延迟

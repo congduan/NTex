@@ -1616,12 +1616,14 @@ impl NodeBuilder {
     /// 材料之后改值的段由 `param_after_material` 与活 insert 类交集闸拒绝复用。页面簿记
     /// （`pending_pages`/`page_shipped`/页号链）必须等注入结束再整体对齐
     /// （[`Self::restore_side_effects`]），提前写会与注入期新点火的页面打架。
-    fn seed_params_for_injection(&mut self, s: &SideEffects) {
+    fn seed_params_for_injection(&mut self, s: &SideEffects, seed_insert_regs: bool) {
         self.params = s.params;
         // `\vsize` 事件面通道优先于镜像，必须与镜像一起对齐（第二十刀 review P1：
         // 前段曾显式设 `\vsize` 后，仅推 `params` 会被事件面旧值遮蔽）。
         self.page_state.page.set_vsize_live(s.vsize_live);
-        self.page_state.insert_regs = s.insert_regs.clone();
+        if seed_insert_regs {
+            self.page_state.insert_regs = s.insert_regs.clone();
+        }
     }
 
     /// 排版副作用字段推进（缓存段复用时）：该段未执行，其排版副作用（盒子寄存器、
@@ -1630,7 +1632,11 @@ impl NodeBuilder {
     /// 后移，这正是增量要的效果）。
     ///
     /// **字段清单与 [`Self::side_effects`] 必须一致，新增字段两处同步。**
-    fn restore_side_effects(&mut self, s: &SideEffects) {
+    ///
+    /// `restore_insert_regs=false`：依赖判定复用（段状态中性、寄存器槽级归因
+    /// 通过）时不回写录制的 insert 镜像，保留活镜像（当前寄存器真值）——否则
+    /// 无关类寄存器被编辑后，后续段会按回写的旧镜像误判上下文相等。
+    fn restore_side_effects(&mut self, s: &SideEffects, restore_insert_regs: bool) {
         self.box_state.pending_box = s.pending_box;
         self.box_state.pending_kind = s.pending_kind;
         self.box_state.pending_shift = s.pending_shift;
@@ -1639,7 +1645,9 @@ impl NodeBuilder {
         self.box_state.leaders_box = s.leaders_box.clone();
         self.params = s.params;
         self.page_state.page.set_vsize_live(s.vsize_live);
-        self.page_state.insert_regs = s.insert_regs.clone();
+        if restore_insert_regs {
+            self.page_state.insert_regs = s.insert_regs.clone();
+        }
         self.penalty_arrays = s.penalty_arrays.clone();
         self.param_stack = s.param_stack.clone();
         self.sfcodes = s.sfcodes;
@@ -1934,9 +1942,20 @@ impl NodeBuilder {
 
     fn note_insert_classes(&mut self, nodes: &[Node]) {
         for node in nodes {
-            if let Node::Ins { class, .. } = node {
-                self.note_insert_class(*class);
+            self.note_insert_node(node);
+        }
+    }
+
+    /// 登记节点（含 `\vadjust` 体展开后进页贡献的 Ins）引用的 insert 类。
+    fn note_insert_node(&mut self, node: &Node) {
+        match node {
+            Node::Ins { class, .. } => self.note_insert_class(*class),
+            Node::Adjust { body } => {
+                for n in &body.children {
+                    self.note_insert_node(n);
+                }
             }
+            _ => {}
         }
     }
 
@@ -1945,9 +1964,7 @@ impl NodeBuilder {
     fn record_main_node(&mut self, node: &Node) {
         if self.lists.len() == 1 {
             // 注入期 record_main=None，仍须登记，供后续段的寄存器写入判断。
-            if let Node::Ins { class, .. } = node {
-                self.note_insert_class(*class);
-            }
+            self.note_insert_node(node);
             if let Some(rec) = &mut self.record_main {
                 rec.push(node.clone());
             }

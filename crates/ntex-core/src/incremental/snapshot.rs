@@ -4,7 +4,8 @@
 //! - [`StateSnapshot`]：段执行前/后的引擎状态——可还原的完整检查点
 //!   （值状态精确比较 + eqtb 槽级比较 + 回滚用真值/控制状态）；
 //! - [`ChainDelta`]：活状态相对旧缓存链的偏差（一次全量扫描，各段判定只查
-//!   偏差集 ∩ 依赖，免每段全状态比较）；
+//!   偏差集 ∩ 依赖，免每段全状态比较）；寄存器按 dirty 影子表键并集做槽级
+//!   归因（`reg_changes`，第二十五刀），其余 ValueState 字段仍整体比较；
 //! - [`SegmentDeps`]：该段**读过**哪些 cs（词法超近似）与**写过**哪些 cs，
 //!   以及缓存时各读依赖的宏槽版本。
 
@@ -14,12 +15,13 @@ use std::sync::Arc;
 use crate::eqtb::EqSlot;
 use crate::expand::{EngineCheckpoint, Expander, ValueState};
 use crate::intern::InternTable;
+use crate::register::{RegKind, RegisterValue};
 
 /// 段边界引擎状态快照（缓存失效判定的基准）。
 ///
 /// **轻量**是硬约束：寄存器文件 32768×5 槽整份克隆 ~3MB，逐段存完整快照不可行，
 /// 故寄存器只带 [`crate::register::Registers::dirty`] 影子表（已写槽的精确值，
-/// 未写槽恒为零值）、其余 `.fmt` 未覆盖字段走指纹（比较）+ 真值（还原）。
+/// 未写槽可能来自导入基线）、其余 `.fmt` 未覆盖字段走指纹（比较）+ 真值（还原）。
 ///
 /// 阶段二起快照**可还原**：`EngineCheckpoint` 额外携带指纹覆盖字段的真实值与
 /// 控制状态，`edit` 借此把引擎整体回滚到段前（不再重建引擎）；比较口径不变
@@ -92,8 +94,10 @@ pub fn snapshot_states_equal(a: &StateSnapshot, b: &StateSnapshot) -> bool {
 /// 偏差为空 = 活状态与参照精确一致（同步态，缓存段免判定）。
 #[derive(Debug, Clone)]
 pub struct ChainDelta {
-    /// 值状态有偏差（寄存器/参数/catcode/编码表/流——不做槽级归因，全局失效）。
+    /// 非寄存器值状态有偏差（参数/catcode/编码表/流，全局失效）。
     pub value_differs: bool,
+    /// dirty 影子表键并集上的变化；单侧缺键保守算变化，不假定基线为零。
+    pub reg_changes: HashSet<(u8, usize)>,
     /// 语义有偏差的 eqtb 槽（含槽规模变化时多出的尾部槽）。
     pub slots: HashSet<u32>,
     /// **输出可见控制态**有偏差（转录模式/追踪抑制/诊断行号/`ended`）。
@@ -112,6 +116,7 @@ impl ChainDelta {
     pub(crate) fn empty() -> Self {
         Self {
             value_differs: false,
+            reg_changes: HashSet::new(),
             slots: HashSet::new(),
             control_differs: false,
         }
@@ -122,7 +127,9 @@ impl ChainDelta {
     /// 槽规模不一致（段间新驻留 cs / 回滚截断）时，超出共同前缀的槽一律视为
     /// 变化——"未驻留"即 `Undefined`，与已有槽不等。
     pub fn capture(e: &Expander, reference: &StateSnapshot) -> Self {
-        let value_differs = e.value_state() != *reference.value();
+        let value = e.value_state();
+        let value_differs = non_register_values_differ(&value, reference.value());
+        let reg_changes = register_changes(&value.registers, &reference.value().registers);
         // 输出可见控制态：只比字段（免整份 `ControlState` 克隆），口径见
         // `Expander::control_output_visible_equal`（与 `snapshot_states_equal`
         // 的 `ControlState::output_visible_equal` 同一字段清单）。
@@ -141,6 +148,7 @@ impl ChainDelta {
         }
         Self {
             value_differs,
+            reg_changes,
             slots,
             control_differs,
         }
@@ -148,7 +156,10 @@ impl ChainDelta {
 
     /// 是否无偏差（值状态一致 + 无变化槽 + 输出可见控制态一致）。
     pub fn is_empty(&self) -> bool {
-        !self.value_differs && self.slots.is_empty() && !self.control_differs
+        !self.value_differs
+            && self.reg_changes.is_empty()
+            && self.slots.is_empty()
+            && !self.control_differs
     }
 }
 
@@ -367,9 +378,185 @@ pub fn reads_touch_slots(
             }
             // `\let\a\b`：读 \a 即读 \b 的当前含义
             Some(EqSlot::Alias(target)) => queue.push(*target),
-            // 寄存器引用/字体/流：值变化走 ValueState（寄存器影子表、字体/流指纹）
+            // 寄存器值另走 reads_touch_register_changes；字体/流走值状态余集。
             _ => {}
         }
     }
     false
+}
+
+/// 穷举字段，新增 ValueState 字段必须显式决定归因口径。
+fn non_register_values_differ(a: &ValueState, b: &ValueState) -> bool {
+    let ValueState {
+        catcodes,
+        catcode_tables,
+        sfcodes,
+        params,
+        lccodes,
+        uccodes,
+        output_toks,
+        mathcodes,
+        delcodes,
+        font_loads,
+        font_names,
+        font_cs_names,
+        math_fonts,
+        fontdimens,
+        protrusions,
+        runtime_digest,
+        registers: _,
+    } = a;
+    catcodes != &b.catcodes
+        || catcode_tables != &b.catcode_tables
+        || sfcodes != &b.sfcodes
+        || params != &b.params
+        || lccodes != &b.lccodes
+        || uccodes != &b.uccodes
+        || output_toks != &b.output_toks
+        || mathcodes != &b.mathcodes
+        || delcodes != &b.delcodes
+        || font_loads != &b.font_loads
+        || font_names != &b.font_names
+        || font_cs_names != &b.font_cs_names
+        || math_fonts != &b.math_fonts
+        || fontdimens != &b.fontdimens
+        || protrusions != &b.protrusions
+        || runtime_digest != &b.runtime_digest
+}
+
+/// 缺键不代表零：import 的非零基线并不进入 dirty。
+fn register_changes(
+    a: &BTreeMap<(u8, usize), RegisterValue>,
+    b: &BTreeMap<(u8, usize), RegisterValue>,
+) -> HashSet<(u8, usize)> {
+    a.keys()
+        .chain(b.keys())
+        .filter(|key| a.get(key) != b.get(key))
+        .copied()
+        .collect()
+}
+
+fn register_slot_touched(slot: &EqSlot, changes: &HashSet<(u8, usize)>) -> bool {
+    use crate::eqtb::Primitive;
+    let kind = match slot {
+        EqSlot::Register(kind, idx) => return changes.contains(&(*kind as u8, *idx)),
+        EqSlot::Primitive(p) => match p {
+            Primitive::Count => RegKind::Count,
+            Primitive::Dimen => RegKind::Dimen,
+            Primitive::Skip => RegKind::Skip,
+            Primitive::Muskip => RegKind::Muskip,
+            Primitive::Toks => RegKind::Toks,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    changes.iter().any(|(k, _)| *k == kind as u8)
+}
+
+/// 读依赖闭包上的寄存器槽/原语族归因；动态名字保守拒绝。
+pub fn reads_touch_register_changes(
+    intern: &InternTable,
+    eqtb: &[EqSlot],
+    deps: &SegmentDeps,
+    changes: &HashSet<(u8, usize)>,
+) -> bool {
+    if changes.is_empty() {
+        return false;
+    }
+    if deps.dynamic_cs {
+        return true;
+    }
+    let csname_csid = intern.lookup("csname");
+    let mut visited = HashSet::new();
+    let mut queue: Vec<u32> = deps
+        .read_cs
+        .iter()
+        .filter_map(|n| intern.lookup(n))
+        .collect();
+    while let Some(csid) = queue.pop() {
+        if !visited.insert(csid) {
+            continue;
+        }
+        if Some(csid) == csname_csid {
+            return true;
+        }
+        if let Some(slot) = eqtb.get(csid as usize) {
+            if register_slot_touched(slot, changes) {
+                return true;
+            }
+            match slot {
+                EqSlot::Macro(v) => queue.extend(v.value.body.iter().filter_map(|t| t.csid())),
+                EqSlot::Alias(target) => queue.push(*target),
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// 写目标的寄存器槽/原语族归因（读侧同款保守别名闭包）。
+pub fn writes_touch_register_changes(
+    intern: &InternTable,
+    eqtb: &[EqSlot],
+    names: &BTreeSet<String>,
+    changes: &HashSet<(u8, usize)>,
+) -> bool {
+    if changes.is_empty() {
+        return false;
+    }
+    let deps = SegmentDeps {
+        read_cs: names.clone(),
+        ..SegmentDeps::default()
+    };
+    reads_touch_register_changes(intern, eqtb, &deps, changes)
+}
+
+#[cfg(test)]
+mod register_attribution_tests {
+    use super::*;
+    use crate::macrodef::TokenArray;
+    use crate::register::Glue;
+
+    #[test]
+    fn dirty_key_union_preserves_imported_baseline_uncertainty() {
+        let empty = BTreeMap::new();
+        assert!(register_changes(&empty, &empty).is_empty());
+        for (kind, value, different) in [
+            (RegKind::Count, RegisterValue::Int(0), RegisterValue::Int(1)),
+            (
+                RegKind::Dimen,
+                RegisterValue::Int(0),
+                RegisterValue::Int(65536),
+            ),
+            (
+                RegKind::Skip,
+                RegisterValue::Glue(Glue::ZERO),
+                RegisterValue::Glue(Glue {
+                    width: 1,
+                    ..Glue::ZERO
+                }),
+            ),
+            (
+                RegKind::Muskip,
+                RegisterValue::Glue(Glue::ZERO),
+                RegisterValue::Glue(Glue {
+                    width: 2,
+                    ..Glue::ZERO
+                }),
+            ),
+            (
+                RegKind::Toks,
+                RegisterValue::Toks(TokenArray::default()),
+                RegisterValue::Toks(vec![crate::token::Token::end_group()].into()),
+            ),
+        ] {
+            let key = (kind as u8, 10);
+            let a = BTreeMap::from([(key, value)]);
+            let b = BTreeMap::from([(key, different)]);
+            assert_eq!(register_changes(&a, &empty), HashSet::from([key]));
+            assert_eq!(register_changes(&empty, &a), HashSet::from([key]));
+            assert!(register_changes(&a, &a).is_empty());
+            assert_eq!(register_changes(&a, &b), HashSet::from([key]));
+        }
+    }
 }

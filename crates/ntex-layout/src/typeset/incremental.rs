@@ -42,11 +42,12 @@
 //   段前快照**取偏差（[`ChainDelta::capture`]，一次全量扫描）——
 //   1. 偏差为空 → **同步态**：执行必然复现同一输出，缓存复用且活状态推进到
 //      旧 post（阶段三口径不变）；
-//   2. 偏差非空 → 四闸（同 expand 层 `cache_reject_reason_inner`）：值状态偏差
-//      （寄存器/参数/catcode，未槽级归因）全局失效；`\csname` 保守失效；读依赖
-//      闭包触及变化槽（该段引用的宏被改）重排；写集触及变化槽重排（跳过会让
-//      本应重写的值停留在被改值）；段非状态中性重排（偏差下不能还原旧 post——
-//      会把偏差槽新值冲掉，只有"执行本不改状态"才可跳过）；
+//   2. 偏差非空 → 闸（同 expand 层 `cache_reject_reason_inner`）：非寄存器值状态偏差
+//      （参数/catcode/编码表/流，未槽级归因）全局失效；寄存器按 dirty 影子表键并集
+//      槽级归因（读依赖闭包/写集触及变化寄存器即重排，第二十五刀）；`\csname`
+//      保守失效；读依赖闭包触及变化槽（该段引用的宏被改）重排；写集触及变化槽重排
+//      （跳过会让本应重写的值停留在被改值）；段非状态中性重排（偏差下不能还原旧
+//      post——会把偏差槽新值冲掉，只有"执行本不改状态"才可跳过）；
 //   3. **排版半边闸**：活 `NodeBuilder` 副作用字段 ≠ 段前边界（当前字体/参数/
 //      marks/盒子寄存器/断字表…）→ 重排——缓存节点流按旧排版上下文烘焙，上下文
 //      漂移则注入结果不可信。全过 → 缓存节点流复用，expand 状态**原地不动**
@@ -105,7 +106,8 @@
 // （[`NodeBuilder`] / [`Fonts`] / [`Mode`] / [`TfmLoader`]）。
 use ntex_core::incremental::segmentize;
 use ntex_core::incremental::snapshot::{
-    lex_deps, reads_touch_slots, snapshot_states_equal, writes_touch_slots, ChainDelta,
+    lex_deps, reads_touch_register_changes, reads_touch_slots, snapshot_states_equal,
+    writes_touch_register_changes, writes_touch_slots, ChainDelta,
     SegmentDeps, StateSnapshot,
 };
 
@@ -668,11 +670,24 @@ impl SideEffects {
     /// 回滚/重放段重建出内容相同但 `Rc` 代际不同的寄存器文件时，`BoxFile`
     /// 退回逐槽深度比较整棵盒子树（实测 ~370µs/次，LaTeX 基准 21 段判定共
     /// 12.8ms）；采纳后后续段判定回到 `ptr_eq` 快路。
-    fn matches_live(&self, b: &mut NodeBuilder) -> bool {
+    fn matches_live(
+        &self,
+        b: &mut NodeBuilder,
+        insert_classes: &std::collections::HashSet<usize>,
+    ) -> bool {
         if !b.groups.is_empty() || !b.math_state.math.is_empty() {
             return false;
         }
-        if b.side_effects() != *self {
+        let mut live = b.side_effects();
+        // insert 三联寄存器按「已用类 ∪ 待注入节点类」归因：页构建器只在处理
+        // 该类的 Ins 节点时读对应下标；其余下标的值变化不影响本段布局输出。
+        if !live.insert_regs.equals_on(&self.insert_regs, insert_classes) {
+            return false;
+        }
+        // 已按相关类核验；比较其余字段时把 insert_regs 换成同一句柄跳过大向量
+        // 逐槽比较（内容可能在不相关类上不同，故不能直接采纳快照句柄）。
+        live.insert_regs = self.insert_regs.clone();
+        if live != *self {
             return false;
         }
         adopt_matching_side_handles(b, self);
@@ -680,13 +695,37 @@ impl SideEffects {
     }
 }
 
+/// 复用判定的 insert 归因类集合：活 builder 已用类 ∪ 缓存段节点流（含
+/// `\vadjust` 体展开后进页贡献的 Ins 节点）引用的类。
+fn insert_classes_for_reuse(
+    used: &std::collections::HashSet<usize>,
+    contrib: &[Node],
+) -> std::collections::HashSet<usize> {
+    fn scan(nodes: &[Node], out: &mut std::collections::HashSet<usize>) {
+        for node in nodes {
+            match node {
+                Node::Ins { class, .. } => {
+                    out.insert(*class);
+                }
+                Node::Adjust { body } => scan(&body.children, out),
+                _ => {}
+            }
+        }
+    }
+    let mut classes: std::collections::HashSet<usize> = used.iter().copied().collect();
+    scan(contrib, &mut classes);
+    classes
+}
+
 /// 已证实 `SideEffects` 内容相等后，采纳快照持有的共享句柄（见
 /// [`SideEffects::matches_live`]）。
+///
+/// `insert_regs` 不采纳：归因比较只核验相关 insert 类，无关类上的值可能与
+/// 快照不同，整份采纳会回写旧值（第二十五刀：活镜像必须保留当前寄存器真值）。
 fn adopt_matching_side_handles(b: &mut NodeBuilder, s: &SideEffects) {
     if !std::rc::Rc::ptr_eq(&b.box_state.boxes, &s.boxes.0) {
         b.box_state.boxes = std::rc::Rc::clone(&s.boxes.0);
     }
-    b.page_state.insert_regs = s.insert_regs.clone();
 }
 
 /// 段边界排版检查点：NodeBuilder 整体克隆 + 已 shipout 页数（回滚点用）。
@@ -1489,8 +1528,8 @@ impl IncrementalTypesetter {
                 if let (Some(d), Some(c)) = (delta.as_ref(), self.cache[j].as_ref()) {
                     let recheck = ChainDelta::capture(&self.expander, &c.record_exp);
                     assert_eq!(
-                        (d.value_differs, d.control_differs, &d.slots),
-                        (recheck.value_differs, recheck.control_differs, &recheck.slots),
+                        (d.value_differs, d.control_differs, &d.slots, &d.reg_changes),
+                        (recheck.value_differs, recheck.control_differs, &recheck.slots, &recheck.reg_changes),
                         "链偏差参照漂移：段 {j} 携带偏差与 record_exp 实差不等"
                     );
                 }
@@ -1607,7 +1646,9 @@ impl IncrementalTypesetter {
                 // 结束整体对齐（见下 `restore_side_effects`）。
                 if let Some(side) = post_side {
                     if verdict != ReuseVerdict::OutputSynced {
-                        b.seed_params_for_injection(side);
+                        // 依赖判定复用（DepsCleared）段状态中性 ⇒ 段内未写寄存器，
+                        // insert 镜像保持活值（编辑过的无关类不能回写旧快照）。
+                        b.seed_params_for_injection(side, verdict == ReuseVerdict::Synced);
                     }
                 }
                 let total = contrib.len();
@@ -1636,7 +1677,7 @@ impl IncrementalTypesetter {
                         .and_then(|b| b.as_ref())
                         .ok_or_else(|| Error::invalid_input("无段后排版边界检查点"))?
                         .side;
-                    b.restore_side_effects(side);
+                    b.restore_side_effects(side, verdict == ReuseVerdict::Synced);
                     if let Some(marks) = live_marks {
                         marks.restore_into(b);
                     }
@@ -1768,6 +1809,7 @@ impl IncrementalTypesetter {
                 // 控制态一致）。
                 delta = Some(ChainDelta {
                     value_differs: false,
+                    reg_changes: Default::default(),
                     slots: std::collections::HashSet::new(),
                     control_differs: false,
                 });
@@ -1872,9 +1914,9 @@ impl IncrementalTypesetter {
     ///    `bounds[j]` 已刷新成当前文档的新状态（改 `\hsize` 等参数的编辑会漏检），
     ///    录制状态才是该缓存成立的准绳。偏差为空 → 同步态
     ///    （[`ReuseVerdict::Synced`]，执行必然复现同一输出）；
-    /// 3. 偏差非空 → **依赖四闸**（expand 层 `cache_reject_reason_inner` 同款）：
-    ///    值状态偏差（寄存器/参数/catcode/编码表/流，未做槽级归因）全局失效；
-    ///    输出可见控制态偏差（转录模式/追踪抑制/诊断行号/`ended`）全局失效；
+    /// 3. 偏差非空 → **依赖闸**（expand 层 `cache_reject_reason_inner` 同款）：
+    ///    非寄存器值状态偏差（参数/catcode/编码表/流）全局失效；寄存器槽级归因
+    ///    （变化寄存器 ∩ 读闭包/写集即重排）；输出可见控制态偏差（转录模式/追踪抑制/诊断行号/`ended`）全局失效；
     ///    段含 `\csname`（动态 cs 名）保守失效；读依赖闭包触及变化槽（该段引用
     ///    的宏被改动）失效；写集触及变化槽失效（跳过会让本应重写的值停留在被改
     ///    值）；段非状态中性失效（偏差下跳过执行不还原旧 post，只有"执行也不改
@@ -1952,7 +1994,13 @@ impl IncrementalTypesetter {
             return Ok(ReuseVerdict::Synced);
         }
         if delta.value_differs {
-            return Err("值状态变化（寄存器/参数/catcode/编码表/流，未做槽级归因）");
+            return Err("值状态变化（非寄存器类别：参数/catcode/编码表/流）");
+        }
+        if reads_touch_register_changes(self.expander.intern(), self.expander.eqtb().slots(), &cache.deps, &delta.reg_changes) {
+            return Err("读依赖闭包触及变化寄存器（该段引用的寄存器被改动）");
+        }
+        if writes_touch_register_changes(self.expander.intern(), self.expander.eqtb().slots(), &cache.deps.write_cs, &delta.reg_changes) {
+            return Err("写集触及变化寄存器（跳过会让本应重写的值停留在被改值）");
         }
         // 输出可见控制态偏差（转录模式/追踪抑制/诊断行号/`ended`）：缓存转录
         // 按旧控制态录制（expand 层 `cache_reject_reason_inner` 同款闸），复用
@@ -1985,7 +2033,10 @@ impl IncrementalTypesetter {
                 Some(p) => p,
                 None => return Err("无录制时段前排版上下文（投机采纳段，保守执行）"),
             };
-            if !pre.matches_live(sink_builder(&mut self.expander)) {
+            let b = sink_builder(&mut self.expander);
+            let insert_classes =
+                insert_classes_for_reuse(&b.page_state.used_insert_classes, &cache.contrib);
+            if !pre.matches_live(b, &insert_classes) {
                 return Err("排版上下文偏离录制时段前状态（字体/参数/marks/盒子/页号链/断字表）");
             }
         }
@@ -2196,10 +2247,18 @@ impl IncrementalTypesetter {
         }
         if !delta.is_empty() {
             if delta.value_differs {
-                return Err("值状态变化（寄存器/参数/catcode/编码表/流，未做槽级归因）");
+                return Err("值状态变化（非寄存器类别：参数/catcode/编码表/流）");
             }
             if delta.control_differs {
                 return Err("输出可见控制态变化（\\tracingcommands 等转录模式，未做段级归因）");
+            }
+            if let Some(cache) = self.cache[j].as_ref() {
+                if reads_touch_register_changes(self.expander.intern(), self.expander.eqtb().slots(), &cache.deps, &delta.reg_changes) {
+                    return Err("读依赖闭包触及变化寄存器（该段引用的寄存器被改动）");
+                }
+                if writes_touch_register_changes(self.expander.intern(), self.expander.eqtb().slots(), &cache.deps.write_cs, &delta.reg_changes) {
+                    return Err("写集触及变化寄存器（跳过会让本应重写的值停留在被改值）");
+                }
             }
             let (dynamic_cs, read_touch, write_touch) = {
                 let c = self.cache[j].as_ref().expect("调用方已判 Some");
@@ -2236,11 +2295,15 @@ impl IncrementalTypesetter {
         // 指出的空洞——`\topmark` 类装配状态读取可以「宏槽/寄存器全不变、本段双
         // 中性」却因断页变化而输出不同）。
         {
-            let pre = match self.cache[j].as_ref().and_then(|c| c.side_pre.as_ref()) {
+            let cache = self.cache[j].as_ref().expect("已判可复用");
+            let pre = match cache.side_pre.as_ref() {
                 Some(p) => p,
                 None => return Err("无录制时段前排版上下文（投机采纳段，保守执行）"),
             };
-            if !pre.matches_live(sink_builder(&mut self.expander)) {
+            let b = sink_builder(&mut self.expander);
+            let insert_classes =
+                insert_classes_for_reuse(&b.page_state.used_insert_classes, &cache.contrib);
+            if !pre.matches_live(b, &insert_classes) {
                 return Err("排版上下文偏离录制时段前状态（字体/参数/marks/盒子/页号链/断字表）");
             }
         }

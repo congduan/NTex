@@ -18,7 +18,7 @@ single-threaded C interpreter of the 1970s (Web2C) is rewritten into a modern ty
 
 ## Development progress
 
-> Snapshot date 2026-12-15. The **single source of truth for progress is [plan.md](plan.md)**; this table
+> Snapshot date 2026-12-16. The **single source of truth for progress is [plan.md](plan.md)**; this table
 > is only a quick overview, and the bars are rough estimates meant to convey order of magnitude.
 
 **Milestones**:
@@ -30,7 +30,7 @@ single-threaded C interpreter of the 1970s (Web2C) is rewritten into a modern ty
 | M2 Bytecode compiler | `███████░░░` | Dual-track equivalence fully green (100 cases); throughput 1.01x — ≥2x is structurally unreachable → moved to M7 |
 | M3 Typesetting core | `██████████` | Done: nodes / boxes / glue / Knuth-Plass / TFM / page breaking / DVI, byte-identical to real TeX |
 | M4 Math + e-TeX | `████████░░` | Features complete (math state machine / e-TeX / hyphenation); ETRIP wrap-up ongoing |
-| M5 Incremental computation | `█████████░` | Phase 1–5 done; phase 6 in progress (21 blades): real LaTeX `\output` document edit **11.96x**, checkpoint capture 6.3µs (3000 mathcodes), tail-read segments now reusable (0.88x → 2.11x); incremental-edit fuzz covers 6 document shapes. Remaining items in [plan.md](plan.md) §2 |
+| M5 Incremental computation | `█████████░` | Phase 1–5 done; phase 6 in progress (25 blades): real LaTeX `\output` document edit **11.96x**, checkpoint capture 6.3µs (3000 mathcodes), register slot-level attribution landed (33-segment edit `executed 32 → 2`), tail-read segments reusable (0.88x → 2.11x); incremental-edit fuzz covers 6 document shapes. Remaining items in [plan.md](plan.md) §2 |
 | M6 Parallelism | `██░░░░░░░░` | Speculation primitives + window scheduler landed (M6-1/M6-2, opt-in `NTEX_THREADS>1`); true parallelism pending `Send`-ification |
 | M7 `.fmt` v2 | `░░░░░░░░░░` | Not started (the v1 in-memory snapshot is already usable) |
 | M8 Rendering / output | `████████░░` | Usable: ntex-pdf + software rasterizer / vello GPU + studio / wasm / tauri workbench |

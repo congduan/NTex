@@ -40,7 +40,7 @@
 //! ## 有偏差时：缓存段 j 可跳过执行的判定（按序判定，任一不满足即重算）
 //!
 //! 1. 段边界干净（[`Expander::boundary_is_clean`]）；
-//! 2. **值状态分支**：值状态无偏差（寄存器/参数/catcode/编码表/流不做槽级
+//! 2. **值状态分支**：值状态无偏差（参数/catcode/编码表/流不做槽级
 //!    归因，有偏差即全局失效）；
 //! 3. **依赖分支**："读依赖闭包 ∩ 偏差槽 = ∅"（输出不变）、"写集 ∩ 偏差槽 =
 //!    ∅"（本应重写的值没有停留在被改值）、"j 状态中性"（跳过执行不改状态——
@@ -56,7 +56,7 @@
 //!   这一次扫描——那是仅剩的 O(全状态) 开销。
 //! - **副作用边界**：`\write`/`\openout`/读流位置随段重算重复提交（RFC-3 把
 //!   副作用移到 shipout 后才能干净重算）。
-//! - **槽级归因**：寄存器/参数/catcode/编码表变化仍按"全局失效"处理
+//! - **槽级归因**：参数/catcode/编码表变化仍按"全局失效"处理
 //!   （[`ValueState`] 整体比较），未归因到槽。
 //! - **文本级切段**：跨段构造（未闭合 `\if`/`{`/`$`）的语义本就不可切段，
 //!   需引擎级 checkpoint（在线切段）取代。
@@ -71,8 +71,9 @@ use crate::token::{Token, TokenKind};
 
 use super::segment::segmentize;
 use super::snapshot::{
-    lex_deps, reads_touch_slots, snapshot_states_equal, state_matches, writes_touch_slots,
-    ChainDelta, SegmentDeps, StateSnapshot,
+    lex_deps, reads_touch_register_changes, reads_touch_slots, snapshot_states_equal,
+    state_matches, writes_touch_register_changes, writes_touch_slots, ChainDelta, SegmentDeps,
+    StateSnapshot,
 };
 
 /// 缓存的段：输出 + 失效判定所需信息。
@@ -521,9 +522,25 @@ impl SegmentEngine {
         if !self.expander.boundary_is_clean() {
             return Some("段边界不干净（跨段构造：未闭合组/条件/数学/参数扫描）");
         }
-        // 值状态偏差（寄存器/参数/catcode/编码表/流）：不做槽级归因，全局失效
+        // 非寄存器值状态偏差：保守全局失效
         if delta.value_differs {
-            return Some("值状态变化（寄存器/参数/catcode/编码表/流，未做槽级归因）");
+            return Some("值状态变化（非寄存器类别：参数/catcode/编码表/流）");
+        }
+        if reads_touch_register_changes(
+            self.expander.intern(),
+            self.expander.eqtb().slots(),
+            &cached.deps,
+            &delta.reg_changes,
+        ) {
+            return Some("读依赖闭包触及变化寄存器（该段引用的寄存器被改动）");
+        }
+        if writes_touch_register_changes(
+            self.expander.intern(),
+            self.expander.eqtb().slots(),
+            &cached.deps.write_cs,
+            &delta.reg_changes,
+        ) {
+            return Some("写集触及变化寄存器（跳过会让本应重写的值停留在被改值）");
         }
         // 输出可见控制态偏差（转录模式/追踪抑制/诊断行号/`ended`）：缓存转录
         // 按旧控制态录制，复用即转录漂移；同样不做段级归因，全局失效

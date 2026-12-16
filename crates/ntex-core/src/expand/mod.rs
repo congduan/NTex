@@ -2234,8 +2234,8 @@ pub struct ValueState {
     pub mathcodes: SharedCodes,
     /// `\delcode` 覆盖表（同上）。
     pub delcodes: SharedCodes,
-    /// 已写入寄存器槽的影子表（`Registers::dirty`；未写槽恒为零值 →
-    /// 只比较此表即**精确**等于整份寄存器文件，且与引擎实例无关、可跨重建比较）。
+    /// 已写入寄存器槽的影子表（`Registers::dirty`；未写槽可能来自导入基线；
+    /// 同一基线内比较，单侧缺键保守算变化，不把缺键当零）。
     pub registers: BTreeMap<(u8, usize), RegisterValue>,
     /// 字体加载记录、字体外部名与控制序列名。
     pub font_loads: Vec<Option<FontLoad>>,

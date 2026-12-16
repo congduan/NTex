@@ -12,9 +12,10 @@
 //! - **链偏差全量扫描**：每次执行段后重算一次"活状态 vs 旧缓存链"的偏差
 //!   （值指纹 + eqtb 全槽比较）。要做偏差集的增量维护（赋值入口挂记录或
 //!   COW 影子表）才能免掉这次扫描。
-//! - **值状态槽级归因**：寄存器/参数/catcode/编码表变化仍按"全局失效"处理
-//!   （[`expand::ValueState`] 整体比较）；`\csname` 动态构造的 cs 名按"读任意
-//!   槽"保守失效。均未归因到槽。
+//! - **值状态槽级归因**：寄存器已做槽级归因（第二十五刀：dirty 影子表键并集
+//!   `reg_changes` 与读依赖闭包/写集求交）；参数/catcode/编码表变化仍按"全局失效"
+//!   处理（[`expand::ValueState`] 其余字段整体比较）；`\csname` 动态构造的 cs 名按
+//!   "读任意槽"保守失效。
 //! - **副作用边界**：`\write`/`\openout`/`\openin` 读位置等副作用随段重算重复
 //!   提交（RFC-3 把副作用移到 shipout 后才能干净重算）。
 //! - **文本级切段**：[`segment::segmentize`] 按空行 / 行首 `\par`（深度 0）切分，
@@ -31,7 +32,8 @@ pub mod snapshot;
 pub use engine::{render_tokens, SegmentEngine, SegmentResult, SegmentStats};
 pub use segment::segmentize;
 pub use snapshot::{
-    lex_deps, reads_touch_slots, snapshot_states_equal, writes_touch_slots, ChainDelta, SegmentDeps,
+    lex_deps, reads_touch_register_changes, reads_touch_slots, snapshot_states_equal,
+    writes_touch_register_changes, writes_touch_slots, ChainDelta, SegmentDeps,
 };
 
 #[cfg(test)]

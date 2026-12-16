@@ -1040,7 +1040,7 @@ mod incremental_tests {
         paint_a(&mut b);
         let se = b.side_effects();
         paint_b(&mut b);
-        b.restore_side_effects(&se);
+        b.restore_side_effects(&se, true);
 
         // 盒封装待定
         assert_eq!(b.box_state.pending_box, Some(super::PendingBox::VTop));
@@ -2424,7 +2424,7 @@ mod incremental_tests {
     /// 段是背靠背执行的——执行段 j 的 post 即执行段 j+1 的 pre（同一条活状态
     /// 线），第五刀让 j+1 的 `record_exp` 直接 `Rc::clone` j 的 `record_post`，
     /// 免掉每段一次整份 checkpoint 捕获。这里用「改 `\hsize`」制造值状态偏差
-    /// （未做槽级归因 → 全局失效），其后**每段都重算**，是共享窗口的完整样本；
+    /// （参数未做槽级归因 → 全局失效），其后**每段都重算**，是共享窗口的完整样本；
     /// 改回「每次新捕获」时 `ptr_eq` 必红（自证见提交说明）。
     ///
     /// 语义锁只锁「同一份快照」这一事实（`ptr_eq`），不锁字段名之外的实现细节；
@@ -4117,5 +4117,249 @@ mod incremental_tests {
         assert_eq!(got.fonts, want.fonts);
     }
 
-}
 
+    const REGISTER_READ_REJECT: &str = "读依赖闭包触及变化寄存器（该段引用的寄存器被改动）";
+
+    /// 寄存器编辑只重算写段与相关读段；30 个中性段必须复用。
+    #[test]
+    fn register_edit_reuses_neutral_body() {
+        check_register_edit("", "\\count10=3", "\\count10=4", "\\the\\count10");
+    }
+
+    /// 第二十五刀归因锁：五类寄存器槽任一被编辑都只重算写段 + 相关读段。
+    #[test]
+    fn register_edit_reuses_neutral_body_all_kinds() {
+        for (old, new, read) in [
+            ("\\dimen10=3pt", "\\dimen10=4pt", "\\the\\dimen10"),
+            ("\\skip10=3pt", "\\skip10=4pt", "\\the\\skip10"),
+            ("\\muskip10=3mu", "\\muskip10=4mu", "\\the\\muskip10"),
+            ("\\toks10={ab}", "\\toks10={cd}", "\\the\\toks10"),
+        ] {
+            check_register_edit("", old, new, read);
+        }
+    }
+
+    /// 第二十五刀归因锁：间接读路径（宏体、`\countdef` 绑定 cs、`\let` 别名）
+    /// 必须同样命中寄存器读依赖闭包并重算。
+    #[test]
+    fn register_read_via_macro_binding_and_alias_reruns() {
+        check_register_edit(
+            "\\def\\rd{\\the\\count10}\n",
+            "\\count10=3",
+            "\\count10=4",
+            "\\rd",
+        );
+        check_register_edit(
+            "\\countdef\\myc=10\n",
+            "\\count10=3",
+            "\\count10=4",
+            "\\the\\myc",
+        );
+        check_register_edit(
+            "\\countdef\\myc=10\\let\\alias=\\myc\n",
+            "\\count10=3",
+            "\\count10=4",
+            "\\the\\alias",
+        );
+    }
+
+    /// 第二十五刀归因锁（真 latex.fmt 基线）：`\count10` 是导入的非零分配器值
+    /// （285），dirty 影子表初始无该键。把中性段改成写 `\count10=0` 后活 dirty
+    /// 出现键零值而参照缺键——单侧缺键必须算变化（缺键 ≠ 零），随后读段必须
+    /// 重算并输出新值，不能复用旧缓存。
+    #[test]
+    fn latex_fmt_register_write_zero_against_imported_baseline_is_change() {
+        let Some((root, state)) = latex_assets() else {
+            return;
+        };
+        let mut src = String::from(
+            "\\documentclass{article}\n\\begin{document}\nInitial: \\the\\count10.\n\n",
+        );
+        src.push_str("\\relax\n\n");
+        for i in 0..12 {
+            src.push_str(&format!(
+                "Paragraph {i} carries enough ordinary body text to exercise layout.\n\n"
+            ));
+        }
+        src.push_str("Tail: \\the\\count10.\n\n\\end{document}\n");
+        let mut inc = latex_inc(&root, state.clone());
+        let base = inc.compile(&src).expect("LaTeX 基线编译");
+        let segs = inc.segments().to_vec();
+        let k = segs
+            .iter()
+            .position(|s| s.contains("\\relax"))
+            .expect("可编辑中性段");
+        let tail = segs
+            .iter()
+            .position(|s| s.contains("Tail:"))
+            .expect("读寄存器段");
+        assert!(k < tail);
+        let new_text = segs[k].replace("\\relax", "\\count10=0");
+        let edited = replace_segment(&src, &segs, k, &new_text);
+        let got = inc.edit(k, &new_text).expect("LaTeX 增量编辑");
+        println!(
+            "latex fmt write-zero: segments={} reused={} executed={}",
+            segs.len(),
+            inc.stats().reused,
+            inc.stats().executed
+        );
+        assert_eq!(
+            inc.last_rejects()[tail],
+            Some(REGISTER_READ_REJECT),
+            "{:?}",
+            inc.last_rejects()
+        );
+        for j in 2..tail {
+            assert_eq!(
+                inc.last_rejects()[j],
+                None,
+                "中性正文段 {j} 应复用：{:?}",
+                inc.last_rejects()
+            );
+        }
+        assert!(inc.stats().reused >= 10, "{:?}", inc.stats());
+        let mut fresh = latex_inc(&root, state);
+        let want = fresh.compile(&edited).expect("参考全量编译");
+        assert_ne!(
+            base.pages, want.pages,
+            "探针对 \\count10 值须敏感（否则锁无区分度）"
+        );
+        assert_eq!(got.pages, want.pages);
+        assert_eq!(got.page_counts, want.page_counts);
+        assert_eq!(got.fonts, want.fonts);
+    }
+
+    fn check_register_edit(preamble: &str, old: &str, new: &str, read: &str) {
+        ensure_tfm_dir();
+        let mut doc = format!("\\hsize300pt\\vsize320pt\\parindent0pt\n{}{}Initial read: {}.\n\n{}\n\n", font_preamble(), preamble, read, old);
+        for i in 0..30 {
+            doc.push_str(&format!("Plain body paragraph {i} with enough words to wrap a line in the measure.\n\n"));
+        }
+        doc.push_str(&format!("Tail reads register: {read} done.\n\n"));
+        let (mut it, _) = pipeline_compile(&doc);
+        let segs = it.segments().to_vec();
+        let k = segs.iter().position(|s| s.contains(old)).expect("write segment");
+        let tail = segs.iter().position(|s| s.contains("Tail reads")).unwrap();
+        let new_text = segs[k].replace(old, new);
+        let got = it.edit(k, &new_text).expect("register edit");
+        println!("register attribution {old}: segments={} reused={} executed={}", segs.len(), it.stats().reused, it.stats().executed);
+        assert_eq!(it.stats().executed, 2, "{:?}", it.last_rejects());
+        assert_eq!(it.stats().reused, 31);
+        for j in k+1..tail {
+            assert_eq!(it.last_rejects()[j], None, "neutral segment {j}");
+        }
+        assert_eq!(it.last_rejects()[tail], Some(REGISTER_READ_REJECT));
+        let edited = replace_segment(&doc, &segs, k, &new_text);
+        let mut fresh = IncrementalTypesetter::with_tfm_paginated();
+        let want = fresh.compile(&edited).unwrap();
+        assert_eq!(got.pages, want.pages);
+        assert_eq!(got.page_counts, want.page_counts);
+        assert_eq!(got.fonts, want.fonts);
+    }
+
+    /// 第二十五刀归因锁：编辑后段内**重写同一寄存器**的段必须重新执行——
+    /// 跳过会让应被重写的值停留在编辑值（`\count10=3` 原值在 4 之后必须把
+    /// 状态压回 3，尾部读段才与全量一致）。
+    #[test]
+    fn register_edit_reruns_later_segment_that_rewrites_register() {
+        ensure_tfm_dir();
+        let mut doc = format!(
+            "\\hsize300pt\\vsize320pt\\parindent0pt\n{}Initial read: \\the\\count10.\n\n\\count10=3\n\n\\count10=3\n\n",
+            font_preamble()
+        );
+        for i in 0..30 {
+            doc.push_str(&format!(
+                "Plain body paragraph {i} with enough words to wrap a line in the measure.\n\n"
+            ));
+        }
+        doc.push_str("Tail reads register: \\the\\count10 done.\n\n");
+        let (mut it, _) = pipeline_compile(&doc);
+        let segs = it.segments().to_vec();
+        let k = segs
+            .iter()
+            .position(|s| s.contains("\\count10=3"))
+            .expect("write segment");
+        let reset = k + 1;
+        assert!(segs[reset].contains("\\count10=3"), "{:?}", segs[reset]);
+        let tail = segs
+            .iter()
+            .position(|s| s.contains("Tail reads"))
+            .expect("tail read segment");
+        let new_text = segs[k].replace("\\count10=3", "\\count10=4");
+        let got = it.edit(k, &new_text).expect("register edit");
+        assert_eq!(
+            it.last_rejects()[reset],
+            Some(REGISTER_READ_REJECT),
+            "{:?}",
+            it.last_rejects()
+        );
+        // 重置段执行后把 `\count10` 压回原值 3：活状态重新等于旧链段前快照，
+        // 尾部读段回到同步态复用缓存。
+        assert_eq!(it.last_rejects()[tail], None, "{:?}", it.last_rejects());
+        for j in reset + 1..tail {
+            assert_eq!(it.last_rejects()[j], None, "neutral segment {j}");
+        }
+        assert_eq!(it.stats().executed, 2, "{:?}", it.last_rejects());
+        let edited = replace_segment(&doc, &segs, k, &new_text);
+        let mut fresh = IncrementalTypesetter::with_tfm_paginated();
+        let want = fresh.compile(&edited).unwrap();
+        assert_eq!(got.pages, want.pages);
+        assert_eq!(got.page_counts, want.page_counts);
+        assert_eq!(got.fonts, want.fonts);
+    }
+
+    /// 第二十五刀归因锁：无关类寄存器编辑后可复用中性段，且活 insert 镜像
+    /// 保留编辑值（不被录制快照回写）；已用类的段必须拒绝复用并重算。
+    #[test]
+    fn register_edit_preserves_live_insert_mirror_for_used_classes() {
+        ensure_tfm_dir();
+        let material = "\\hbox{\\vrule width10pt height10pt depth0pt}\\insert200{\\hbox{\\vrule width10pt height10pt depth0pt}}";
+        let mut doc = format!(
+            "\\hsize200pt\\vsize100pt\\parindent0pt\\topskip0pt\n{}\\count200=1000 \\dimen200=0pt \\skip200=0pt\n\n\\count10=3\n\n",
+            font_preamble()
+        );
+        for i in 0..12 {
+            doc.push_str(&format!(
+                "Neutral body paragraph {i} with ordinary words to fill lines.\n\n"
+            ));
+        }
+        doc.push_str(&format!("{}\n\n{}\n\n", material.repeat(8), material.repeat(8)));
+        let (mut it, base) = pipeline_compile(&doc);
+        let segs = it.segments().to_vec();
+        let k = segs
+            .iter()
+            .position(|s| s.contains("\\count10=3"))
+            .expect("write segment");
+        let insert_seg = segs
+            .iter()
+            .position(|s| s.contains("\\insert200"))
+            .expect("insert segment");
+        let new_text = segs[k].replace("\\count10=3", "\\count10=4 \\count200=2000");
+        let got = it.edit(k, &new_text).expect("register edit");
+        let rejects = it.last_rejects().to_vec();
+        for (j, reason) in rejects
+            .iter()
+            .enumerate()
+            .take(insert_seg)
+            .skip(k + 1)
+        {
+            assert_eq!(reason, &None, "neutral segment {j} 应复用");
+        }
+        assert_eq!(
+            rejects[insert_seg],
+            Some("排版上下文偏离录制时段前状态（字体/参数/marks/盒子/页号链/断字表）"),
+            "已用类 200 的段必须拒绝复用：{rejects:?}"
+        );
+        assert!(it.stats().reused >= 10, "{:?}", it.stats());
+        let edited = replace_segment(&doc, &segs, k, &new_text);
+        let mut fresh = IncrementalTypesetter::with_tfm_paginated();
+        let want = fresh.compile(&edited).unwrap();
+        assert_ne!(
+            base.0, want.pages,
+            "探针对 count200 值须敏感（否则锁无区分度）"
+        );
+        assert_eq!(got.pages, want.pages);
+        assert_eq!(got.page_counts, want.page_counts);
+        assert_eq!(got.fonts, want.fonts);
+    }
+}

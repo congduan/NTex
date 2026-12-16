@@ -88,6 +88,28 @@ impl InsertRegs {
     pub fn counts(&self) -> &[i64] {
         &self.counts
     }
+
+    /// 指定 insert 类集合上的三联寄存器值相等（M5 阶段六第二十五刀）。
+    ///
+    /// 页构建器只在处理某类的 `Ins` 节点时读该类下标的三联向量；未出现类的
+    /// 值变化不改变布局输出，故复用判定只比较「已用类 ∪ 待注入节点的类」。
+    /// 越界下标两侧都不存在（`set_*` 对越界是 no-op）视为相等。
+    pub fn equals_on(&self, other: &Self, classes: &std::collections::HashSet<usize>) -> bool {
+        if classes.is_empty() {
+            return true;
+        }
+        if std::rc::Rc::ptr_eq(&self.counts, &other.counts)
+            && std::rc::Rc::ptr_eq(&self.dimens, &other.dimens)
+            && std::rc::Rc::ptr_eq(&self.skips, &other.skips)
+        {
+            return true;
+        }
+        classes.iter().all(|&i| {
+            self.counts.get(i) == other.counts.get(i)
+                && self.dimens.get(i) == other.dimens.get(i)
+                && self.skips.get(i) == other.skips.get(i)
+        })
+    }
     pub fn dimens(&self) -> &[i64] {
         &self.dimens
     }
@@ -1440,5 +1462,34 @@ mod insert_regs_tests {
         assert_eq!(r2.counts()[REGISTER_COUNT - 1], 1);
         r2.set_count(0, 9);
         assert_eq!(r2.counts()[0], 9);
+
+        // ⑥ 归因比较（第二十五刀）：类集合外差异忽略；集合内三类任一不同即不等。
+        let mut a = InsertRegs::default();
+        let b = a.clone();
+        let mut classes = std::collections::HashSet::new();
+        assert!(a.equals_on(&b, &classes), "空集合恒等");
+        a.set_count(10, 3);
+        assert!(a.equals_on(&b, &classes), "空集合忽略差异");
+        classes.insert(11);
+        assert!(a.equals_on(&b, &classes), "无关类 11 相等");
+        classes.insert(10);
+        assert!(!a.equals_on(&b, &classes), "相关类 10 Count 差异必须不等");
+        let mut c = b.clone();
+        c.set_count(10, 3);
+        assert!(a.equals_on(&c, &classes), "同值相等");
+        c.set_dimen(10, 1);
+        assert!(!a.equals_on(&c, &classes), "相关类 Dimen 差异");
+        let mut d = b.clone();
+        d.set_count(10, 3);
+        d.set_skip(
+            10,
+            Glue {
+                width: 1,
+                ..Glue::ZERO
+            },
+        );
+        assert!(!a.equals_on(&d, &classes), "相关类 Skip 差异");
+        classes.insert(REGISTER_COUNT + 5);
+        assert!(a.equals_on(&a, &classes), "越界类两侧都不存在视为相等");
     }
 }
