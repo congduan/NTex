@@ -36,6 +36,7 @@
 
 **近期进展**（2026-12-16，新在上）：
 
+- **M5 阶段六第二十六刀（WIP，止损未提交）**：参数名闭包 + 布局直接读集合不足以覆盖 VM 隐式参数读取。两把勘察锁实证：临时移除 params 全局比较但保留非空 delta 后，`\escapechar`→`\string` 增量输出旧 `\relax`（全量 `!relax`）；misc 64 的 `\pdfrandomseed` 不在参数映射表，增量旧 123 / 全量 456。临时生产改动已还原；参数仍全局失效，续做须先归因 VM 隐式读与特殊 misc 映射。WIP 验证 core 632、fmt/clippy 通过，未跑完整交付门禁；见 [勘察战报](docs/archive/m5-stage6-blade26-params-attribution-2026-12-16.md)。
 - **M5 阶段六第二十五刀**：寄存器值状态从全局失效改为槽级归因——`ChainDelta` 增 `reg_changes`（dirty 影子表键并集，单侧缺键算变化），读/写依赖闭包 ∩ 变化寄存器（宏体/别名/`countdef` 绑定/五类原语族，动态 `\csname` 保守）决定重算；非寄存器 `ValueState` 等仍全局失效。布局侧 `InsertRegs::equals_on` 按「已用 insert 类 ∪ 缓存段节点流（含 `\adjust` 递归）」归因，`matches_live` 归因比较后句柄比较其余字段；`Synced` 写回 insert 镜像、`DepsCleared` 保留活镜像（`seed_params_for_injection`/`restore_side_effects` 开关），`adopt_matching_side_handles` 不再采纳 insert_regs。33 段文档寄存器编辑 `reused=1/executed=32` → **`reused=31/executed=2`**；新增 7 锁（含真 latex.fmt 写零基线、写回原值重算、insert 相关类拒绝）+ 反事实（回退整份 ValueState 比较两锁红 executed=32）。门禁：core 630 / layout 425、fuzz quick 7 / deep 7（串行 166.41s）、clippy（排除 GUI）/ fmt / TRIP 177B+750B SHA / 宏包 13/13 全绿；CodeBuddy 只读 review「可继续」（无 P0/P1）。见 [战报](docs/archive/m5-stage6-blade25-register-attribution-2026-12-16.md)。
 - **M5 阶段六第二十四刀**：复用判定热路径的读依赖闭包预计算成六类 `DepFlags` 存段缓存（判定读布尔；中性段精确，非中性段回退按活 eqtb 现算，语义逐段等价），`SideEffects` 判等后采纳快照共享句柄（`BoxFile` Rc / `insert_regs`）恢复 `ptr_eq` 快路。旧闭包遍历 4~5 次/复用段消除：改正文 4.97→4.40ms（-11.5%，7.0–7.7x）、改宏体 16.4→15.99ms、LaTeX 增量 38.1→30.4ms（-20%），复用/执行分布逐项不变。新增守恒锁 1 把 + 反事实（标志恒关 22 锁红、恒动态 82 绿）。门禁：core 629 / layout 419、fuzz quick 7 / deep 7（串行；并行 deep 红系 2GB VM 线程 EAGAIN 环境噪声）、clippy（排除 GUI）/ fmt / TRIP 177B+750B SHA / 宏包 13/13 全绿；CodeBuddy review「可继续」（Codex 额度尽、Claude 配置不可用）。见 [战报](docs/archive/m5-stage6-blade24-deps-flags-2026-12-16.md)。
 - **M5 阶段六第二十三刀**：`\input`/`\include` 在非空 VFS 读指纹逐路径判等后可复用，其余外部 I/O 仍拒绝；对抗探针发现并补齐文件内部宏/写依赖合并。形状 G 转正、独立探针删除，正文编辑断言复用；新增六锁与反事实。外部 VFS 热更新不在 edit 契约，投机黑名单与 100x 目标口径不变。主控接管补全门禁（Codex 额度尽，CodeBuddy 独立 review「可继续」），修 clippy `type_complexity` 一处并加固两锁断言；core 629 / layout 418、fuzz quick 7 / deep 7、clippy（排除 GUI）/ fmt / TRIP 177B+750B SHA / 宏包 13/13 全绿。见 [战报](docs/archive/m5-stage6-blade23-input-vfs-reuse-shape-g-2026-12-15.md)。
@@ -660,6 +661,12 @@ Missing number 与 R17 归因表逐条吻合，全部为 TRIP 折磨构造（`\s
 **实测（release / 120 段文档）**：改正文 **4.3x**（13.4ms vs 58ms）、改宏体 **1.1x**
 （30.1ms vs 33ms）。目标 100x。
 
+**100x 目标口径（2026-12-16 裁定：保留北极星，拆成两条判据）**
+- 现行实测（release）：改正文 7.0–7.7x（4.40ms）、LaTeX `\output` 文档 5.8–8.7x（30.4ms / 176.6ms）、改宏体 1.2–1.6x。
+- 适用边界：100x 只考**局部正文编辑**；宏体/参数等语义上必须全排的编辑不适用。比值随同代全量耗时变化（第二十四刀全量 267.8→176.6ms 时比值 7.04x→5.81x 反向），比较必须同代码版本、同机。
+- 判据 ①：单段重排成本 ≈ 0（段级复用，**已达成**：33 段文档 `reused=31/executed=2`）。
+- 判据 ②：大文档端到端比值（如 300 页文档编辑一次 <10ms）——需先落「增量断页 + 增量 shipout」与判定 O(1) 索引两刀；当前 4.4ms / 30.4ms 的地板是 O(文档) 的装配、输出与指纹扫描。
+
 **阶段六第一刀 ✅（2026-10-31，InsertRegs Rc 写时复制）**：段边界检查点
 （`LayoutBoundary`）每段克隆 NodeBuilder 时深拷贝的三根 32768 槽插入寄存器
 向量（counts/dimens/skips，≈1.5MB/份）改 `Rc` CoW——克隆退化引用计数，写侧
@@ -1024,6 +1031,15 @@ fuzz quick 7 / deep 7、clippy（排除 GUI）/ fmt / TRIP 177B+750B SHA / 宏�
 全绿；CodeBuddy 只读 review「可继续」。见
 [战报](docs/archive/m5-stage6-blade25-register-attribution-2026-12-16.md)。
 
+**阶段六第二十六刀（2026-12-16，参数槽级归因勘察，WIP / 止损）**：
+未解除 params 全局闸。勘察反例证明“布局直接读取 + 参数原语词法闭包”不完备：
+`\string` 隐式读取 escapechar，且 misc 64 的 PdfRandomSeed 不在 int_param_index；
+临时移除参数比较、同时保持 delta 非空后，两例均错误复用旧输出（`\relax`/`!relax`、
+123/456）。临时生产代码改动已还原，仅保留两把勘察回归锁；core 632、fmt/clippy
+通过，完整收益锁、CF1/2/3 与布局/fuzz/TRIP/宏包门禁未做。按硬规则 7 不造提交；
+先补 VM 隐式读取归因与特殊 misc 映射，再继续参数归因和镜像合并。见
+[勘察战报](docs/archive/m5-stage6-blade26-params-attribution-2026-12-16.md)。
+
 **阶段六待办**（= M5 全部剩余项）：
 
 1. ~~检查点捕获增量维护~~ → 首刀已落（InsertRegs CoW，加速比 4.3x/1.1x →
@@ -1043,7 +1059,7 @@ fuzz quick 7 / deep 7、clippy（排除 GUI）/ fmt / TRIP 177B+750B SHA / 宏�
    第十七刀已落（入口 marks 指纹判等，合成探针 0.85x→1.92x）；
    `\write` 流内容 → ~~第十九刀 `\immediate\write` 回滚重复行接缝~~（VFS 快照/还原锁死逐字节一致）；~~延迟 `\write` whatsit 重放~~ → 第二十刀形状 F 覆盖（pending token 列表在检查点内，随机编辑逐字节对拍绿）；~~`\parshape` 文档保守整篇重放~~ → 第二十二刀已解除（补齐对齐行贡献录制、正文词编辑恢复段复用）；~~`\input` VFS 注入随机编辑形状~~ → 第二十三刀形状 G 转正，读指纹判等恢复 `\input`/`\include` 段复用（其余外部 I/O 仍保守拒绝，外部 VFS 热更新不在 edit 契约）；
 3. `Expand(source, snapshot)` **纯函数化**收尾；
-4. 寄存器/参数**槽级归因**（消除偏差全局失效）：寄存器已由第二十五刀落地（dirty 键并集 `reg_changes` ∩ 读/写闭包；insert 布局镜像按「已用类 ∪ contrib 类」归因 + `Synced`/`DepsCleared` 播种还原口径）；参数/catcode/编码表等非寄存器 ValueState 仍全局失效，参数归因仍待做；
+4. 寄存器/参数**槽级归因**（消除偏差全局失效）：寄存器已由第二十五刀落地（dirty 键并集 `reg_changes` ∩ 读/写闭包；insert 布局镜像按「已用类 ∪ contrib 类」归因 + `Synced`/`DepsCleared` 播种还原口径）；参数/catcode/编码表等非寄存器 ValueState 仍全局失效，参数归因仍待做（第二十六刀勘察止损：须先覆盖 VM 隐式读取及 misc 64 特殊映射，见上与战报）；
 5. ~~**随机编辑模糊测试进 CI**~~ → 第十八刀已落（`tests/incr_fuzz.rs`：quick 24
    轮默认跑 + deep 300 轮 CI `--ignored`；首跑即抓出页号链镜像与 marks 页作用域
    两类接缝并当刀修复）；第十九刀扩到 5 种文档形状（B/C/D/E）；第二十刀加形状 F（延迟
