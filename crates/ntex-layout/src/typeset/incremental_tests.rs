@@ -8,7 +8,7 @@
 
 #[cfg(test)]
 mod incremental_tests {
-    use crate::typeset::{IncrementalTypesetter, Typesetter};
+    use crate::typeset::{DepFlags, IncrementalTypesetter, Typesetter};
     use std::time::Instant;
 
     /// 定位含 cmr10.tfm 的目录：NTEX_TFM_DIR 已指到即用；否则试 ~/.ntex-fonts。
@@ -4011,4 +4011,111 @@ mod incremental_tests {
     fn input_contents_write_is_not_reused() {
         input_contents_case(true);
     }
+
+
+    /// 第二十四刀守恒锁：录制期 `DepFlags` 必须与「按活 eqtb 现算闭包」的六类
+    /// 答案一致（安全侧是 Superset，中性段因段前/段后语义同一而**精确相等**）。
+    /// 覆盖六类来源：普通正文（空闭包）/ 宏体间接 / `\let` 原语别名 / 装配读 /
+    /// 尾部读 / marks 读 / marks 写 / 外部 I/O（`\input` 与保守 `\write`）。
+    ///
+    /// 前提：本测试文档的 `\def`/`\let` 全在首段（非中性，不参与比较），正文段
+    /// 无宏定义，故断言时的活 eqtb 与各中性段录制态语义一致——将来若往正文段
+    /// 加 `\def`/`\let`，需改为按段录制态取闭包，否则会假红。
+    fn assert_flags_match_dynamic(ts: &IncrementalTypesetter, phase: &str) -> DepFlags {
+        let mut seen = DepFlags::default();
+        for (j, c) in ts.cache.iter().enumerate() {
+            let Some(c) = c else { continue };
+            match c.deps_flags {
+                None => assert!(
+                    !c.state_neutral,
+                    "{phase}: 段 {j} 状态中性却无 deps_flags 缓存"
+                ),
+                Some(f) => {
+                    assert!(
+                        c.state_neutral,
+                        "{phase}: 段 {j} 非状态中性却缓存了 deps_flags"
+                    );
+                    let closure = ts.dep_closure(&c.deps);
+                    let dynf = DepFlags::from_closure(&closure, &ts.expander);
+                    assert_eq!(
+                        f, dynf,
+                        "{phase}: 段 {j} DepFlags 与活 eqtb 动态闭包不一致；deps read_cs={:?}",
+                        c.deps.read_cs
+                    );
+                    seen.assembly_conservative |= f.assembly_conservative;
+                    seen.assembly_tail |= f.assembly_tail;
+                    seen.assembly_marks |= f.assembly_marks;
+                    seen.marks_writer |= f.marks_writer;
+                    seen.external_io_conservative |= f.external_io_conservative;
+                    seen.external_input |= f.external_input;
+                }
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn deps_flags_match_dynamic_closure_every_category() {
+        ensure_tfm_dir();
+        let mut doc = format!(
+            "\\hsize300pt\\vsize320pt\\parindent0pt\n{}",
+            font_preamble()
+        );
+        assert!(doc.contains("cmr10"), "必须使用真实字体度量");
+        doc.push_str("\\def\\pgread{\\the\\pagetotal}\n");
+        doc.push_str("\\let\\pgwant=\\pagetotal\n");
+        doc.push_str("\\def\\mkwrite{\\mark{IND}}\n");
+        doc.push_str("\\def\\writeprobe{\\immediate\\write16{probe}}\n");
+        doc.push_str("Plain body without any control sequence.\n\n");
+        doc.push_str("Indirect read: \\pgread.\n\n");
+        doc.push_str("Alias read: \\the\\pgwant.\n\n");
+        doc.push_str("Tail read: \\the\\lastskip.\n\n");
+        doc.push_str("Marks read: \\firstmark.\n\n");
+        doc.push_str("Marks write: \\mark{A}.\n\n");
+        doc.push_str("Indirect marks: \\mkwrite.\n\n");
+        doc.push_str("\\input{gpart}\n\n");
+        doc.push_str("Write probe: \\writeprobe.\n\n");
+        doc.push_str("Editable body text for replay.\n\n");
+        doc.push_str("Tail prose one.\n\n");
+        doc.push_str("Tail prose two.\n\n");
+
+        let (vfs, obs) = ObsVfs::pair();
+        obs.put("gpart.tex", b"Included words.\n");
+        let mut it = IncrementalTypesetter::with_tfm_paginated();
+        it.set_vfs(Box::new(vfs));
+        it.compile(&doc).expect("初始编译");
+        let seen = assert_flags_match_dynamic(&it, "compile");
+        assert!(
+            seen.assembly_conservative
+                && seen.assembly_tail
+                && seen.assembly_marks
+                && seen.marks_writer
+                && seen.external_io_conservative
+                && seen.external_input,
+            "文档未覆盖六类闭包至少各一份：{seen:?}"
+        );
+
+        // 中性正文编辑触发重放（复用 + 执行段重录 flags），断言两类段都守恒。
+        let segs = it.segments().to_vec();
+        let k = segs
+            .iter()
+            .position(|s| s.contains("Editable body"))
+            .expect("定位可编辑段");
+        let new_text = segs[k].replace("Editable body", "Edited body");
+        let expected_doc = replace_segment(&doc, &segs, k, &new_text);
+        let got = it.edit(k, &new_text).expect("增量编辑");
+        assert!(it.stats().reused > 0, "编辑后应走复用路径：{:?}", it.stats());
+        assert_flags_match_dynamic(&it, "edit");
+
+        let (fv, fo) = ObsVfs::pair();
+        fo.put("gpart.tex", b"Included words.\n");
+        let mut fresh = IncrementalTypesetter::with_tfm_paginated();
+        fresh.set_vfs(Box::new(fv));
+        let want = fresh.compile(&expected_doc).expect("全量对照");
+        assert_eq!(got.pages, want.pages, "增量与全量页树不一致");
+        assert_eq!(got.page_counts, want.page_counts);
+        assert_eq!(got.fonts, want.fonts);
+    }
+
 }
+

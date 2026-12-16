@@ -659,6 +659,34 @@ impl SideEffects {
             && b.math_state.math.is_empty()
             && b.side_effects() == *self
     }
+
+    /// [`Self::matches`] 的增量热路径版：比较成功后把活 builder 的大字段句柄
+    /// （盒子寄存器文件、insert 三联寄存器）换成本快照持有的同一份 `Rc`。
+    ///
+    /// 内容相等 ⇒ 共享句柄语义恒等（只读共享，写侧一律 `Rc::make_mut` 写时复制）。
+    /// 盒子寄存器文件在 fmt 装载后常驻非空大盒子（如 LaTeX 的 `\@tempboxa`）：
+    /// 回滚/重放段重建出内容相同但 `Rc` 代际不同的寄存器文件时，`BoxFile`
+    /// 退回逐槽深度比较整棵盒子树（实测 ~370µs/次，LaTeX 基准 21 段判定共
+    /// 12.8ms）；采纳后后续段判定回到 `ptr_eq` 快路。
+    fn matches_live(&self, b: &mut NodeBuilder) -> bool {
+        if !b.groups.is_empty() || !b.math_state.math.is_empty() {
+            return false;
+        }
+        if b.side_effects() != *self {
+            return false;
+        }
+        adopt_matching_side_handles(b, self);
+        true
+    }
+}
+
+/// 已证实 `SideEffects` 内容相等后，采纳快照持有的共享句柄（见
+/// [`SideEffects::matches_live`]）。
+fn adopt_matching_side_handles(b: &mut NodeBuilder, s: &SideEffects) {
+    if !std::rc::Rc::ptr_eq(&b.box_state.boxes, &s.boxes.0) {
+        b.box_state.boxes = std::rc::Rc::clone(&s.boxes.0);
+    }
+    b.page_state.insert_regs = s.insert_regs.clone();
 }
 
 /// 段边界排版检查点：NodeBuilder 整体克隆 + 已 shipout 页数（回滚点用）。
@@ -801,6 +829,9 @@ struct SegmentCache {
     record_exp: std::rc::Rc<StateSnapshot>,
     record_post: std::rc::Rc<StateSnapshot>,
     deps: SegmentDeps,
+    /// 依赖闭包六类快照（见 [`DepFlags`]）：仅段状态中性时录制（`Some`），
+    /// 判定期直接读布尔；非中性/未录制段 `None`，判定期回退现行闭包。
+    deps_flags: Option<DepFlags>,
     /// 执行前后 `ValueState` + 输出可见控制态一致。
     state_neutral: bool,
     /// 执行前后排版副作用字段（[`SideEffects`]）一致。输出例程文档的复用
@@ -926,6 +957,148 @@ pub struct IncrementalTypesetter {
     /// 逐位零行为差异）；`>1` = 开启投机窗口。宿主也可显式
     /// [`Self::set_speculative`] 覆盖（测试与工作台用）。
     spec_enabled: bool,
+}
+
+/// 段读依赖闭包：`deps.read_cs` 沿当前宏体/`\let` 别名逐层可达的 cs 槽与原语值。
+///
+/// 复用判定要查多组名单（装配读取 / 尾部 / marks / 外部 I/O / marks 写入）；
+/// 闭包本身与名单无关，段级判定内建一次、各组只查集合。`dynamic` = 段含
+/// `\csname` 或任一可达宏体含 `\csname`（运行期可构造任意 cs 名 → 一切名单命中）。
+#[derive(Default)]
+struct DepClosure {
+    ids: std::collections::HashSet<u32>,
+    prims: std::collections::HashSet<u16>,
+    dynamic: bool,
+}
+
+impl DepClosure {
+    /// 闭包是否触及 `names` 中任一控制序列（含按原语值匹配的 `\let` 复制别名）。
+    fn touches(&self, expander: &Expander, names: &[&str]) -> bool {
+        if self.dynamic {
+            return true;
+        }
+        if self.ids.is_empty() && self.prims.is_empty() {
+            return false;
+        }
+        let intern = expander.intern();
+        let slots = expander.eqtb().slots();
+        for n in names {
+            if let Some(id) = intern.lookup(n) {
+                if self.ids.contains(&id) {
+                    return true;
+                }
+                if let Some(ntex_core::eqtb::EqSlot::Primitive(p)) = slots.get(id as usize) {
+                    if self.prims.contains(&(*p as u16)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// 同 [`Self::touches`]，但只查满足 `keep` 的名字（类别集合从主名单派生的
+    /// 那一侧；保持与 `touches` 同一匹配口径）。
+    fn touches_filtered(
+        &self,
+        expander: &Expander,
+        names: &[&str],
+        keep: impl Fn(&str) -> bool,
+    ) -> bool {
+        if self.dynamic {
+            return true;
+        }
+        if self.ids.is_empty() && self.prims.is_empty() {
+            return false;
+        }
+        let intern = expander.intern();
+        let slots = expander.eqtb().slots();
+        for n in names.iter().copied().filter(|n| keep(n)) {
+            if let Some(id) = intern.lookup(n) {
+                if self.ids.contains(&id) {
+                    return true;
+                }
+                if let Some(ntex_core::eqtb::EqSlot::Primitive(p)) = slots.get(id as usize) {
+                    if self.prims.contains(&(*p as u16)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+/// marks 写入类控制序列（`\mark` 族 + `\vsplit`）。
+const MARKS_WRITER_CS: &[&str] = &["mark", "marks", "vsplit"];
+/// 可由 VFS 读指纹判等放行的输入原语（其余外部 I/O 一律拒绝复用）。
+const SHAREABLE_INPUT_CS: &[&str] = &["input", "include"];
+
+/// 依赖闭包六类快照：复用判定要问的「闭包是否触及某名单」的全部答案。
+///
+/// 类别与判定处名单一一对应，且从同名常量**派生**（不手抄名字）：
+/// - `assembly_conservative` = `ASSEMBLY_READ_CS − TAIL_READ_CS − MARKS_READ_CS`
+/// - `assembly_tail` / `assembly_marks` = 两个纯读子集
+/// - `marks_writer` = [`MARKS_WRITER_CS`]
+/// - `external_io_conservative` = `EXTERNAL_IO_CS − SHAREABLE_INPUT_CS`
+/// - `external_input` = [`SHAREABLE_INPUT_CS`]
+///
+/// 录制期（[`SegmentCache::deps_flags`]）：只有**段状态中性**
+/// （`snapshot_states_equal(record_exp, record_post)`）的段存 `Some(flags)` ——
+/// 执行前后 `ValueState`+eqtb+输出可见控制态语义一致 ⇒ 段前/段后闭包相同
+/// （同一宏体/别名），判定期同步态活状态 ≡ 段前态，flags 即精确答案；
+/// 非中性段存 `None`，判定期回退现行闭包（保守）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct DepFlags {
+    assembly_conservative: bool,
+    assembly_tail: bool,
+    assembly_marks: bool,
+    marks_writer: bool,
+    external_io_conservative: bool,
+    external_input: bool,
+}
+
+impl DepFlags {
+    fn all() -> Self {
+        Self {
+            assembly_conservative: true,
+            assembly_tail: true,
+            assembly_marks: true,
+            marks_writer: true,
+            external_io_conservative: true,
+            external_input: true,
+        }
+    }
+
+    fn assembly_any(&self) -> bool {
+        self.assembly_conservative || self.assembly_tail || self.assembly_marks
+    }
+
+    fn external_io_any(&self) -> bool {
+        self.external_io_conservative || self.external_input
+    }
+
+    /// 由活跃 eqtb 下的闭包一次性分类六类；空闭包/动态 `\csname` 早退。
+    fn from_closure(c: &DepClosure, expander: &Expander) -> Self {
+        if c.dynamic {
+            return Self::all();
+        }
+        if c.ids.is_empty() && c.prims.is_empty() {
+            return Self::default();
+        }
+        Self {
+            assembly_conservative: c.touches_filtered(expander, ASSEMBLY_READ_CS, |n| {
+                !TAIL_READ_CS.contains(&n) && !MARKS_READ_CS.contains(&n)
+            }),
+            assembly_tail: c.touches(expander, TAIL_READ_CS),
+            assembly_marks: c.touches(expander, MARKS_READ_CS),
+            marks_writer: c.touches(expander, MARKS_WRITER_CS),
+            external_io_conservative: c.touches_filtered(expander, EXTERNAL_IO_CS, |n| {
+                !SHAREABLE_INPUT_CS.contains(&n)
+            }),
+            external_input: c.touches(expander, SHAREABLE_INPUT_CS),
+        }
+    }
 }
 
 impl IncrementalTypesetter {
@@ -1405,7 +1578,10 @@ impl IncrementalTypesetter {
                 let cache = self.cache[j].as_ref().expect("已判可复用");
                 cache.page_resets > 0
                     || cache.deps.dynamic_cs
-                    || self.deps_touch_cs(&cache.deps, &["mark", "marks", "vsplit"])
+                    || match cache.deps_flags {
+                        Some(flags) => flags.marks_writer,
+                        None => self.deps_touch_cs(&cache.deps, MARKS_WRITER_CS),
+                    }
             };
             let contrib = self.cache[j].as_ref().expect("已判可复用").contrib.clone();
             // `\output` 复用：注入前留 builder 守卫——页面可能在段**中途**填满
@@ -1730,7 +1906,8 @@ impl IncrementalTypesetter {
         if !self.builder_shaped() {
             return Err("排版器非干净段边界（进行中段落/盒子/数学/组）");
         }
-        self.assembly_read_verdict(j)?;
+        let flags = self.verdict_flags(j);
+        self.assembly_read_verdict(j, flags)?;
         let cache = self.cache[j].as_ref().expect("调用方已判 Some");
         // 段内 shipout 消费的页面状态（页号链镜像 `\count0..9`、marks、例程
         // 定义）只在**执行**时更新：注入缓存节点流不重放段内赋值，段内写入即
@@ -1752,16 +1929,14 @@ impl IncrementalTypesetter {
             );
         }
         // 旧段曾写 marks 或断页时，录制的段后副作用不能覆盖新入口状态。
-        if (cache.page_resets > 0
-            || cache.deps.dynamic_cs
-            || self.deps_touch_cs(&cache.deps, &["mark", "marks", "vsplit"]))
+        if (cache.page_resets > 0 || flags.marks_writer)
             && cache.tail_pre.marks != MarksSnapshot::capture(sink_builder(&mut self.expander))
         {
             readdiag_note(j, cache.deps.dynamic_cs, "marks writer entry drift");
             return Err("段入口 marks 漂移且本段写入或轮转 marks，须重算");
         }
         // 同步快路也必须验证外部读；其余 I/O 仍拒绝复用。
-        self.external_io_verdict(cache)?;
+        self.external_io_verdict(cache, flags)?;
         if delta.is_empty() {
             self.entry_ctx_verdict(j)?;
             // core 的 ValueState 此前不含组恢复，builder 形状可与其失步。
@@ -1810,7 +1985,7 @@ impl IncrementalTypesetter {
                 Some(p) => p,
                 None => return Err("无录制时段前排版上下文（投机采纳段，保守执行）"),
             };
-            if !pre.matches(sink_builder(&mut self.expander)) {
+            if !pre.matches_live(sink_builder(&mut self.expander)) {
                 return Err("排版上下文偏离录制时段前状态（字体/参数/marks/盒子/页号链/断字表）");
             }
         }
@@ -1827,49 +2002,57 @@ impl IncrementalTypesetter {
     /// visited 去环）；宏体含 `\csname` 时运行期可构造任意 cs 名（含表中的原语）
     /// → 保守命中。
     fn deps_touch_cs(&self, deps: &SegmentDeps, names: &[&str]) -> bool {
+        self.dep_closure(deps).touches(&self.expander, names)
+    }
+
+    /// 段 `j` 的闭包六类：录制期已缓存（中性段）直接取；非中性段现算闭包
+    /// 分类（与旧逐名单查询同一口径）。
+    fn verdict_flags(&self, j: usize) -> DepFlags {
+        let cache = self.cache[j].as_ref().expect("调用方已判 Some");
+        match cache.deps_flags {
+            Some(flags) => flags,
+            None => DepFlags::from_closure(&self.dep_closure(&cache.deps), &self.expander),
+        }
+    }
+
+    /// 计算段读依赖闭包（见 [`DepClosure`]）。
+    ///
+    /// 遍历口径与 [`reads_touch_slots`] 一致（沿**当前**宏体/别名，visited 去环）。
+    /// 段无读依赖时零分配早退；原语另按**值**匹配（`\let\writer=\write` 把原语
+    /// 含义复制进新槽 `EqSlot::Primitive`，不是 `EqSlot::Alias`——只按 cs 名匹配
+    /// 会漏掉别名段，Codex 终审 P1）。
+    fn dep_closure(&self, deps: &SegmentDeps) -> DepClosure {
         if deps.dynamic_cs {
-            return true;
+            return DepClosure {
+                dynamic: true,
+                ..DepClosure::default()
+            };
+        }
+        if deps.read_cs.is_empty() {
+            return DepClosure::default();
         }
         let intern = self.expander.intern();
         let slots = self.expander.eqtb().slots();
         let csname = intern.lookup("csname");
-        let mut wanted: std::collections::HashSet<u32> = std::collections::HashSet::new();
-        // 原语额外按**值**匹配：`\let\writer=\write` 把原语含义**复制**进新槽
-        // （`EqSlot::Primitive`，不是 `EqSlot::Alias`）——只按 cs 名匹配会漏掉
-        // 别名段，该段被判可复用即丢写/用旧输入（Codex review 终审 P1）。
-        let mut wanted_prims: std::collections::HashSet<u16> = std::collections::HashSet::new();
-        for n in names {
-            if let Some(id) = intern.lookup(n) {
-                wanted.insert(id);
-                if let Some(ntex_core::eqtb::EqSlot::Primitive(p)) = slots.get(id as usize) {
-                    wanted_prims.insert(*p as u16);
-                }
-            }
-        }
-        let mut visited: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut closure = DepClosure::default();
         let mut queue: Vec<u32> = deps
             .read_cs
             .iter()
             .filter_map(|n| intern.lookup(n))
             .collect();
         while let Some(csid) = queue.pop() {
-            if !visited.insert(csid) {
+            if !closure.ids.insert(csid) {
                 continue;
-            }
-            if wanted.contains(&csid) {
-                return true;
             }
             match slots.get(csid as usize) {
                 // 原语复制（`\let` 别名、`\futurelet` 等）与直接引用等价。
                 Some(ntex_core::eqtb::EqSlot::Primitive(p)) => {
-                    if wanted_prims.contains(&(*p as u16)) {
-                        return true;
-                    }
+                    closure.prims.insert(*p as u16);
                 }
                 Some(ntex_core::eqtb::EqSlot::Macro(v)) => {
                     if let Some(csn) = csname {
                         if v.value.body.iter().any(|t| t.csid() == Some(csn)) {
-                            return true;
+                            closure.dynamic = true;
                         }
                     }
                     for t in v.value.body.iter() {
@@ -1883,7 +2066,7 @@ impl IncrementalTypesetter {
                 _ => {}
             }
         }
-        false
+        closure
     }
 
     /// 只放宽入口指纹可判等的尾部与 marks 纯读取；其余装配读取仍保守执行。
@@ -1891,28 +2074,39 @@ impl IncrementalTypesetter {
     /// 判据按 [`ASSEMBLY_READ_CS`] 全集**封闭**：不在两个纯读子集里的
     /// 任何装配读取（含未来新增登记项）一律保守执行——清单以后扩表时不会
     /// 因「忘了同步余集」而静默放行。
-    fn assembly_read_verdict(&mut self, j: usize) -> std::result::Result<(), &'static str> {
-        let cache = self.cache[j].as_ref().expect("调用方已判 Some");
-        if !self.deps_touch_cs(&cache.deps, ASSEMBLY_READ_CS) {
+    fn assembly_read_verdict(
+        &mut self,
+        j: usize,
+        flags: DepFlags,
+    ) -> std::result::Result<(), &'static str> {
+        if !flags.assembly_any() {
             return Ok(());
         }
-        let conservative_hits: Vec<&str> = ASSEMBLY_READ_CS
-            .iter()
-            .copied()
-            .filter(|n| !TAIL_READ_CS.contains(n) && !MARKS_READ_CS.contains(n))
-            .filter(|n| self.deps_touch_cs(&cache.deps, &[*n]))
-            .collect();
-        let reads_tail = self.deps_touch_cs(&cache.deps, TAIL_READ_CS);
-        let reads_marks = self.deps_touch_cs(&cache.deps, MARKS_READ_CS);
-        if !conservative_hits.is_empty() {
+        let cache = self.cache[j].as_ref().expect("调用方已判 Some");
+        let dynamic_cs = cache.deps.dynamic_cs;
+        let expected = cache.tail_pre.clone();
+        let page_resets = cache.page_resets;
+        // 保守命中的诊断名单只在拒收路径需要（热路径不付现算闭包）。
+        let hit_deps = flags
+            .assembly_conservative
+            .then(|| self.cache[j].as_ref().expect("调用方已判 Some").deps.clone());
+        let reads_tail = flags.assembly_tail;
+        let reads_marks = flags.assembly_marks;
+        if let Some(deps) = hit_deps {
+            let closure = self.dep_closure(&deps);
+            let conservative_hits: Vec<&str> = ASSEMBLY_READ_CS
+                .iter()
+                .copied()
+                .filter(|n| !TAIL_READ_CS.contains(n) && !MARKS_READ_CS.contains(n))
+                .filter(|n| closure.touches(&self.expander, &[*n]))
+                .collect();
             readdiag_note(
                 j,
-                cache.deps.dynamic_cs,
+                dynamic_cs,
                 &format!("conservative hits={conservative_hits:?}"),
             );
             return Err("段读装配状态（页累计量/主列表尾部改写，缓存嵌入录制时读值）");
         }
-        let expected = cache.tail_pre.clone();
         let actual = TailReads::capture(sink_builder(&mut self.expander));
         if (reads_tail || reads_marks) && !expected.tail_part_eq(&actual) {
             // 各类拒绝都打同一诊断面（review21 P2-2）：只在保守命中处留痕时，
@@ -1922,21 +2116,21 @@ impl IncrementalTypesetter {
             // 是**页作用域**的——文本 marks map 相同时，页累计量/页目标仍可能
             // 漂移，使段内断页点前移、读取落到新页（新页 firstmark 归空）或反之。
             // 页几何判等 + 节点流相同 ⇒ 断页决策相同 ⇒ marks 轮转相同。
-            readdiag_note(j, cache.deps.dynamic_cs, "tail fingerprint drift");
+            readdiag_note(j, dynamic_cs, "tail fingerprint drift");
             return Err("段读装配状态（主列表尾部/页累计量指纹漂移，缓存读值过期）");
         }
         if reads_marks && !expected.marks_eq(&actual) {
-            readdiag_note(j, cache.deps.dynamic_cs, "marks fingerprint drift");
+            readdiag_note(j, dynamic_cs, "marks fingerprint drift");
             return Err("段读装配状态（marks 轮转指纹漂移，缓存读值过期）");
         }
-        if (reads_tail || reads_marks) && cache.page_resets > 0 {
+        if (reads_tail || reads_marks) && page_resets > 0 {
             // 段内断页的切点按段外最佳断点历史：入口指纹相同也可能切在不同
             // 下标，回投余量与页最近贡献随之不同（Codex review19 P1）——缓存
             // 读值不可信，保守执行。
             readdiag_note(
                 j,
-                cache.deps.dynamic_cs,
-                &format!("page reset in segment (resets={})", cache.page_resets),
+                dynamic_cs,
+                &format!("page reset in segment (resets={})", page_resets),
             );
             return Err(
                 "段读装配状态（段内发生页重置（断页或页目标收紧重建），读取依赖断点历史）",
@@ -1946,16 +2140,18 @@ impl IncrementalTypesetter {
     }
 
     /// 两条复用路径共用的 VFS 闸；宏闭包和 let 别名仍按原语值匹配。
-    fn external_io_verdict(&self, cache: &SegmentCache) -> std::result::Result<(), &'static str> {
-        let conservative: Vec<&str> = EXTERNAL_IO_CS
-            .iter()
-            .copied()
-            .filter(|name| !["input", "include"].contains(name))
-            .collect();
-        if self.deps_touch_cs(&cache.deps, &conservative) {
+    fn external_io_verdict(
+        &self,
+        cache: &SegmentCache,
+        flags: DepFlags,
+    ) -> std::result::Result<(), &'static str> {
+        if !flags.external_io_any() {
+            return Ok(());
+        }
+        if flags.external_io_conservative {
             return Err("段触及外部 I/O（\\input/\\write 族，缓存节点流不重放 VFS 读写）");
         }
-        if self.deps_touch_cs(&cache.deps, &["input", "include"]) {
+        if flags.external_input {
             let (journal, want) = match (&self.vfs_journal, &cache.vfs_reads) {
                 (Some(journal), Some(want)) if !want.is_empty() => (journal, want),
                 _ => return Err("段 \\input 缺少非空 VFS 读指纹，须重算"),
@@ -1993,9 +2189,10 @@ impl IncrementalTypesetter {
             Some(c) => (c.state_neutral, c.side_neutral),
             None => return Err("无缓存（合并段 / 前轮执行止于此段之前）"),
         };
-        self.assembly_read_verdict(j)?;
+        let flags = self.verdict_flags(j);
+        self.assembly_read_verdict(j, flags)?;
         if let Some(cache) = self.cache[j].as_ref() {
-            self.external_io_verdict(cache)?;
+            self.external_io_verdict(cache, flags)?;
         }
         if !delta.is_empty() {
             if delta.value_differs {
@@ -2043,7 +2240,7 @@ impl IncrementalTypesetter {
                 Some(p) => p,
                 None => return Err("无录制时段前排版上下文（投机采纳段，保守执行）"),
             };
-            if !pre.matches(sink_builder(&mut self.expander)) {
+            if !pre.matches_live(sink_builder(&mut self.expander)) {
                 return Err("排版上下文偏离录制时段前状态（字体/参数/marks/盒子/页号链/断字表）");
             }
         }
@@ -2181,15 +2378,32 @@ impl IncrementalTypesetter {
         // 状态中性 = 执行前后 expand 状态语义一致（捕获时算一次，判定只查布尔；
         // 有链偏差时它是"跳过执行且不还原旧 post"的健全前提）。
         let state_neutral = incr_timed!(4, snapshot_states_equal(&record_exp, &record_post));
-        let side_neutral = side_before
-            .as_ref()
-            .is_some_and(|pre| *pre == sink_builder(&mut self.expander).side_effects());
+        let (side_neutral, ship_state_writes) = match side_before.as_ref() {
+            Some(pre) => {
+                let b = sink_builder(&mut self.expander);
+                let live = b.side_effects();
+                let equal = live == *pre;
+                let ship = !pre.ship_visible_eq(&live);
+                if equal {
+                    // 内容相等 ⇒ 采纳段前快照的共享句柄（否则本段后续每段
+                    // 判定都要深度比较盒子树，见 `matches_live`）。
+                    adopt_matching_side_handles(b, pre);
+                }
+                (equal, ship)
+            }
+            None => (false, false),
+        };
         // 段内是否改写了 shipout 可见页面状态：页号链镜像/例程标志按快照实差
         // 判定；marks 的**显式写入**（含宏体间接 `\mark`）按词法依赖加闸——
         // 点火时的 rotate_marks 不算（注入期页面装配会重放它）。
-        let ship_writes = side_before.as_ref().is_some_and(|pre| {
-            !pre.ship_visible_eq(&sink_builder(&mut self.expander).side_effects())
-        }) || self.deps_touch_cs(&deps, &["mark", "marks", "vsplit"]);
+        let ship_writes =
+            ship_state_writes || self.deps_touch_cs(&deps, MARKS_WRITER_CS);
+        // 段状态中性 ⇒ 段前/段后语义同一 eqtb：此刻（post 态，含已合并的
+        // `\input` 文件词法依赖）算出的闭包六类即判定期也会得出的答案。
+        let deps_flags = state_neutral.then(|| {
+            let closure = self.dep_closure(&deps);
+            DepFlags::from_closure(&closure, &self.expander)
+        });
         // 段后边界的 expand 半边复用该段 post（状态刚录到同一处，无需再捕获）。
         let exp_hint = std::rc::Rc::clone(&record_post);
         // 返回值：调用方用作下一执行段的 pre 共享源（`Rc` 克隆，非快照复制）。
@@ -2215,6 +2429,7 @@ impl IncrementalTypesetter {
                 record_exp,
                 record_post,
                 deps,
+                deps_flags,
                 state_neutral,
                 side_neutral,
                 side_pre: side_before,

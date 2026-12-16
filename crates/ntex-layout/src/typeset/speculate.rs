@@ -479,6 +479,12 @@ impl IncrementalTypesetter {
         if let Some(state) = &state {
             let deps =
                 lex_deps(source).attach_versions(self.expander.intern(), self.expander.eqtb());
+            // 采纳段的状态中性（record_exp == record_post == 采纳时活状态）⇒
+            // 闭包六类在活状态上精确（顺序中性段同口径）。
+            let deps_flags = Some(DepFlags::from_closure(
+                &self.dep_closure(&deps),
+                &self.expander,
+            ));
             self.cache[j] = Some(SegmentCache {
                 vfs_reads: None,
                 contrib: full,
@@ -488,6 +494,7 @@ impl IncrementalTypesetter {
                 record_exp: std::rc::Rc::clone(state),
                 record_post: std::rc::Rc::clone(state),
                 deps,
+                deps_flags,
                 state_neutral: true,
                 // 投机采纳段本身未在主线程执行任何 token（副作用由注入时的
                 // 页面装配按活状态产生，属实时结果），视为副作用中性。
