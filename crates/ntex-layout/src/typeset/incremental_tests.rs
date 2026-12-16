@@ -476,9 +476,15 @@ mod incremental_tests {
             // 增量：编译基线文档 → 编辑中段 → 增量重生
             let (mut it, _) = pipeline_compile(&doc);
             let seg_count = it.segments().len();
+            if std::env::var_os("NTEX_INCR_PROFILE").is_some() {
+                super::incr_phase_reset();
+            }
             let t = Instant::now();
             let out = it.edit(mid, &new_text).expect("增量编辑");
             let inc = t.elapsed();
+            if std::env::var_os("NTEX_INCR_PROFILE").is_some() {
+                super::incr_phase_report();
+            }
             assert_eq!(&out.pages, &reference.0, "基准口径 A：增量 != 全量（页面）");
             assert_eq!(&out.fonts, &reference.1, "基准口径 A：增量 != 全量（字体表）");
             let n_pages = out.pages.len();

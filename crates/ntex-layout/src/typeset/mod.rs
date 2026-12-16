@@ -1322,6 +1322,8 @@ impl NodeBuilder {
     }
 
     fn append(&mut self, node: Node) {
+        #[cfg(test)]
+        let __probe_pro = std::time::Instant::now();
         // 诊断：节点增长监控（TRIP L338 `\halign` 内挂死 = 列表无限增长 OOM；
         // 死循环在 layout 侧不经 process_one，VM 看门狗不计数）。
         self.io_state.nodes_appended += 1;
@@ -1352,7 +1354,11 @@ impl NodeBuilder {
                 b.shift = v;
             }
         }
+        #[cfg(test)]
+        let __probe_rec = std::time::Instant::now();
         self.record_main_node(&node);
+        #[cfg(test)]
+        append_probe_record(2, __probe_rec.elapsed().as_nanos());
         self.lists.last_mut().expect("列表栈非空").push(node);
         // watchdog 打印须在 push 之后：last_rank = top_len - 1 才指向刚追加的节点
         // （push 前打印会差一位，review F1）。非 Char 节点也刷新 last_tag，见上。
@@ -1372,6 +1378,10 @@ impl NodeBuilder {
         // M3-5-2：顶层垂直模式追加后运行页面构建器（TeX build_page 的触发点）。
         // 增量（feed_one）：每产出一页即暂停——若定义了输出例程，让引擎在 token
         // 边界执行例程（ship box255）后再继续；未定义时页面直通 shipped。
+        #[cfg(test)]
+        append_probe_record(0, __probe_pro.elapsed().as_nanos());
+        #[cfg(test)]
+        let __probe_feed = std::time::Instant::now();
         if self.page_state.pagination
             && !self.page_state.defer_page_feed
             && self.mode() == Mode::Vertical
@@ -1379,6 +1389,8 @@ impl NodeBuilder {
         {
             self.feed_page_builder_once();
         }
+        #[cfg(test)]
+        append_probe_record(1, __probe_feed.elapsed().as_nanos());
     }
 
     fn feed_page_builder_once(&mut self) {

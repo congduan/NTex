@@ -225,13 +225,14 @@ type VfsSnapshot = Vec<(String, Option<Vec<u8>>)>;
 #[cfg(test)]
 thread_local! {
     static INCR_PROFILE_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static INCR_PHASES: std::cell::RefCell<[(u128, u32); 9]> =
-        const { std::cell::RefCell::new([(0, 0); 9]) };
+    static INCR_PHASES: std::cell::RefCell<[(u128, u32); 20]> =
+        const { std::cell::RefCell::new([(0, 0); 20]) };
 }
 
 #[cfg(test)]
 fn incr_phase_reset() {
-    INCR_PHASES.with(|p| *p.borrow_mut() = [(0, 0); 9]);
+    INCR_PHASES.with(|p| *p.borrow_mut() = [(0, 0); 20]);
+    APPEND_PROBE.with(|p| *p.borrow_mut() = [(0, 0); 4]);
     INCR_PROFILE_ENABLED.with(|enabled| enabled.set(true));
 }
 
@@ -252,14 +253,39 @@ fn incr_strict_link(on: bool) {
 #[cfg(test)]
 fn incr_phase_report() {
     INCR_PROFILE_ENABLED.with(|enabled| enabled.set(false));
-    const NAMES: [&str; 9] = [
+    const NAMES: [&str; 20] = [
         "pre snapshot", "lex deps", "expand run", "post snapshot", "neutral compare",
         "side boundary", "layout rollback", "reuse verdict", "chain delta",
+        "contrib clone", "inject block", "capture boundary", "append node",
+        "seed params", "append loop", "restore side", "marks capture+restore", "vfs snapshot", "finish doc", "rollback restore",
     ];
     INCR_PHASES.with(|p| {
         for (name, (ns, count)) in NAMES.iter().zip(p.borrow().iter()) {
             println!("phase {name}: {ns} ns / {count} calls");
         }
+    });
+    APPEND_PROBE.with(|p| {
+        for (name, (ns, count)) in ["append prologue", "append feed", "record main", "bounds assign"]
+            .iter()
+            .zip(p.borrow().iter())
+        {
+            println!("probe {name}: {ns} ns / {count} calls");
+        }
+    });
+}
+
+#[cfg(test)]
+thread_local! {
+    static APPEND_PROBE: std::cell::RefCell<[(u128, u32); 4]> =
+        const { std::cell::RefCell::new([(0, 0); 4]) };
+}
+
+#[cfg(test)]
+fn append_probe_record(slot: usize, ns: u128) {
+    APPEND_PROBE.with(|p| {
+        let mut p = p.borrow_mut();
+        p[slot].0 += ns;
+        p[slot].1 += 1;
     });
 }
 
@@ -534,6 +560,22 @@ impl MarksSnapshot {
         p.marks_split_first_tokens = self.split_first_tokens;
         p.marks_split_bot = self.split_bot;
         p.marks_split_bot_tokens = self.split_bot_tokens;
+    }
+
+    /// 把 marks 字段写进段后副作用快照（[`SideEffects`] 的 marks 面）。
+    fn write_into_side(self, s: &mut SideEffects) {
+        s.marks_top = self.top;
+        s.marks_top_tokens = self.top_tokens;
+        s.marks_first = self.first;
+        s.marks_first_tokens = self.first_tokens;
+        s.marks_bot = self.bot;
+        s.marks_bot_tokens = self.bot_tokens;
+        s.marks_split_top = self.split_top;
+        s.marks_split_top_tokens = self.split_top_tokens;
+        s.marks_split_first = self.split_first;
+        s.marks_split_first_tokens = self.split_first_tokens;
+        s.marks_split_bot = self.split_bot;
+        s.marks_split_bot_tokens = self.split_bot_tokens;
     }
 }
 
@@ -1460,23 +1502,31 @@ impl IncrementalTypesetter {
         self.rejects = vec![None; n];
         // 1) 回滚到段 start 前（expand 检查点整体还原 + 排版状态整体还原 +
         //    shipped 截断——之后页面的逐位一致由重放重新装配保证）。
+        incr_timed!(19, {
         {
-            let (exp, layout, vfs) = {
+            // 借而非克隆回滚点的 layout（原先把 `LayoutBoundary` 整份克隆一次，
+            // `restore_full` 内部再克隆 `self.builder` —— 两次整份 builder 深拷贝，
+            // 第二十八刀实测占改正文增量 ~5%）：`bounds` 与 `expander` 是互不
+            // 相干的字段，直接分字段借用即可，回滚点本体留在 `bounds[start]` 供
+            // 后续 edit 复用。
+            let (exp, vfs) = {
                 let rp = self.bounds[start]
                     .as_ref()
                     .and_then(|b| b.rollback.as_ref())
                     .expect("上方已筛选回滚点");
-                (
-                    std::rc::Rc::clone(&rp.exp),
-                    rp.layout.clone(),
-                    rp.vfs.clone(),
-                )
+                (std::rc::Rc::clone(&rp.exp), rp.vfs.clone())
             };
             exp.restore_to(&mut self.expander);
-            layout.restore_full(sink_builder(&mut self.expander));
+            self.bounds[start]
+                .as_ref()
+                .and_then(|b| b.rollback.as_ref())
+                .expect("上方已筛选回滚点")
+                .layout
+                .restore_full(sink_builder(&mut self.expander));
             // VFS 写侧先按回滚点还原，再重放——前段写保留，重放段只写一次。
             self.vfs_restore(vfs.as_ref())?;
         }
+        });
         // UTF-8 输入默认与全量入口同口径（用户源里显式的 \utfinputmode=0 仍
         // 后写覆盖）。**放在回滚之后**：回滚把 expander 整体还原成检查点时刻的
         // 状态（含 \utfinputmode），入口的 apply 必须先于本次重放、后于还原。
@@ -1645,7 +1695,7 @@ impl IncrementalTypesetter {
                         None => self.deps_touch_cs(&cache.deps, MARKS_WRITER_CS),
                     }
             };
-            let contrib = self.cache[j].as_ref().expect("已判可复用").contrib.clone();
+            let contrib = incr_timed!(9, self.cache[j].as_ref().expect("已判可复用").contrib.clone());
             // `\output` 复用：注入前留 builder 守卫——页面可能在段**中途**填满
             // （录制时该段无点火，编辑改变页高后可能跨页），检出即回退到守卫并
             // 改走执行路径。注入只动 builder、不动 expander，守卫是一次 `Clone`
@@ -1653,13 +1703,16 @@ impl IncrementalTypesetter {
             let guard = (verdict == ReuseVerdict::OutputSynced)
                 .then(|| sink_builder(&mut self.expander).clone());
             let mut mid_segment_fire = false;
+            // 同步态复用后需要写回边界的 marks（见
+            // [`Self::refresh_boundary_after_synced_reuse`]）。
+            let mut live_marks_boundary: Option<MarksSnapshot> = None;
             // 段后排版边界（注入前用它的参数镜像、注入后整体对齐）。
             let post_side = self
                 .bounds
                 .get(j + 1)
                 .and_then(|b| b.as_ref())
                 .map(|b| &b.side);
-            {
+            incr_timed!(10, {
                 let b = sink_builder(&mut self.expander);
                 // 注入前先把页构建器可见的参数面与 insert 寄存器镜像推到该段**执行后**的值：缓存
                 // 节点流是段内执行时产出的（`\vsize`/`\hsize`/罚分那时已生效），
@@ -1672,41 +1725,47 @@ impl IncrementalTypesetter {
                         // 依赖判定复用（DepsCleared）段状态中性 ⇒ 净状态不变（段内
                         // 可能临时写过并已恢复），insert 镜像保持活值（编辑过的
                         // 无关类不能回写旧快照）。
-                        b.seed_params_for_injection(side, verdict == ReuseVerdict::Synced);
+                        incr_timed!(13, b.seed_params_for_injection(side, verdict == ReuseVerdict::Synced));
                     }
                 }
                 let total = contrib.len();
-                for (i, node) in contrib.into_iter().enumerate() {
-                    b.append(node);
-                    // `\output` 文档：该段录制时无页面点火（`side_neutral` 前提），
-                    // 注入时编辑已改变页高——若页面在本段节点流**中途**填满，剩余
-                    // 节点是在例程未执行的状态下产出的；全量语义会先执行例程再产出
-                    // 后续 token。检出即回退（见下）。
-                    if verdict == ReuseVerdict::OutputSynced
-                        && i + 1 < total
-                        && !b.page_state.pending_pages.is_empty()
-                    {
-                        mid_segment_fire = true;
-                        break;
+                incr_timed!(14, {
+                    for (i, node) in contrib.into_iter().enumerate() {
+                        incr_timed!(12, b.append(node));
+                        // `\output` 文档：该段录制时无页面点火（`side_neutral` 前提），
+                        // 注入时编辑已改变页高——若页面在本段节点流**中途**填满，剩余
+                        // 节点是在例程未执行的状态下产出的；全量语义会先执行例程再产出
+                        // 后续 token。检出即回退（见下）。
+                        if verdict == ReuseVerdict::OutputSynced
+                            && i + 1 < total
+                            && !b.page_state.pending_pages.is_empty()
+                        {
+                            mid_segment_fire = true;
+                            break;
+                        }
                     }
-                }
+                });
                 // 排版副作用字段对齐到该段执行后的样子（主列表/页面构建器/
                 // shipped 保留注入重算的结果）。输出例程路径例外：段内本无例程
                 // 点火（双中性前提），注入可能新点火例程，活副作用即权威。
                 if verdict != ReuseVerdict::OutputSynced {
-                    let live_marks = (!restore_cached_marks).then(|| MarksSnapshot::capture(b));
+                    let live_marks =
+                        (!restore_cached_marks).then(|| incr_timed!(16, MarksSnapshot::capture(b)));
                     let side = &self
                         .bounds
                         .get(j + 1)
                         .and_then(|b| b.as_ref())
                         .ok_or_else(|| Error::invalid_input("无段后排版边界检查点"))?
                         .side;
-                    b.restore_side_effects(side, verdict == ReuseVerdict::Synced);
+                    incr_timed!(15, b.restore_side_effects(side, verdict == ReuseVerdict::Synced));
                     if let Some(marks) = live_marks {
-                        marks.restore_into(b);
+                        if verdict == ReuseVerdict::Synced {
+                            live_marks_boundary = Some(marks.clone());
+                        }
+                        incr_timed!(16, marks.restore_into(b));
                     }
                 }
-            }
+            });
             if mid_segment_fire {
                 // 段内中途点火：回退到段前 builder，改走执行路径重新产出该段。
                 // **不重放前段**——前段执行的 `\write`/`\message` 已落到 VFS/转录，
@@ -1872,10 +1931,17 @@ impl IncrementalTypesetter {
             // 中性段不还原时两者分叉，回滚点带旧状态 = 后续 `edit` 回滚丢掉
             // 重放链上的宏改动。
             let exp_hint = prev_post.clone();
-            self.capture_boundary(j + 1, false, exp_hint);
+            if verdict == ReuseVerdict::Synced {
+                incr_timed!(
+                    11,
+                    self.refresh_boundary_after_synced_reuse(j + 1, exp_hint, live_marks_boundary)
+                );
+            } else {
+                incr_timed!(11, self.capture_boundary(j + 1, false, exp_hint));
+            }
             self.stats.reused += 1;
         }
-        let out = self.finish_doc()?;
+        let out = incr_timed!(18, self.finish_doc())?;
         self.stats.restarts = restarts;
         Ok(out)
     }
@@ -2408,12 +2474,69 @@ impl IncrementalTypesetter {
                 None => std::rc::Rc::new(StateSnapshot::capture(&self.expander)),
             };
             let layout = incr_timed!(6, LayoutBoundary::capture(self.builder_mut()));
-            let vfs = self.vfs_snapshot();
+            let vfs = incr_timed!(17, self.vfs_snapshot());
             Some(RollbackPoint { exp, layout, vfs })
         } else {
             None
         };
+        #[cfg(test)]
+        let __probe_assign = std::time::Instant::now();
         self.bounds[at] = Some(DocBoundary { side, rollback });
+        #[cfg(test)]
+        append_probe_record(3, __probe_assign.elapsed().as_nanos());
+    }
+
+    /// 同步态（`Synced`）复用后的段边界刷新：注入路径已用
+    /// [`NodeBuilder::restore_side_effects`] 把活 builder 的副作用字段精确还原成
+    /// 该段录制时的段后快照（就是 `bounds[at].side` 本身），只有
+    /// `!restore_cached_marks` 保留的活 marks 会与快照不同（由调用方传入，
+    /// 写回 marks 面）。因此无需再整份 `side_effects()` 捕获与 `DocBoundary`
+    /// 重装（第二十八刀实测：改正文增量 111 段复用里这两项 + 旧边界释放占
+    /// ~6%），只按回滚密度刷新活 `LayoutBoundary`。
+    ///
+    /// 回滚点仍必须刷新：回滚点之后编辑改变页高/断点，页面构建器当前页已随
+    /// 本轮重放变化，旧回滚点不能再用。非密度边界不残留回滚点
+    /// （`capture_boundary` 只在相同条件创建）。
+    fn refresh_boundary_after_synced_reuse(
+        &mut self,
+        at: usize,
+        exp_hint: Option<std::rc::Rc<StateSnapshot>>,
+        marks: Option<MarksSnapshot>,
+    ) {
+        if self.bounds.get(at).and_then(|b| b.as_ref()).is_none() {
+            // 防御：边界缺失（不应发生于正常 compile 后）→ 走完整捕获。
+            self.capture_boundary(at, false, exp_hint);
+            return;
+        }
+        let need_rollback = at % ROLLBACK_EVERY == 0 || at == self.segments.len();
+        if !need_rollback
+            && self.bounds[at]
+                .as_ref()
+                .is_some_and(|b| b.rollback.is_some())
+        {
+            // 防御：非密度边界残留回滚点（理论不可达）→ 整份捕获覆盖。
+            // 此时 builder 的 marks 已是活值，捕获结果准确。
+            self.capture_boundary(at, false, exp_hint);
+            return;
+        }
+        let rollback = need_rollback.then(|| {
+            let exp = match exp_hint {
+                Some(s) => s,
+                None => std::rc::Rc::new(StateSnapshot::capture(&self.expander)),
+            };
+            let layout = LayoutBoundary::capture(self.builder_mut());
+            let vfs = self.vfs_snapshot();
+            RollbackPoint { exp, layout, vfs }
+        });
+        let doc = self.bounds[at].as_mut().expect("上方已判边界存在");
+        if let Some(marks) = marks {
+            marks.write_into_side(&mut doc.side);
+        }
+        if let Some(rp) = rollback {
+            doc.rollback = Some(rp);
+        } else {
+            debug_assert!(doc.rollback.is_none(), "非回滚密度边界不应残留回滚点");
+        }
     }
 
     /// 撤销段 `j` 之后各边界的回滚点（本轮重放未经过它们，内容已过期）。

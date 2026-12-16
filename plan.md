@@ -1063,6 +1063,19 @@ fuzz quick 7 / deep 7（串行 165.46s）、clippy（排除 GUI）/ fmt / TRIP 1
 宏包 13/13 全绿。见
 [战报](docs/archive/m5-stage6-blade27-params-attribution-2026-12-17.md)。
 
+**阶段六第二十八刀（2026-12-17，同步态复用边界刷新免整份捕获 + 回滚点借用）**：
+`edit()` 回滚段 `bounds[start].rollback.layout` 由「整份克隆 + `restore_full` 内部再克隆」
+改为分字段借用直接调 `restore_full`；`verdict == Synced` 复用后新增
+`refresh_boundary_after_synced_reuse`——保留 `bounds[at].side`（`restore_side_effects(side,true)`
+66 字段对称还原已证明活值==side），仅回写 `!restore_cached_marks` 分支的活 marks（`MarksSnapshot::write_into_side`
+12 字段），回滚点仍按 `ROLLBACK_EVERY` 密度重建并覆盖旧值（缺失/残留回落完整捕获）；非 Synced
+路径仍 `capture_boundary`。测试侧剖析扩 20 槽 + append 4 探针（全 `#[cfg(test)]`）。A/B 实测
+（dev，169 段改正文）：增量 12.62→12.34–12.36 ms（14.5x→15.0–15.8x），`side boundary` 228µs→6µs、
+`capture boundary` 1.66→1.19 ms，合计 ~5.6%；语义零变化。Codex 只读 review「可继续」无阻塞项。
+门禁：core 639 / layout 430、fuzz quick 7 / deep 7（160.53s）、clippy / fmt / TRIP 177B+750B SHA /
+宏包 13/13 全绿。见
+[战报](docs/archive/m5-stage6-blade28-boundary-refresh-2026-12-17.md)。
+
 **阶段六待办**（= M5 全部剩余项）：
 
 1. ~~检查点捕获增量维护~~ → 首刀已落（InsertRegs CoW，加速比 4.3x/1.1x →
