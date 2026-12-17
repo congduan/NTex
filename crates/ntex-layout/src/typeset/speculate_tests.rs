@@ -35,6 +35,14 @@ mod spec_tests {
         if p.join("cmr10.tfm").exists() {
             std::env::set_var("NTEX_TFM_DIR", &p);
             let _ = TFM_DIR.set(());
+            return;
+        }
+        // CI/无宿主 TeX 环境：回落到仓库自带 assets/tfm（与 ntex-font::find_tfm 同口径），
+        // 否则字框退化成 nullfont 零度量、分页数翻转，增量测试整片假红。
+        let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/tfm");
+        if repo.join("cmr10.tfm").exists() {
+            std::env::set_var("NTEX_TFM_DIR", &repo);
+            let _ = TFM_DIR.set(());
         }
     }
 
