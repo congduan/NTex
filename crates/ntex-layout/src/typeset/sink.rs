@@ -1420,9 +1420,29 @@ fn align_fin(params: ntex_core::param::Params, dir: AlignDir, mut ctx: AlignCtx)
 /// 仍按各自包含盒在出货端解析（那条路没变）。
 fn resolve_row_rule_dims(row: &mut crate::node::BoxNode) {
     let (row_h, row_d) = (row.height, row.depth);
-    for child in row.children.iter_mut() {
+    // 无 null 高深规则时不做 `make_mut`——共享子盒在此处会被 CoW 整份复制
+    // （第三十刀：普通表格行不该因这一遍只读扫描付分离代价）。
+    let has_null_rule = |children: &[Node]| {
+        children.iter().any(|n| {
+            matches!(
+                n,
+                Node::Rule { height, depth, .. }
+                    if *height == ntex_core::NULL_FLAG || *depth == ntex_core::NULL_FLAG
+            )
+        })
+    };
+    if !row.children.iter().any(|child| {
+        let Node::Box(cell) = child else { return false };
+        has_null_rule(&cell.children)
+    }) {
+        return;
+    }
+    for child in std::rc::Rc::make_mut(&mut row.children).iter_mut() {
         let Node::Box(cell) = child else { continue };
-        for n in cell.children.iter_mut() {
+        if !has_null_rule(&cell.children) {
+            continue;
+        }
+        for n in std::rc::Rc::make_mut(&mut cell.children).iter_mut() {
             if let Node::Rule { height, depth, .. } = n {
                 if *height == ntex_core::NULL_FLAG {
                     *height = row_h;

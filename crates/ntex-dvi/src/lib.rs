@@ -222,7 +222,7 @@ impl<'a> Writer<'a> {
         self.enter_box();
         let save_loc = self.out.len();
         let base_line = self.cur_v;
-        for n in &bx.children {
+        for n in bx.children.iter() {
             match n {
                 Node::Char {
                     font,
@@ -334,7 +334,7 @@ impl<'a> Writer<'a> {
         let save_loc = self.out.len();
         let left_edge = self.cur_h;
         self.cur_v -= bx.height; // 顶 = 参考点 − height
-        for n in &bx.children {
+        for n in bx.children.iter() {
             match n {
                 Node::Box(inner) => {
                     if inner.children.is_empty() {
@@ -843,11 +843,11 @@ mod tests {
             height: 40,
             depth: 5,
             shift: 0,
-            children: vec![Node::Rule {
+            children: std::rc::Rc::new(vec![Node::Rule {
                 width: 30,
                 height: ntex_layout::NULL_FLAG,
                 depth: ntex_layout::NULL_FLAG,
-            }],
+            }]),
         };
         let dvi = write_dvi(&[page], &fonts);
         assert!(

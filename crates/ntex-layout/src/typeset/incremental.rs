@@ -2549,8 +2549,8 @@ impl IncrementalTypesetter {
                 Some(s) => s,
                 None => std::rc::Rc::new(StateSnapshot::capture(&self.expander)),
             };
-            let layout = LayoutBoundary::capture(self.builder_mut());
-            let vfs = self.vfs_snapshot();
+            let layout = incr_timed!(6, LayoutBoundary::capture(self.builder_mut()));
+            let vfs = incr_timed!(17, self.vfs_snapshot());
             RollbackPoint { exp, layout, vfs }
         });
         // 先读 builder，再借 bounds；只复制 restore(false) 明确保留的两面。

@@ -922,7 +922,7 @@ impl PageBuilder {
             }
             Node::Adjust { body } => {
                 contrib.remove(0);
-                contrib.splice(0..0, body.children);
+                contrib.splice(0..0, std::rc::Rc::unwrap_or_clone(body.children));
                 Outcome::Continue
             }
             // mark/leaders 等：直接入页（不参与断点与测量）
@@ -1263,9 +1263,9 @@ impl PageBuilder {
             depth: d,
             shift: 0,
             // 页前 `cut` 个贡献的所有权直接移入 box255（`drain`），不再 `to_vec()`
-            // 深拷贝——`BoxNode::children` 是整棵行盒子树，每页一次全量深拷贝
-            // 是页面装配的主要开销（M5 阶段六第三刀）。
-            children: self.page.drain(..cut).collect(),
+            // 深拷贝——每页一次全量深拷贝曾是页面装配的主要开销（M5 阶段六第三刀）；
+            // `children` 现在是 `Rc<Vec<Node>>`，行盒内容可跨页共享（第三十刀）。
+            children: std::rc::Rc::new(self.page.drain(..cut).collect()),
         }
     }
 
@@ -1348,7 +1348,7 @@ mod named_glue_tests {
                 height: 10,
                 depth: 0,
                 shift: 0,
-                children: vec![],
+                children: std::rc::Rc::new(vec![]),
             })
         };
         let baseline = || Node::Glue {

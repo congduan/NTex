@@ -888,7 +888,7 @@ use super::*;
         let mut inserts = 0;
         let mut found_width = 0i64;
         let mut found_stretch = 0i64;
-        for n in &line.children {
+        for n in line.children.iter() {
             if let Node::Glue {
                 name: Some("medmuskip"),
                 width,
@@ -930,7 +930,7 @@ use super::*;
         let main = typeset(src).unwrap();
         let line = as_box(&main[0]);
         let mut found = Vec::new();
-        for n in &line.children {
+        for n in line.children.iter() {
             if let Node::Glue {
                 name: Some("thickmuskip"),
                 width,
@@ -1101,7 +1101,7 @@ use super::*;
         // 行 = x + kern + ( 1 ) ：kern 使编号右缘 = z = 400sp
         let mut kern: Option<i64> = None;
         let mut chars: Vec<u32> = Vec::new();
-        for n in &b.children {
+        for n in b.children.iter() {
             match n {
                 Node::Kern { width } => kern = Some(*width),
                 Node::Char { charcode, .. } => chars.push(*charcode),
@@ -1125,7 +1125,7 @@ use super::*;
         let main = typeset(r"\hsize 400sp $$x\leqno(2)$$").unwrap();
         let b = as_box(&main[2]);
         let mut seq: Vec<String> = Vec::new();
-        for n in &b.children {
+        for n in b.children.iter() {
             match n {
                 Node::Kern { .. } => seq.push("kern".into()),
                 Node::Char { charcode, .. } => {

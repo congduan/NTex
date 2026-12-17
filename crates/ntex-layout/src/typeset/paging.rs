@@ -80,7 +80,7 @@ impl NodeBuilder {
         }
         let mut moved: Vec<(usize, BoxNode)> = Vec::new();
         let mut children = Vec::with_capacity(p.children.len());
-        for n in std::mem::take(&mut p.children) {
+        for n in std::rc::Rc::unwrap_or_clone(std::mem::take(&mut p.children)) {
             match n {
                 // 体已排版的 ins 节点：剥壳，vlist 子树按序进累积盒
                 // （tex.web fire_up：box(n):=vpackage(ins_ptr(p),…)）
@@ -90,7 +90,7 @@ impl NodeBuilder {
                 other => children.push(other),
             }
         }
-        p.children = children;
+        p.children = std::rc::Rc::new(children);
         for (class, body) in moved {
             let slot = self.box_view(class).cloned();
             // tex.web ensure_vbox：累积盒只许是 vbox；本实现遇 hbox/异型直接重建
@@ -100,7 +100,7 @@ impl NodeBuilder {
                 Some(b) if b.kind == BoxKind::VBox => b,
                 _ => BoxNode::new_vbox(Vec::new()),
             };
-            b.children.extend(body.children);
+            std::rc::Rc::make_mut(&mut b.children).extend(std::rc::Rc::unwrap_or_clone(body.children));
             // 体子树换过（多个 insert / 同页多次 insert）→ 重算自然高深与宽度
             // （tex.web fire_up：box(n):=vpackage(...)——与 vpack 同一宽度口径）
             let d = vbox_dimensions(&b.children);

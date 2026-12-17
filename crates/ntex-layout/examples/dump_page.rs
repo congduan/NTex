@@ -14,7 +14,7 @@ fn describe(node: &Node, depth: usize) {
                 b.depth as f64 / 65536.0,
                 b.shift as f64 / 65536.0
             );
-            for c in &b.children {
+            for c in b.children.iter() {
                 describe(c, depth + 1);
             }
         }
@@ -44,7 +44,7 @@ fn main() {
             i + 1,
             p.height as f64 / 65536.0
         );
-        for c in &p.children {
+        for c in p.children.iter() {
             describe(c, 1);
         }
     }

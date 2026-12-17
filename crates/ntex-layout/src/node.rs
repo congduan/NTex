@@ -94,7 +94,8 @@ pub struct BoxNode {
     pub depth: i64,
     /// 参考点位移（sp），默认 0。
     pub shift: i64,
-    pub children: Vec<Node>,
+    /// 子节点写时复制；克隆盒子共享内容，写入须经 `Rc::make_mut`。
+    pub children: std::rc::Rc<Vec<Node>>,
 }
 
 impl BoxNode {
@@ -107,7 +108,7 @@ impl BoxNode {
             height: d.height,
             depth: d.depth,
             shift: 0,
-            children,
+            children: std::rc::Rc::new(children),
         }
     }
 
@@ -120,7 +121,7 @@ impl BoxNode {
             height: d.height,
             depth: d.depth,
             shift: 0,
-            children,
+            children: std::rc::Rc::new(children),
         }
     }
 
@@ -1031,8 +1032,20 @@ pub fn hpack(children: &[Node], width: i64) -> BoxNode {
         height: natural.height,
         depth: natural.depth,
         shift: 0,
-        children: out,
+        children: std::rc::Rc::new(out),
     }
+}
+
+/// 子树是否含引导符（`Node::Leaders`）——`materialize_leaders` 的只读快查。
+///
+/// 与 `materialize_leaders` 的递归范围一致：只下降 `Node::Box`；遇 `Node::Leaders`
+/// 即返回 true（无需进入引导单元内部——物化慢路径会处理其 inner）。
+fn has_leaders(b: &BoxNode) -> bool {
+    b.children.iter().any(|n| match n {
+        Node::Leaders { .. } => true,
+        Node::Box(inner) => has_leaders(inner),
+        _ => false,
+    })
 }
 
 /// shipout 物化引导符（tex.web §623-629 `hlist_out`/`vlist_out` leader 分支）：
@@ -1041,10 +1054,16 @@ pub fn hpack(children: &[Node], width: i64) -> BoxNode {
 /// 引导节点 width 已由 `hpack` 结算（NTex 盒子不存 glue_set），直接当区域宽；
 /// 不做 tex.web 的 `rule_wd+10`/`edge-10` 补偿（定点算术的浮点容差手段）。
 pub fn materialize_leaders(b: &mut BoxNode) {
+    // 快速路径：无引导符的子树无需重写——未物化内容与现有内容逐节点等价，
+    // 而重建会经 `Rc::make_mut` 在共享子树（增量复用注入的行盒）上触发
+    // CoW 整份拷贝（第三十刀实测每页 2x 开销）。
+    if !has_leaders(b) {
+        return;
+    }
     let horiz = b.kind == BoxKind::HBox;
     let mut out: Vec<Node> = Vec::with_capacity(b.children.len());
     let mut cur = 0i64; // 盒内相对光标（tex.web cur_h−left_edge / cur_v−top_edge）
-    for c in b.children.drain(..) {
+    for c in std::rc::Rc::make_mut(&mut b.children).drain(..) {
         match c {
             Node::Leaders {
                 kind, inner, width, ..
@@ -1112,13 +1131,103 @@ pub fn materialize_leaders(b: &mut BoxNode) {
             }
         }
     }
-    b.children = out;
+    b.children = std::rc::Rc::new(out);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ntex_core::register::SP_PER_PT;
+
+    #[test]
+    fn box_children_clone_shares_then_detaches_on_write() {
+        let a = Node::Box(BoxNode::new_hbox(vec![
+            char_of(10, 7, 2),
+            char_of(20, 8, 3),
+        ]));
+        let mut b = a.clone();
+        let (Node::Box(a), Node::Box(b)) = (&a, &mut b) else {
+            panic!("应为行盒");
+        };
+        assert!(std::rc::Rc::ptr_eq(&a.children, &b.children));
+        assert_eq!(a, b);
+        std::rc::Rc::make_mut(&mut b.children)[0] = char_of(30, 9, 4);
+        assert!(!std::rc::Rc::ptr_eq(&a.children, &b.children));
+        assert_eq!(a.children[0], char_of(10, 7, 2));
+        assert_eq!(b.children[0], char_of(30, 9, 4));
+        assert_eq!(a.children[1], b.children[1]);
+    }
+
+    #[test]
+    fn materialize_leaders_keeps_shared_children_when_absent() {
+        let mut a = BoxNode::new_hbox(vec![char_of(10, 7, 2), char_of(20, 8, 3)]);
+        let before = a.children.clone();
+        let snapshot = a.clone();
+        materialize_leaders(&mut a);
+        // 无引导符的子树不重写：共享句柄不得被 CoW 分离（第三十刀每页 2x 开销锁）。
+        assert!(std::rc::Rc::ptr_eq(&before, &a.children));
+        assert_eq!(a, snapshot);
+    }
+
+    #[test]
+    fn materialize_leaders_cow_detaches_shared_tree() {
+        let unit = Node::Box(BoxNode::new_hbox(vec![char_of(10, 5, 0)]));
+        let mut a = BoxNode::new_hbox(vec![Node::Leaders {
+            kind: LeadersKind::Leaders,
+            inner: Box::new(unit),
+            width: 30,
+            stretch: 0,
+            shrink: 0,
+            stretch_order: 0,
+            shrink_order: 0,
+        }]);
+        let orig = a.clone(); // 共享 children Rc
+        materialize_leaders(&mut a);
+        // 有引导符时必须经 make_mut 分离并展开为 3 份单元，共享方原样保留。
+        assert!(!std::rc::Rc::ptr_eq(&orig.children, &a.children));
+        assert_eq!(a.children.len(), 3);
+        assert!(a.children.iter().all(|n| matches!(n, Node::Box(_))));
+        assert_eq!(orig.children.len(), 1);
+        assert!(matches!(orig.children[0], Node::Leaders { .. }));
+    }
+
+    #[test]
+    fn materialize_leaders_reaches_nested_box_and_preserves_shared_branch() {
+        let leader = Node::Leaders {
+            kind: LeadersKind::Leaders,
+            inner: Box::new(Node::Box(BoxNode::new_hbox(vec![char_of(10, 5, 0)]))),
+            width: 25,
+            stretch: 0,
+            shrink: 0,
+            stretch_order: 0,
+            shrink_order: 0,
+        };
+        let nested = BoxNode::new_hbox(vec![leader]);
+        let mut root = BoxNode::new_hbox(vec![Node::Box(nested.clone()), Node::Box(nested)]);
+        let shared = root.clone();
+        materialize_leaders(&mut root);
+        // 普通子盒内的 leaders 也要物化；外层共享句柄分离，原快照保持未物化。
+        assert!(!std::rc::Rc::ptr_eq(&shared.children, &root.children));
+        let nodes: Vec<&BoxNode> = root
+            .children
+            .iter()
+            .map(|n| match n {
+                Node::Box(b) => b,
+                _ => panic!("应全为盒子"),
+            })
+            .collect();
+        for b in &nodes {
+            assert_eq!(b.children.len(), 3); // 2 份单元 + 剩余 5sp kern
+            assert!(!b.children.iter().any(|c| matches!(c, Node::Leaders { .. })));
+        }
+        let Node::Box(orig_first) = &shared.children[0] else {
+            panic!("共享方应为盒子");
+        };
+        assert!(matches!(orig_first.children[0], Node::Leaders { .. }));
+        assert!(
+            matches!(shared.children[1], Node::Box(ref b) if matches!(b.children[0], Node::Leaders { .. }))
+        );
+    }
 
     fn char_of(w: i64, h: i64, d: i64) -> Node {
         Node::Char {
@@ -1360,7 +1469,7 @@ mod tests {
         // 故顶盒 = hbox A + (-101) + (-100)，-1000 是 q 被排除。
         // 旧期望「顶盒 pop 掉 penalties」是余量侧 prune 的误提前，被 GT 反证。
         assert_eq!(
-            top.children,
+            *top.children,
             vec![
                 first,
                 Node::Penalty { penalty: -101 },
@@ -1496,7 +1605,7 @@ mod tests {
             height: 2677 * pt / 10,
             depth: 0,
             shift: 0,
-            children: vec![],
+            children: std::rc::Rc::new(vec![]),
         };
         let body = BoxNode::new_vbox(vec![
             Node::Glue {

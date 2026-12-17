@@ -884,7 +884,7 @@ impl NodeBuilder {
                 // leading kern raises the mark without moving the nucleus.
                 if box_node.height < nucleus_height {
                     let compensation = nucleus_height - box_node.height;
-                    box_node.children.insert(0, Node::Kern { width: compensation });
+                    std::rc::Rc::make_mut(&mut box_node.children).insert(0, Node::Kern { width: compensation });
                     box_node.height = nucleus_height;
                 }
                 vec![Node::Box(box_node)]
@@ -1055,7 +1055,7 @@ impl NodeBuilder {
             height: 0,
             depth: 0,
             shift: -axis,
-            children: Vec::new(),
+            children: std::rc::Rc::new(Vec::new()),
         };
         let kids = vec![
             Node::Box(null_delim()),
@@ -1109,11 +1109,11 @@ impl NodeBuilder {
         if width > b.width {
             let left = (width - b.width) / 2;
             if left > 0 {
-                b.children.insert(0, Node::Kern { width: left });
+                std::rc::Rc::make_mut(&mut b.children).insert(0, Node::Kern { width: left });
             }
             let right = width - b.width - left;
             if right > 0 {
-                b.children.push(Node::Kern { width: right });
+                std::rc::Rc::make_mut(&mut b.children).push(Node::Kern { width: right });
             }
             b.width = width;
         }
@@ -1403,7 +1403,7 @@ impl NodeBuilder {
                 self.delim_char_box(self.current_font, ch)
             },
             None => BoxNode { kind: BoxKind::HBox, width: self.params.nulldelimiterspace,
-                height: 0, depth: 0, shift: 0, children: Vec::new() },
+                height: 0, depth: 0, shift: 0, children: std::rc::Rc::new(Vec::new()) },
         };
         let axis = self.math_state.math_fonts.get(2)
             .and_then(|s| s.get(kind).copied().flatten())
@@ -1420,7 +1420,7 @@ impl NodeBuilder {
     fn delim_nodes_sized(&self, d: u32, style: MathStyle, needed: Option<i64>) -> Vec<Node> {
         let b = self.var_delimiter(d, style.size_kind(), needed.unwrap_or(0));
         if needed.is_none() && b.children.len() == 1 {
-            if let Node::Char { .. } = b.children[0] { return b.children; }
+            if let Node::Char { .. } = b.children[0] { return std::rc::Rc::unwrap_or_clone(b.children); }
         }
         vec![Node::Box(b)]
     }

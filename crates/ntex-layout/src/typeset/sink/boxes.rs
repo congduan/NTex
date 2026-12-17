@@ -111,7 +111,7 @@ impl BoxSink for NodeBuilder {
             _ => natural,
         };
         let (result, remainder) = split_vbox(b, target, self.params.splittopskip);
-        for node in &result.children {
+        for node in result.children.iter() {
             if let Node::Mark {
                 class,
                 text,
@@ -284,7 +284,7 @@ impl BoxSink for NodeBuilder {
         if !copy {
             self.take_box_at(idx);
         }
-        for c in b.children {
+        for c in std::rc::Rc::unwrap_or_clone(b.children) {
             self.append(c);
         }
         Ok(())
@@ -301,7 +301,7 @@ impl BoxSink for NodeBuilder {
         if !copy {
             self.take_box_at(idx);
         }
-        for c in b.children {
+        for c in std::rc::Rc::unwrap_or_clone(b.children) {
             self.append(c);
         }
         Ok(())

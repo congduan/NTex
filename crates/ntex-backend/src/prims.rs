@@ -599,7 +599,7 @@ fn collect_hlist(
     dbg: &mut DebugOut,
 ) {
     let mut cur_h = 0i64;
-    for node in &bx.children {
+    for node in bx.children.iter() {
         match node {
             Node::Char {
                 font,
@@ -761,7 +761,7 @@ fn collect_vlist(
     let mut cur_v = 0i64;
     // ntex-dvi vlist：参考点即页顶（cur_v -= height 回 0 的等价形式）；
     // 本函数直接以 ry = 顶、cur_v 从 0 推进。
-    for node in &bx.children {
+    for node in bx.children.iter() {
         match node {
             Node::Box(inner) => {
                 // HBox：先推进 height，参考点 = 盒基线；VBox：参考点 = 盒顶
@@ -902,11 +902,11 @@ mod tests {
             height: 2 * 65_536,
             depth: 0,
             shift: 0,
-            children: vec![Node::Rule {
+            children: std::rc::Rc::new(vec![Node::Rule {
                 width: 2 * 65_536,
                 height: 2 * 65_536,
                 depth: 0,
-            }],
+            }]),
         });
         let ld = Node::Leaders {
             kind: ntex_layout::node::LeadersKind::Leaders,
@@ -923,7 +923,7 @@ mod tests {
             height: 2 * 65_536,
             depth: 0,
             shift: 0,
-            children: vec![ld],
+            children: std::rc::Rc::new(vec![ld]),
         };
         let opts = RenderOptions {
             dpi: 72.0,
@@ -959,11 +959,11 @@ mod tests {
                 height: 65_536,
                 depth: 0,
                 shift: 0,
-                children: vec![Node::Rule {
+                children: std::rc::Rc::new(vec![Node::Rule {
                     width: 65_536,
                     height: 65_536,
                     depth: 0,
-                }],
+                }]),
             })),
             width: 0,
             stretch: 25 * 65_536,
@@ -977,7 +977,7 @@ mod tests {
             height: 65_536,
             depth: 0,
             shift: 0,
-            children: vec![ld],
+            children: std::rc::Rc::new(vec![ld]),
         };
         let opts = RenderOptions {
             dpi: 72.0,
@@ -1001,11 +1001,11 @@ mod tests {
                 height: 65_536,
                 depth: 0,
                 shift: 0,
-                children: vec![Node::Rule {
+                children: std::rc::Rc::new(vec![Node::Rule {
                     width: 65_536,
                     height: 65_536,
                     depth: 0,
-                }],
+                }]),
             })),
             width: 0,
             stretch: 25 * 65_536,
@@ -1019,7 +1019,7 @@ mod tests {
             height: 65_536,
             depth: 0,
             shift: 0,
-            children: vec![ld],
+            children: std::rc::Rc::new(vec![ld]),
         };
         let opts = RenderOptions {
             dpi: 72.0,
@@ -1043,11 +1043,11 @@ mod tests {
                 height: 65_536,
                 depth: 0,
                 shift: 0,
-                children: vec![Node::Rule {
+                children: std::rc::Rc::new(vec![Node::Rule {
                     width: 65_536,
                     height: 65_536,
                     depth: 0,
-                }],
+                }]),
             })),
             width: 0,
             stretch: 25 * 65_536,
@@ -1061,7 +1061,7 @@ mod tests {
             height: 65_536,
             depth: 0,
             shift: 0,
-            children: vec![ld],
+            children: std::rc::Rc::new(vec![ld]),
         };
         let opts = RenderOptions {
             dpi: 72.0,
@@ -1097,7 +1097,7 @@ mod tests {
             height: 65_536,
             depth: 0,
             shift: 0,
-            children: vec![ld],
+            children: std::rc::Rc::new(vec![ld]),
         };
         let opts = RenderOptions {
             dpi: 72.0,
@@ -1124,7 +1124,7 @@ mod tests {
                 height: 65_536,
                 depth: 0,
                 shift: 0,
-                children: vec![],
+                children: std::rc::Rc::new(vec![]),
             })),
             width: 0,
             stretch: 9 * 65_536,
@@ -1143,7 +1143,7 @@ mod tests {
                 height: 65_536,
                 depth: 0,
                 shift: 0,
-                children: vec![mk(kind)],
+                children: std::rc::Rc::new(vec![mk(kind)]),
             };
             let opts = RenderOptions {
                 dpi: 72.0,
@@ -1166,13 +1166,13 @@ mod tests {
                 height: 65_536,
                 depth: 0,
                 shift: 0,
-                children: vec![Node::Char {
+                children: std::rc::Rc::new(vec![Node::Char {
                     font: FontId(0),
                     charcode: b'.' as u32,
                     width: 65_536,
                     height: 65_536,
                     depth: 0,
-                }],
+                }]),
             })),
             width: 0,
             stretch: 10 * 65_536,
@@ -1186,7 +1186,7 @@ mod tests {
             height: 65_536,
             depth: 0,
             shift: 0,
-            children: vec![mk()],
+            children: std::rc::Rc::new(vec![mk()]),
         };
         let base = RenderOptions {
             dpi: 72.0,
@@ -1247,14 +1247,14 @@ mod tests {
             height: 2 * 65_536,
             depth: 0,
             shift: 0,
-            children: vec![
+            children: std::rc::Rc::new(vec![
                 Node::Kern { width: 10 * 65_536 },
                 Node::Rule {
                     width: 2 * 65_536,
                     height: 2 * 65_536,
                     depth: 0,
                 },
-            ],
+            ]),
         };
         let opts = RenderOptions {
             dpi: 72.0,
@@ -1282,11 +1282,11 @@ mod tests {
             height: 8 * 65_536,
             depth: 4 * 65_536,
             shift: 0,
-            children: vec![Node::Rule {
+            children: std::rc::Rc::new(vec![Node::Rule {
                 width: 2 * 65_536,
                 height: ntex_layout::NULL_FLAG,
                 depth: ntex_layout::NULL_FLAG,
-            }],
+            }]),
         };
         let opts = RenderOptions {
             dpi: 72.0,
@@ -1310,13 +1310,13 @@ mod tests {
             height: 65_536,
             depth: 65_536,
             shift: 0,
-            children: vec![Node::Char {
+            children: std::rc::Rc::new(vec![Node::Char {
                 font: ntex_layout::node::FontId(0),
                 charcode: 65,
                 width: 65_536,
                 height: 65_536,
                 depth: 65_536,
-            }],
+            }]),
         };
         let opts = RenderOptions {
             dpi: 72.0,
@@ -1338,7 +1338,7 @@ mod tests {
             height: 65_536,
             depth: 0,
             shift: 0,
-            children: vec![
+            children: std::rc::Rc::new(vec![
                 Node::Char {
                     font: ntex_layout::node::FontId(0),
                     charcode: 65,
@@ -1355,7 +1355,7 @@ mod tests {
                     shrink_order: 0,
                 },
                 Node::Penalty { penalty: -100 },
-            ],
+            ]),
         };
         let collect = |debug| {
             collect_page(
@@ -1398,14 +1398,14 @@ mod tests {
             height: 0,
             depth: 0,
             shift: 0,
-            children: vec![Node::Glue {
+            children: std::rc::Rc::new(vec![Node::Glue {
                 name: None,
                 width: 10 * 65_536,
                 stretch: 4 * 65_536,
                 shrink: 0,
                 stretch_order: 0,
                 shrink_order: 0,
-            }],
+            }]),
         };
         let prims = collect_page(
             &page,
@@ -1433,14 +1433,14 @@ mod tests {
             height: 0,
             depth: 0,
             shift: 0,
-            children: vec![Node::Glue {
+            children: std::rc::Rc::new(vec![Node::Glue {
                 name: None,
                 width: 0,
                 stretch: 65_536,
                 shrink: 0,
                 stretch_order: 1,
                 shrink_order: 0,
-            }],
+            }]),
         };
         let prims = collect_page(
             &fil,
@@ -1467,7 +1467,7 @@ mod tests {
             height: 2 * 65_536,
             depth: 65_536,
             shift: 0,
-            children: vec![Node::Penalty { penalty }],
+            children: std::rc::Rc::new(vec![Node::Penalty { penalty }]),
         };
         let opts = |debug| RenderOptions {
             dpi: 72.0,

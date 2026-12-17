@@ -76,7 +76,7 @@ fn showbox_format_box(
         out.push_str(&format!(", shifted {}", showbox_pt(b.shift)));
     }
     out.push('\n');
-    for c in &b.children {
+    for c in b.children.iter() {
         showbox_format_node(c, depth + 1, fonts, cs_names, out);
     }
 }
@@ -239,13 +239,13 @@ fn showbox_format_node(
                 showbox_glue_spec(split_top_skip),
                 showbox_pt(*split_max_depth),
             ));
-            for c in &body.children {
+            for c in body.children.iter() {
                 showbox_format_node(c, depth + 1, fonts, cs_names, out);
             }
         }
         Node::Adjust { body } => {
             out.push_str(&format!("{p}\\vadjust\n"));
-            for c in &body.children {
+            for c in body.children.iter() {
                 showbox_format_node(c, depth + 1, fonts, cs_names, out);
             }
         }

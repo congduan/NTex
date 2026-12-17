@@ -114,7 +114,7 @@ mod tests {
             height: 0,
             depth: 0,
             shift: 0,
-            children,
+            children: std::rc::Rc::new(children),
         }
     }
 

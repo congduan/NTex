@@ -355,6 +355,25 @@ mod incremental_tests {
         assert!(checked >= 3, "应至少覆盖 3 个公式/列表段，实际 {checked}");
     }
 
+    /// 共享贡献经历两轮复用注入后，缓存仍可重放且与全量逐节点/字体一致。
+    #[test]
+    fn shared_children_survive_two_reuse_injections() {
+        let doc = build_doc(26);
+        let (mut it, _) = pipeline_compile(&doc);
+        let segments = it.segments().to_vec();
+        let mut edits = Vec::new();
+        for k in [4, 5] {
+            let new_text = format!("{}\n", body(k + 100, true));
+            let out = it.edit(k, &new_text).expect("共享贡献连续编辑");
+            assert!(it.stats().reused > 0, "两轮均须实际复用贡献");
+            edits.push((k, new_text));
+            let current = replace_segments(&doc, &segments, &edits);
+            assert_doc_eq(&out, &full_path(&current), format!("共享贡献第 {k} 段编辑"));
+            let (_, fresh) = pipeline_compile(&current);
+            assert_doc_eq(&out, &fresh, "共享贡献与全新管线一致".into());
+        }
+    }
+
     #[test]
     fn consecutive_edits_match_full() {
         let doc = build_doc(26);
@@ -2590,7 +2609,7 @@ mod incremental_tests {
         /// 与增量侧不同源，此处不影响被测产物。
         fn flip_first_page_char(pages: &mut [std::rc::Rc<crate::node::BoxNode>]) -> bool {
             for page in pages.iter_mut() {
-                if flip_first_char(&mut std::rc::Rc::make_mut(page).children) {
+                if flip_first_char(std::rc::Rc::make_mut(&mut std::rc::Rc::make_mut(page).children).as_mut_slice()) {
                     return true;
                 }
             }
@@ -2605,7 +2624,7 @@ mod incremental_tests {
                         return true;
                     }
                     Node::Box(b) => {
-                        if flip_first_char(&mut b.children) {
+                        if flip_first_char(std::rc::Rc::make_mut(&mut b.children).as_mut_slice()) {
                             return true;
                         }
                     }

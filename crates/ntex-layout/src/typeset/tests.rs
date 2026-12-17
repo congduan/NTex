@@ -371,9 +371,9 @@ mod tests {
         let vbox = as_box(&main[0]);
         let row = as_box(&vbox.children[0]);
         let mut checked = 0;
-        for child in &row.children {
+        for child in row.children.iter() {
             let Node::Box(cell) = child else { continue };
-            for n in &cell.children {
+            for n in cell.children.iter() {
                 if let Node::Rule {
                     width,
                     height,
@@ -795,7 +795,7 @@ mod tests {
 
     fn spaced_box_children(text: &str) -> Vec<Node> {
         let main = typeset_spaced(text).unwrap();
-        as_box(&main[0]).children.clone()
+        as_box(&main[0]).children.to_vec()
     }
 
     #[test]
@@ -1045,7 +1045,7 @@ mod tests {
         // 此前 core 层 `\ ` 发空格 token、排版层垂直模式直接丢弃（无段落、无胶水）。
         let main = typeset_spaced(r"\parindent 65536sp \hsize 30000000sp \ x").unwrap();
         assert_eq!(main.len(), 1, "应起一段");
-        let children = as_box(&main[0]).children.clone();
+        let children = as_box(&main[0]).children.to_vec();
         assert_eq!(
             children.len(),
             4,
@@ -1066,7 +1066,7 @@ mod tests {
         // `\ ` 出普通 pt 胶水（GT `\hbox{$A\ B$}` → `.\teni A .\glue 3.33333 …
         // .\teni B`）；spacer 在数学模式被忽略，`\ ` 不得跟随。
         let main = typeset_spaced(r"$a\ b$").unwrap();
-        let children = as_box(&main[0]).children.clone();
+        let children = as_box(&main[0]).children.to_vec();
         // a + \ 胶水 + b（行尾 \parfillskip 不计）
         let content: Vec<&Node> = children
             .iter()
@@ -1144,7 +1144,7 @@ mod tests {
         let mut ts = Typesetter::with_tfm().plain_params();
         let main = ts.typeset(text).unwrap();
         assert_eq!(main.len(), 1);
-        as_box(&main[0]).children.clone()
+        as_box(&main[0]).children.to_vec()
     }
 
     #[test]
@@ -1413,7 +1413,7 @@ mod tests {
 
     /// 收集盒子树全部文本（集成断言用）。
     fn collect_text(b: &BoxNode, out: &mut String) {
-        for c in &b.children {
+        for c in b.children.iter() {
             match c {
                 Node::Char { charcode, .. } => {
                     out.push(char::from_u32(*charcode).unwrap_or('\u{FFFD}'))

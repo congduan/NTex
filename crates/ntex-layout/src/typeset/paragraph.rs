@@ -169,7 +169,7 @@ impl NodeBuilder {
             for node in line {
                 match node {
                     n @ Node::Ins { .. } => adjustments.push(n),
-                    Node::Adjust { body } => adjustments.extend(body.children),
+                    Node::Adjust { body } => adjustments.extend(std::rc::Rc::unwrap_or_clone(body.children)),
                     other => line_nodes.push(other),
                 }
             }

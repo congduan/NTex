@@ -21,7 +21,7 @@ fn render_page(children: Vec<Node>, dpi: f64) -> Result<Pixmap, ntex_backend::Ba
         height: 0,
         depth: 0,
         shift: 0,
-        children,
+        children: std::rc::Rc::new(children),
     };
     Ok(VelloBackend::new()
         .render(
@@ -75,7 +75,7 @@ fn vello_rule_geometry_matches_soft_raster() {
                 height: 0,
                 depth: 0,
                 shift: 0,
-                children,
+                children: std::rc::Rc::new(children),
             }],
             &[],
             &RenderOptions {
@@ -101,11 +101,11 @@ fn vello_multi_page_order_and_png_magic() {
         height: 0,
         depth: 0,
         shift: 0,
-        children: vec![Node::Rule {
+        children: std::rc::Rc::new(vec![Node::Rule {
             width: 4 * SP_PER_PT,
             height: 2 * SP_PER_PT,
             depth: 0,
-        }],
+        }]),
     };
     let pages = vec![page.clone(), page];
     let pngs = VelloBackend::new().render_pngs(

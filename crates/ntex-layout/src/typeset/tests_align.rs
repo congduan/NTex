@@ -34,7 +34,7 @@ fn halign_to_locks_row_width_tabskip_absorbs() {
     assert_eq!(row.width, 200 * SP_PER_PT, "行宽锁定 200pt");
     // 行内胶水吸收差额
     let mut glue_widths = Vec::new();
-    for c in &row.children {
+    for c in row.children.iter() {
         if let Node::Glue { width, .. } = c {
             glue_widths.push(*width);
         }

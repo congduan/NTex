@@ -29,7 +29,7 @@ fn render_page(children: Vec<Node>, opts: &RenderOptions) -> Pixmap {
         height: 0,
         depth: 0,
         shift: 0,
-        children,
+        children: std::rc::Rc::new(children),
     };
     TinySkiaBackend
         .render(&[page], &[], opts)
@@ -91,7 +91,7 @@ fn multi_page_output_keeps_order() {
         height: 0,
         depth: 0,
         shift: 0,
-        children: vec![
+        children: std::rc::Rc::new(vec![
             Node::Kern {
                 width: 10 * SP_PER_PT,
             },
@@ -116,7 +116,7 @@ fn multi_page_output_keeps_order() {
                 height: 2 * SP_PER_PT,
                 depth: 0,
             },
-        ],
+        ]),
     };
     let pages = vec![page.clone(), page.clone(), page.clone()];
     let pms = TinySkiaBackend
@@ -148,12 +148,12 @@ fn matches_dvi_rule_geometry() {
         height: 3 * SP_PER_PT,
         depth: 0,
         shift: 0,
-        children: vec![
+        children: std::rc::Rc::new(vec![
             Node::Kern {
                 width: 5 * SP_PER_PT,
             },
             rule,
-        ],
+        ]),
     };
     let fonts: Vec<FontMetrics> = Vec::new();
     let dvi = ntex_dvi::write_dvi(std::slice::from_ref(&page), &fonts);

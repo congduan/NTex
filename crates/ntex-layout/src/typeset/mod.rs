@@ -1974,7 +1974,7 @@ impl NodeBuilder {
         match node {
             Node::Ins { class, .. } => self.note_insert_class(*class),
             Node::Adjust { body } => {
-                for n in &body.children {
+                for n in body.children.iter() {
                     self.note_insert_node(n);
                 }
             }
@@ -2131,7 +2131,7 @@ impl NodeBuilder {
                 height: 0,
                 depth: 0,
                 shift: 0,
-                children: Vec::new(),
+                children: std::rc::Rc::new(Vec::new()),
             }));
         } else if ind < 0 {
             self.append(Node::Kern { width: ind });
