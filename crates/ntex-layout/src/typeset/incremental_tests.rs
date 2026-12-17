@@ -4371,6 +4371,145 @@ mod incremental_tests {
         assert_eq!(got.fonts, want.fonts);
     }
 
+    // 第二十九刀：仪器仅在本作用域启用，panic 时也关闭，避免污染同线程后续测试。
+    struct RefreshProbeGuard;
+    impl RefreshProbeGuard {
+        fn start() -> Self {
+            super::BOUNDARY_REFRESH_PROBE.with(|p| {
+                *p.borrow_mut() = Some(super::BoundaryRefreshProbe::default());
+            });
+            Self
+        }
+        fn take(&self) -> super::BoundaryRefreshProbe {
+            super::BOUNDARY_REFRESH_PROBE.with(|p| {
+                std::mem::take(p.borrow_mut().as_mut().unwrap())
+            })
+        }
+    }
+    impl Drop for RefreshProbeGuard {
+        fn drop(&mut self) {
+            super::BOUNDARY_REFRESH_PROBE.with(|p| *p.borrow_mut() = None);
+        }
+    }
+
+    fn refresh_edit_check(it: &mut IncrementalTypesetter, at: usize, text: &str) {
+        let got = it.edit(at, text).unwrap();
+        let source = it.segments().concat();
+        let saved = super::BOUNDARY_REFRESH_PROBE.with(|p| p.borrow_mut().take());
+        let mut fresh = IncrementalTypesetter::with_tfm_paginated();
+        let want = fresh.compile(&source).unwrap();
+        super::BOUNDARY_REFRESH_PROBE.with(|p| *p.borrow_mut() = saved);
+        assert_eq!(got.pages, want.pages);
+        assert_eq!(got.fonts, want.fonts);
+        assert_eq!(got.page_counts, want.page_counts);
+    }
+
+    /// 改宏体段：未引用被改宏的段走 DepsCleared（状态偏差 + 依赖判定）——
+    /// 这些段必须走「原地刷新」而非整份捕获（`keep_live_snapshot` 行）；输出逐位
+    /// 对拍全量。去修复（DepsCleared 回落 `capture_boundary`）本锁必红。
+    #[test]
+    fn blade29_deps_refresh_replaces_capture() {
+        let doc = build_macro_doc(24);
+        let (mut it, _) = pipeline_compile(&doc);
+        let pre = it.segments()[0].clone();
+        let new_preamble = pre.replace(GREET_VARIANTS[0], GREET_VARIANTS[1]);
+        assert_ne!(new_preamble, pre, "导言应含 \\greet 宏体待改");
+        let probe = RefreshProbeGuard::start();
+        refresh_edit_check(&mut it, 0, &new_preamble);
+        let counts = probe.take();
+        println!(
+            "blade29 macro: captures={} refreshes={} executed={} reused={}",
+            counts.captures,
+            counts.refreshes.len(),
+            it.stats().executed,
+            it.stats().reused
+        );
+        assert!(it.stats().reused > 0, "宏体编辑应保留未引用段复用");
+        assert!(
+            counts.refreshes.iter().any(|r| r.1),
+            "DepsCleared 必须走原地刷新：{counts:?}"
+        );
+        assert!(counts.captures <= it.stats().executed + 2, "{counts:?}");
+        assert_eq!(counts.refreshes.len(), it.stats().reused);
+    }
+
+    /// Synced 复用边界刷新：marks 两种分支（活 marks 回写 vs 缓存 marks 保留）、
+    /// 稀疏/密度/末边界回滚点重建，以及刷新后再次编辑从重建回滚点重放。
+    ///
+    /// 注：显式 `\mark`/`\marks` 写入段被 `ship_writes` 闸拒绝复用
+    /// （`marks_writer`），故「缓存 marks」分支改用页重置段（`page_resets > 0`
+    /// → `restore_cached_marks == true`）自然覆盖——事件里 `marks.is_some()==false`
+    /// 即该分支。
+    #[test]
+    fn blade29_refresh_marks_branches_and_rollback() {
+        let mut doc = format!("{}\\hsize300pt\\vsize320pt Initial.\n\n", font_preamble());
+        for i in 0..32 {
+            doc.push_str(&format!("{}\n\n", body(i, false)));
+        }
+        let (mut it, _) = pipeline_compile(&doc);
+        let probe = RefreshProbeGuard::start();
+        // 同文编辑强制走同步态复用。
+        let text = it.segments()[18].clone();
+        refresh_edit_check(&mut it, 18, &text);
+        let first = probe.take();
+        assert!(first.refreshes.iter().all(|r| !r.1), "本场景应为 Synced：{first:?}");
+        assert!(
+            first.refreshes.iter().any(|r| r.2),
+            "活 marks 回写分支未覆盖：{first:?}"
+        );
+        assert!(
+            first.refreshes.iter().any(|r| !r.2),
+            "缓存 marks 保留分支未覆盖：{first:?}"
+        );
+        assert!(first.refreshes.iter().any(|r| !r.3), "稀疏边界：{first:?}");
+        assert!(first.refreshes.iter().any(|r| r.0 == 24 && r.3), "密度边界：{first:?}");
+        assert!(
+            first.refreshes.iter().any(|r| r.0 == it.segments().len() && r.3),
+            "末边界：{first:?}"
+        );
+        // 先从刷新后的 24 回滚点重放，再更靠前编辑（回滚点 16 附近重建后重放）。
+        for at in [26, 17] {
+            refresh_edit_check(&mut it, at, &format!("{}\n", body(at, true)));
+        }
+        let later = probe.take();
+        assert!(later.refreshes.iter().all(|r| !r.1), "{later:?}");
+        println!("blade29 marks: first={first:?}; later={later:?}");
+    }
+
+    /// DepsCleared 刷新保留活 `params`/`insert_regs`（白名单参数编辑场景）：
+    /// 钩子逐字段确认刷新后的 `doc.side` 等于完整捕获，且第二轮编辑从刷新回滚点
+    /// 读到的参数正确（`\string\relax` 输出随 escapechar 变化）。
+    #[test]
+    fn blade29_refresh_keeps_live_params() {
+        let mut doc = format!(
+            "{}\\hsize300pt\\vsize320pt Initial.\n\n\\escapechar=92\n\n",
+            font_preamble()
+        );
+        for i in 0..30 {
+            doc.push_str(&format!(
+                "Plain body paragraph {i} with enough words to wrap a line in the measure.\n\n"
+            ));
+        }
+        doc.push_str("Tail: \\string\\relax done.\n\n");
+        let (mut it, _) = pipeline_compile(&doc);
+        assert_eq!(it.segments().len(), 33);
+        let probe = RefreshProbeGuard::start();
+        refresh_edit_check(&mut it, 1, "\\escapechar=33\n");
+        let first = probe.take();
+        assert!(
+            first.refreshes.iter().any(|r| r.1 && r.0 == 24 && r.3),
+            "DepsCleared 密度边界刷新：{first:?}"
+        );
+        // 边界 32 是 4×8 密度边界；末段（33）读 escapechar 不满足复用条件，
+        // 末边界由执行段完整捕获建立。
+        assert!(
+            first.refreshes.iter().any(|r| r.1 && r.0 == 32 && r.3),
+            "DepsCleared 密度边界（32=4×8）刷新：{first:?}"
+        );
+        refresh_edit_check(&mut it, 26, "Later: \\string\\relax changed.\n");
+        println!("blade29 params: first={first:?}; later={:?}", probe.take());
+    }
+
     // ---------- 第二十七刀：参数槽级归因（白名单首片：escapechar / pdfrandomseed）----------
 
     /// 编辑白名单参数后，30 个中性段仍复用（executed=2 / reused=31），只有
