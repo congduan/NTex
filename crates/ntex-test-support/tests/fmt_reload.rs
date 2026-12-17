@@ -3,6 +3,14 @@
 // NTEX_TFM_DIR 是进程级环境变量，TRIP/ETRIP 不能并行切换不同字体目录。
 static TFM_ENV_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// TRIP/ETRIP fixtures 不入库（.gitignore 第 9-10 行，由 scripts/fetch-trip-fixtures.sh 备料）；
+/// CI 没有这些文件时跳过，与 ntex-core `read_fixture` / layout `charwarning` 同口径。
+fn fixtures_present(dir: &str, files: &[&str]) -> bool {
+    files
+        .iter()
+        .all(|f| std::path::Path::new(dir).join(f).exists())
+}
+
 fn tfm_env_guard() -> std::sync::MutexGuard<'static, ()> {
     TFM_ENV_TESTS
         .lock()
@@ -41,6 +49,10 @@ fn fmt_reload_minimal() {
 fn fmt_reload_preserves_current_font() {
     let _guard = tfm_env_guard();
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/trip");
+    if !fixtures_present(dir, &["trip.tfm", "trip.tex"]) {
+        eprintln!("skip: fixtures/trip 未备料（scripts/fetch-trip-fixtures.sh）");
+        return;
+    }
     std::env::set_var("NTEX_TFM_DIR", dir);
 
     let mut ts = ntex_layout::Typesetter::with_tfm();
@@ -61,6 +73,10 @@ fn fmt_reload_preserves_current_font() {
 fn trip_initex_dump_preserves_selected_font() {
     let _guard = tfm_env_guard();
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/trip");
+    if !fixtures_present(dir, &["trip.tfm", "trip.tex"]) {
+        eprintln!("skip: fixtures/trip 未备料（scripts/fetch-trip-fixtures.sh）");
+        return;
+    }
     std::env::set_var("NTEX_TFM_DIR", dir);
     let src = std::fs::read(format!("{dir}/trip.tex")).unwrap();
 
@@ -80,6 +96,10 @@ fn fmt_reload_then_run_etrip_preamble() {
     // 与驱动一致：TFM 目录 + 完整文件 → dump → 载入 → 重跑
     // fixtures 路径按 CARGO_MANIFEST_DIR 定位（硬编码 /Users/... 仅原作者机器可用）
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/etrip");
+    if !fixtures_present(dir, &["etrip.tfm", "etrip.tex"]) {
+        eprintln!("skip: fixtures/etrip 未备料（scripts/fetch-trip-fixtures.sh）");
+        return;
+    }
     std::env::set_var("NTEX_TFM_DIR", dir);
     let src = std::fs::read(format!("{dir}/etrip.tex")).unwrap();
 
