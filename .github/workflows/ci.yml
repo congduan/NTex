@@ -33,7 +33,7 @@ jobs:
         run: cargo run -p ntex-trip -- --driver stub
 
       - name: 冒烟：差分管路（stub vs stub）
-        run: cargo run -p ntex-diff -- --fixtures fixtures/diff --reference stub --engine stub
+        run: cargo run -p ntex-diff --bin ntex-diff -- --fixtures fixtures/diff --reference stub --engine stub
 
       - name: 冒烟：基准管路（stub 驱动）
         run: cargo run -p ntex-bench -- --driver stub
@@ -66,7 +66,7 @@ jobs:
         run: cargo run -p ntex-trip -- --driver ntex --test both
 
       - name: 差分管路（ntex vs pdflatex）
-        run: cargo run -p ntex-diff -- --fixtures fixtures/diff --reference external=pdflatex --engine ntex
+        run: cargo run -p ntex-diff --bin ntex-diff -- --fixtures fixtures/diff --reference external=pdflatex --engine ntex
 
       - name: 基准冒烟（ntex 驱动）
         run: cargo run -p ntex-bench -- --driver ntex --bench all --warmup 1 --iterations 3
