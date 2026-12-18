@@ -686,6 +686,7 @@ impl Typesetter {
         self.run_plain_params()?;
         self.run_hyphen_preload()?;
         self.run_compat_preload()?;
+        self.run_latex_host_preload()?;
         self.expander.run_everyjob()?;
         self.expander.run_source(text)?;
         self.finish().map(|out| {
@@ -704,6 +705,7 @@ impl Typesetter {
         self.run_plain_params()?;
         self.run_hyphen_preload()?;
         self.run_compat_preload()?;
+        self.run_latex_host_preload()?;
         self.expander.run_everyjob()?;
         self.expander.feed_source(bytes);
         self.expander.run()?;
@@ -756,6 +758,26 @@ impl Typesetter {
             return Ok(());
         }
         self.expander.run_source(plain_format::HYPHEN_TEX)
+    }
+
+    /// A1：发行 LaTeX 格式适配原生 Unicode token 与 DVI 纸张元数据。
+    /// plain/INITEX 没有 expl3 文本解码器，不加载此格式桥接层。
+    fn run_latex_host_preload(&mut self) -> Result<()> {
+        if self
+            .expander
+            .intern()
+            .lookup("__text_codepoint_process:nN")
+            .is_some_and(|id| {
+                matches!(
+                    self.expander.eqtb().slot(id),
+                    ntex_core::eqtb::EqSlot::Macro(_)
+                )
+            })
+        {
+            self.expander
+                .run_source(include_str!("../../resources/latex-host.tex"))?;
+        }
+        Ok(())
     }
 
     /// 表格宏包层预载（[`Self::set_preload_compat`]）：开关开着才跑。
@@ -841,6 +863,7 @@ impl Typesetter {
         self.run_plain_params()?;
         self.run_hyphen_preload()?;
         self.run_compat_preload()?;
+        self.run_latex_host_preload()?;
         self.expander.run_everyjob()?;
         self.expander.run_source(text)?;
         let out = self.finish()?;

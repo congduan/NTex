@@ -2727,7 +2727,9 @@ impl Expander {
                 self.unread(tok);
                 break;
             }
-            unit_tokens.push((tok, ch));
+            // TeX scan_keyword 对 ASCII 字母大小写不敏感（大写页眉可产生 EM）。
+            // 原 token 保留给失败回退，仅匹配字符转小写。
+            unit_tokens.push((tok, ch.to_ascii_lowercase()));
             // TeX scan_keyword：单位词一旦完整（且不可能再扩展成更长单位，
             // 如 "pt"；"fil"/"fill" 可能是 "filll" 前缀故不在此列）立即停止
             // 收集，不再 fetch 后续 token —— 保证 `2.5pt\the\dimen0` 中

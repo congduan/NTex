@@ -525,6 +525,25 @@ mod tests {
     }
 
     #[test]
+    fn dimension_units_are_case_insensitive_and_stop_at_unit_end() {
+        // pdfTeX 对拍：每个比较均为真，单位后的正文不能被扫描吞掉。
+        for unit in ["pt", "bp", "in", "cm", "mm", "pc", "cc", "dd", "sp"] {
+            let src = format!(
+                "\\dimen0=2{unit}\\dimen1=2{}X\\ifdim\\dimen0=\\dimen1 T\\else F\\fi",
+                unit.to_ascii_uppercase()
+            );
+            assert_eq!(expand(&src).unwrap(), "XT", "{unit}");
+        }
+        assert_eq!(
+            expand(
+                r"\font\f=cmr10 \f\dimen0=1em\dimen1=1EM\relax\ifdim\dimen0=\dimen1 T\else F\fi"
+            )
+            .unwrap(),
+            "T"
+        );
+    }
+
+    #[test]
     fn dimen_unit_keyword_accepts_expanded_other_letter() {
         // tex.web scan_keyword compares cur_chr, regardless of catcode.
         // PGF's parser can supply the final 't' of "pt" through a macro whose

@@ -64,8 +64,10 @@ const ORIGIN_PT: f64 = 72.0;
 
 /// 转换参数。
 pub struct PdfOptions {
-    /// 页面尺寸（pt）：宽、高。
+    /// 无 papersize special 时的页面尺寸（PDF bp）：宽、高。
     pub page_size: (f64, f64),
+    /// 忽略 DVI papersize special（CLI 显式 -p 覆盖）。
+    pub ignore_papersize_specials: bool,
     /// 图片搜索路径（图片管线 Step B）：`\includegraphics` 的图源按文件名
     /// 在这些目录下找回（与 ntex-dvi 的 `--input-path` 同口径；空名 = cwd）。
     pub input_paths: Vec<String>,
@@ -76,10 +78,10 @@ impl Default for PdfOptions {
         Self {
             // 纸张缺省 US letter（8.5×11in = 612×792bp）：TeX 世界的缺省纸
             // （pdftexconfig.tex 的 \pdfpagewidth 8.5in、dvips `-t letter` 缺省、
-            // article.cls `\ExecuteOptions{letterpaper,...}`）。LaTeX 文档不带
-            // paper 选项时 pdfTeX 落 letter（GT 实测 612×792）；DVI 本身无纸张
-            // 信息，驱动缺省即文档纸面。
+            // article.cls `\ExecuteOptions{letterpaper,...}`）。有 papersize
+            // special 时使用文档尺寸；显式 CLI -p 则覆盖文档尺寸。
             page_size: (612.0, 792.0), // US letter
+            ignore_papersize_specials: false,
             input_paths: Vec::new(),
         }
     }
@@ -206,9 +208,60 @@ fn ensure_image(
     Ok(idx)
 }
 
+/// A1：标准 dvips/dvipdfmx `papersize=W,H`，TeX 单位换算到 PDF bp。
+fn parse_papersize_special(payload: &[u8]) -> Option<(f64, f64)> {
+    fn dimension(s: &str) -> Option<f64> {
+        let s = s.trim();
+        let units = [
+            ("bp", 1.0),
+            ("pt", 72.0 / 72.27),
+            ("sp", 72.0 / 72.27 / 65536.0),
+            ("in", 72.0),
+            ("cm", 72.0 / 2.54),
+            ("mm", 72.0 / 25.4),
+            ("pc", 12.0 * 72.0 / 72.27),
+            ("dd", 1238.0 / 1157.0 * 72.0 / 72.27),
+            ("cc", 12.0 * 1238.0 / 1157.0 * 72.0 / 72.27),
+        ];
+        for (unit, scale) in units {
+            if let Some(number) = s.strip_suffix(unit) {
+                let value = number.trim().parse::<f64>().ok()? * scale;
+                return (value.is_finite() && value > 0.0).then_some(value);
+            }
+        }
+        None
+    }
+    let s = std::str::from_utf8(payload).ok()?.trim();
+    let (key, value) = s.split_once('=')?;
+    if key.trim() != "papersize" {
+        return None;
+    }
+    let (w, h) = value.split_once(',')?;
+    Some((dimension(w)?, dimension(h)?))
+}
+
+fn page_sizes(dvi: &Dvi, opts: &PdfOptions) -> Vec<(f64, f64)> {
+    let mut current = opts.page_size;
+    dvi.pages
+        .iter()
+        .map(|page| {
+            if !opts.ignore_papersize_specials {
+                for op in &page.ops {
+                    if let DrawOp::Special { payload, .. } = op {
+                        if let Some(size) = parse_papersize_special(payload) {
+                            current = size;
+                        }
+                    }
+                }
+            }
+            current
+        })
+        .collect()
+}
+
 /// 把解析出的 DVI 写成 PDF 字节。
 pub fn write_pdf(dvi: &Dvi, opts: &PdfOptions) -> io::Result<Vec<u8>> {
-    let (_, h_pt) = opts.page_size;
+    let sizes = page_sizes(dvi, opts);
     // 字体形态只分类一次：写内容流（要按 CID 映射取字节）与组装对象字典
     // （要按同一形态定对象数）必须同源，否则两边各说一套
     let forms = classify_fonts(dvi);
@@ -222,6 +275,7 @@ pub fn write_pdf(dvi: &Dvi, opts: &PdfOptions) -> io::Result<Vec<u8>> {
     let mut image_index: BTreeMap<String, usize> = BTreeMap::new();
     let mut page_images: Vec<Vec<usize>> = vec![Vec::new(); dvi.pages.len()];
     for (page_i, page) in dvi.pages.iter().enumerate() {
+        let (_, h_pt) = sizes[page_i];
         let mut c = Vec::new();
         // origin 模式 `\pdfliteral` 的跨 literal 平移累积（页初值 0）：
         // GT 语义 = 内容流 CTM 平移在连续 literal 间持久（各 literal 的
@@ -375,7 +429,7 @@ pub fn write_pdf(dvi: &Dvi, opts: &PdfOptions) -> io::Result<Vec<u8>> {
         contents.push(c);
     }
 
-    build_document(dvi, &contents, &forms, &used, opts, &images, &page_images)
+    build_document(dvi, &contents, &forms, &used, &sizes, &images, &page_images)
 }
 
 /// 写一行字符（一个 `TJ` 数组）。
@@ -811,7 +865,7 @@ fn build_document(
     contents: &[Vec<u8>],
     forms: &FontForms,
     used: &[BTreeMap<u16, i64>],
-    opts: &PdfOptions,
+    sizes: &[(f64, f64)],
     images: &[ImageEntry],
     page_images: &[Vec<usize>],
 ) -> io::Result<Vec<u8>> {
@@ -843,7 +897,6 @@ fn build_document(
         }
     }
 
-    let (w_pt, h_pt) = opts.page_size;
     let mut buf = Vec::new();
     let mut offsets = Vec::new();
     let obj = |buf: &mut Vec<u8>, offsets: &mut Vec<usize>, body: &[u8]| {
@@ -875,6 +928,7 @@ fn build_document(
     // 页面 + 内容流（资源字典只列本页用到的字体，避免跨页资源冲突/膨胀：
     // 例如 A 页 cmr10、B 页 cmtt10 时，双方 /Font 互不可见）。
     for (i, c) in contents.iter().enumerate() {
+        let (w_pt, h_pt) = sizes[i];
         let page_obj = 3 + 2 * i;
         let content_obj = 4 + 2 * i;
         let mut used = page_fonts(i, dvi);
@@ -1183,6 +1237,67 @@ mod tests {
     use crate::dvi::Page;
     use crate::type1;
     use ntex_font::parse_tfm;
+
+    #[test]
+    fn papersize_special_controls_each_media_box_and_y_origin() {
+        let special = |s: &str| DrawOp::Special {
+            h: 0,
+            v: 0,
+            payload: s.as_bytes().to_vec(),
+        };
+        let rule = DrawOp::Rule {
+            h: 0,
+            v: 0,
+            width: 65536,
+            height: 65536,
+        };
+        let dvi = Dvi {
+            pages: vec![
+                Page {
+                    ops: vec![special("papersize=210mm,297mm"), rule.clone()],
+                },
+                Page {
+                    ops: vec![rule.clone()],
+                },
+                Page {
+                    ops: vec![special("papersize=8.5in,11in"), rule],
+                },
+            ],
+            fonts: vec![],
+            font_names: vec![],
+        };
+        let pdf = write_pdf(&dvi, &PdfOptions::default()).unwrap();
+        let text = String::from_utf8_lossy(&pdf);
+        assert_eq!(text.matches("/MediaBox [0 0 595.2756 841.8898]").count(), 2);
+        assert_eq!(text.matches("72.0000 769.8898").count(), 2, "{text}");
+        assert!(text.contains("/MediaBox [0 0 612.0000 792.0000]"));
+        let pdf = write_pdf(
+            &dvi,
+            &PdfOptions {
+                page_size: (100.0, 200.0),
+                ignore_papersize_specials: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&pdf)
+                .matches("/MediaBox [0 0 100.0000 200.0000]")
+                .count(),
+            3
+        );
+        let size = parse_papersize_special(b"papersize=597.50787pt,845.04684pt").unwrap();
+        assert!((size.0 - 595.2756).abs() < 0.001);
+        for bad in [
+            "papersize=NaNpt,1in",
+            "papersize=-1pt,1in",
+            "papersize=1pt,0pt",
+            "papersize=1em,2ex",
+            "papersize=1pt,2pt,3pt",
+        ] {
+            assert!(parse_papersize_special(bad.as_bytes()).is_none(), "{bad}");
+        }
+    }
 
     #[test]
     fn escapes_pdf_string_bytes() {

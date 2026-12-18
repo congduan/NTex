@@ -224,6 +224,11 @@ fn main() -> ExitCode {
         .to_string();
     ts.set_job_name(job_name);
     install_distribution_tfm_source();
+    // A1：原生 UTF-8 绕过 CJKutf8 字节宏；ctex 作业缺省启用随行 Fandol
+    // 回落字体，避免原生中文 token 因当前 CM 字体缺字而被丢弃。
+    if utf8 && cjk_fallback.is_none() && ctex_needs_dvi_output(&text) {
+        cjk_fallback = Some("FandolSong-Regular".to_owned());
+    }
     if let Some(name) = &cjk_fallback {
         ts.set_fallback_font(Some(name.clone()));
     }

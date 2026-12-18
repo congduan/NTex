@@ -26,7 +26,10 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 };
                 match parse_papersize(spec) {
-                    Some((w, h)) => opts.page_size = (w, h),
+                    Some((w, h)) => {
+                        opts.page_size = (w, h);
+                        opts.ignore_papersize_specials = true;
+                    }
                     None => {
                         eprintln!("页面尺寸格式非法：{spec}（应为 <W>x<H>，单位 pt）");
                         return ExitCode::FAILURE;

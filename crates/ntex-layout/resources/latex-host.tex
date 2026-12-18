@@ -1,0 +1,53 @@
+% A1：发行 pdfTeX 兼容格式的宿主桥接层。
+% 原生 Unicode token（>255）与旧 active UTF-8 字节宏共存；原生码位不能交给
+% expl3 的 pdfTeX 字节序列解码器，否则后续 token（含组结束符）会被吞作续字节。
+\ExplSyntaxOn
+\cs_if_exist:NF \__ntex_bytes_process:nN
+  {
+    \cs_new_eq:NN \__ntex_bytes_process:nN \__text_codepoint_process:nN
+    \cs_set:Npn \__text_codepoint_process:nN #1#2
+      {
+        \int_compare:nNnTF {`#2} > {255}
+          {#1{#2}} {\__ntex_bytes_process:nN {#1}#2}
+      }
+    \cs_new_eq:NN \__ntex_bytes_chars:Nw \__text_codepoint_from_chars:Nw
+    \cs_set:Npn \__text_codepoint_from_chars:Nw #1
+      {
+        \int_compare:nNnTF {`#1} > {255}
+          {`#1} {\__ntex_bytes_chars:Nw #1}
+      }
+    % shipout 时读取 class/geometry 设置后的尺寸；标准 DVI special 让 PDF
+    % 后端不必理解 LaTeX 宏或读取源码。
+    \cs_new_protected:Npn \__ntex_papersize:
+      {
+        \group_begin:
+        \bool_set_false:N \l_tmpa_bool
+        % ctex 从 article/report 继承 Letter 逻辑尺寸，但当前 XeLaTeX 的
+        % dvipdfmx 配置缺省物理纸张为 A4。显式 class 纸张选项、geometry 与
+        % 非默认尺寸优先；只改变输出纸面，不改变 class 版心。
+        \cs_if_exist:NT \ctexset
+          {
+            \dim_compare:nNnT {\paperwidth} = {8.5in}
+              {
+                \dim_compare:nNnT {\paperheight} = {11in}
+                  {
+                    \bool_set_true:N \l_tmpa_bool
+                    \clist_map_inline:nn
+                      {a4paper,a5paper,b5paper,letterpaper,legalpaper,executivepaper,landscape}
+                      {
+                        \clist_if_in:cnT {@classoptionslist} {##1}
+                          {\bool_set_false:N \l_tmpa_bool}
+                      }
+                    \cs_if_exist:cT {ver@geometry.sty}
+                      {\bool_set_false:N \l_tmpa_bool}
+                  }
+              }
+          }
+        \bool_if:NTF \l_tmpa_bool
+          {\special{papersize=210mm,297mm}}
+          {\special{papersize=\the\paperwidth,\the\paperheight}}
+        \group_end:
+      }
+    \AddToHook{shipout/background}[ntex/papersize]{\__ntex_papersize:}
+  }
+\ExplSyntaxOff

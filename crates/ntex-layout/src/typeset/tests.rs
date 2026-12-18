@@ -4,6 +4,80 @@ mod tests {
     use crate::node::BoxKind;
     use ntex_core::SP_PER_PT;
 
+    fn host_bridge_typesetter() -> Typesetter {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fmt/latex.fmt");
+        let bytes = std::fs::read(path).expect("shipped LaTeX format");
+        let state = ntex_format::load(&mut &bytes[..]).unwrap();
+        let mut ts = Typesetter::with_tfm();
+        ts.import_state(state);
+        ts.set_utf8_input(true);
+        ts
+    }
+
+    #[test]
+    fn latex_text_decoder_keeps_native_scalar_boundary() {
+        let mut ts = host_bridge_typesetter();
+        ts.typeset(
+            r"\ExplSyntaxOn
+            \def\probe#1{\number`#1,}
+            \edef\result{\__text_codepoint_process:nN{\probe}引XYZ}
+            \message{RESULT=\meaning\result}
+            \ExplSyntaxOff",
+        )
+        .unwrap();
+        let log = ts.take_transcript();
+        assert!(log.contains("24341,XYZ"), "{log}");
+        assert!(!log.lines().any(|l| l.starts_with('!')), "{log}");
+        // 解码器的另一入口：原生字符直接给出码位，不再吞读四字节序列。
+        ts.typeset(
+            r"\ExplSyntaxOn
+            \message{CODE=\int_eval:n{\__text_codepoint_from_chars:Nw 引}}
+            \ExplSyntaxOff",
+        )
+        .unwrap();
+        let log = ts.take_transcript();
+        assert!(log.contains("CODE=24341"), "{log}");
+        assert!(!log.lines().any(|l| l.starts_with('!')), "{log}");
+    }
+
+    #[test]
+    fn latex_shipout_hook_reads_current_paper_dimensions() {
+        let mut ts = host_bridge_typesetter();
+        ts.typeset(
+            r"\paperwidth=210mm \paperheight=297mm
+            \shipout\vbox{}
+            \paperwidth=8.5in \paperheight=11in
+            \shipout\vbox{}",
+        )
+        .unwrap();
+        let log = ts.take_transcript();
+        assert!(!log.lines().any(|l| l.starts_with('!')), "{log}");
+        fn specials(nodes: &[Node], out: &mut Vec<String>) {
+            for node in nodes {
+                match node {
+                    Node::Whatsit {
+                        text,
+                        special: true,
+                    } => out.push(text.clone()),
+                    Node::Box(b) => specials(&b.children, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut payloads = Vec::new();
+        for page in ts.shipped_pages() {
+            specials(&page.children, &mut payloads);
+        }
+        assert_eq!(
+            payloads,
+            [
+                "papersize=597.50787pt,845.04684pt",
+                "papersize=614.295pt,794.96999pt"
+            ]
+        );
+    }
+
     /// TRIP 冲刺调试（临时）：trip.tex 前段逐行二分。
     /// 无断言（只打 DBG 行）。`#[ignore]`：它把进程级 `NTEX_TFM_DIR` 改成
     /// fixtures/trip（无 cmr10），与并行跑的其他真实字体测试（增量排版段测试）
