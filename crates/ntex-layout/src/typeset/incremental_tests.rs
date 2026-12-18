@@ -166,6 +166,121 @@ mod incremental_tests {
         (it, (out.pages, out.fonts))
     }
 
+    #[test]
+    fn leaders_seen_stays_true_across_restore_full() {
+        let mut b = super::NodeBuilder::with_pagination(mirror_builder().fonts, true);
+        b.append(Node::Box(BoxNode::new_hbox(Vec::new())));
+        assert!(!b.leaders_seen);
+        let boundary = super::LayoutBoundary::capture(&mut b);
+        b.append(Node::Leaders {
+            kind: LeadersKind::Leaders,
+            inner: Box::new(Node::Rule {
+                width: 10,
+                height: 1,
+                depth: 0,
+            }),
+            width: 10,
+            stretch: 0,
+            shrink: 0,
+            stretch_order: Default::default(),
+            shrink_order: Default::default(),
+        });
+        assert!(b.leaders_seen);
+        boundary.restore_full(&mut b);
+        assert!(b.leaders_seen, "整体回滚不得清除血缘引导符标志");
+    }
+
+    #[test]
+    fn insert_accumulate_no_insert_keeps_children_shared() {
+        let mut b = mirror_builder();
+        let p = BoxNode::new_vbox(vec![
+            Node::Box(BoxNode::new_hbox(Vec::new())),
+            Node::Glue {
+                name: None,
+                width: 0,
+                stretch: 0,
+                shrink: 0,
+                stretch_order: Default::default(),
+                shrink_order: Default::default(),
+            },
+        ]);
+        let before = p.children.clone();
+        let p2 = b.insert_accumulate(p.clone());
+        assert!(std::rc::Rc::ptr_eq(&before, &p2.children));
+        assert_eq!(p2, p);
+    }
+
+    /// 测试用残留检查：递归面**宽于**生产 `has_leaders`（后者只下降 `Node::Box`）——
+    /// 另外下降 `Ins.body` / `Adjust.body` / `Discretionary{pre,post,replace}`，
+    /// 故意让断言比生产物化范围更严（若这些子节点里残留 Leaders，锁先红而不是放水）。
+    fn contains_leaders(nodes: &[Node]) -> bool {
+        nodes.iter().any(|n| match n {
+            Node::Leaders { .. } => true,
+            Node::Box(b) | Node::Ins { body: b, .. } | Node::Adjust { body: b } => {
+                contains_leaders(&b.children)
+            }
+            Node::Discretionary { pre, post, replace } => {
+                contains_leaders(pre) || contains_leaders(post) || contains_leaders(replace)
+            }
+            _ => false,
+        })
+    }
+
+    #[test]
+    fn leaders_materialized_even_after_reuse_injection() {
+        let mut doc = String::from("\\hsize 100pt\\vsize 40pt\\parindent 0pt\n");
+        doc.push_str(&font_preamble());
+        doc.push_str("\n\n");
+        for i in 0..24 {
+            if i % 2 == 0 {
+                doc.push_str("\\hbox to 50pt{\\leaders\\hrule height 1pt\\hfill}\\vskip 10pt\n\n");
+            } else {
+                doc.push_str("\\hbox{ordinary}\\vskip 10pt\n\n");
+            }
+        }
+        let (mut it, base) = pipeline_compile(&doc);
+        assert!(base.0.iter().all(|p| !contains_leaders(&p.children)));
+        assert!(super::sink_builder(&mut it.expander).leaders_seen);
+        assert!(it
+            .cache
+            .iter()
+            .flatten()
+            .any(|c| contains_leaders(&c.contrib)));
+        let segments = it.segments().to_vec();
+        let leaders_seg = segments
+            .iter()
+            .position(|s| s.contains("leaders"))
+            .expect("存在引导符段");
+        let k = segments
+            .iter()
+            .position(|s| s.contains("ordinary"))
+            .unwrap();
+        let replacement = segments[k].replace("ordinary", "revised");
+        let out = it.edit(k, &replacement).expect("编辑普通段");
+        let edited = replace_segment(&doc, &segments, k, &replacement);
+        let (mut fresh, reference) = pipeline_compile(&edited);
+        assert_doc_eq(&out, &reference, "引导符缓存重注入".to_string());
+        assert_doc_eq(&out, &full_path(&edited), "引导符全量路径".to_string());
+        assert_eq!(
+            super::sink_builder(&mut it.expander).shipped_page_counts(),
+            super::sink_builder(&mut fresh.expander).shipped_page_counts()
+        );
+        assert!(it.stats().reused > 0, "必须实际重注入缓存段");
+        assert_eq!(
+            it.last_rejects()[leaders_seg],
+            None,
+            "含引导符的缓存段应走复用（不应被拒绝重算）"
+        );
+        assert!(
+            it.cache[leaders_seg]
+                .as_ref()
+                .is_some_and(|c| contains_leaders(&c.contrib)),
+            "含引导符的缓存段复用后缓存贡献应仍含引导符"
+        );
+        assert!(out.pages.iter().all(|p| !contains_leaders(&p.children)));
+        assert!(super::sink_builder(&mut it.expander).leaders_seen);
+    }
+
     /// 段 `k` 在文档中的字节区间（各段拼接与原文逐字节一致——segmentize 不变式）。
     fn segment_span(segments: &[String], k: usize) -> std::ops::Range<usize> {
         let mut start = 0;

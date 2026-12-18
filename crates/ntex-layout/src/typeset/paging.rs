@@ -78,6 +78,10 @@ impl NodeBuilder {
         if self.params.misc[50] > 0 {
             return p;
         }
+        // 无插入材料时是恒等变换，保留 children 的共享句柄。
+        if !p.children.iter().any(|n| matches!(n, Node::Ins { .. })) {
+            return p;
+        }
         let mut moved: Vec<(usize, BoxNode)> = Vec::new();
         let mut children = Vec::with_capacity(p.children.len());
         for n in std::rc::Rc::unwrap_or_clone(std::mem::take(&mut p.children)) {
@@ -144,7 +148,9 @@ impl NodeBuilder {
     fn push_shipped(&mut self, mut p: BoxNode) {
         // 引导符在 ship 边界物化（DVI 写出器视 Node::Leaders 为 no-op）；
         // trace_shipout 已先行，showbox 转录保持 tex.web 形态（leaders 节点）。
-        crate::node::materialize_leaders(&mut p);
+        if self.leaders_seen {
+            crate::node::materialize_leaders(&mut p);
+        }
         self.page_state.shipped_counts.push(self.page_state.page_counts);
         // 页面以共享句柄入队（M5 阶段六第四刀）：此后页树只读，交付/回滚截断
         // 都在 `Rc` 上做引用计数。

@@ -702,6 +702,8 @@ struct SpecMode {
 
 #[derive(Debug, Clone)]
 struct NodeBuilder {
+    /// 本 builder 血缘是否产出过引导符；回滚与投机采纳只增不减。
+    leaders_seen: bool,
     /// 列表栈（栈顶 = 当前列表；栈底 = 主垂直列表）。
     /// 栈内元素按入栈顺序：盒子内容、段落。`[list_modes]` 与之并行，
     /// 记录每个列表的模式（段落 = Horizontal，hbox 内容 = RestrictedHorizontal，
@@ -1171,6 +1173,7 @@ impl NodeBuilder {
             sfcodes[c as usize] = v;
         }
         Self {
+            leaders_seen: false,
             lists: vec![Vec::new()],
             list_modes: vec![Mode::Vertical],
             groups: Vec::new(),
@@ -1335,6 +1338,9 @@ impl NodeBuilder {
         // watchdog 文案打 last_tag + last_char + last_rank；`last_char` 可能比
         // `last_rank` 指向的节点旧（中间隔非 Char 节点或连字替换），按 tag 判读。
         self.io_state.last_tag = node.node_type_code() as i8;
+        if matches!(&node, Node::Leaders { .. }) {
+            self.leaders_seen = true;
+        }
         if let Node::Char { font, charcode, .. } = &node {
             self.io_state.last_char = Some((*font, *charcode));
         }

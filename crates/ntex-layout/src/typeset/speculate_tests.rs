@@ -170,6 +170,76 @@ mod spec_tests {
         );
     }
 
+    /// 投机采纳段内含引导符（嵌套在段落/行盒盒子里，顶层节点是 Box）：
+    /// 采纳前必须把 fork 的 `leaders_seen` 合入主 builder，否则 ship 时
+    /// `push_shipped` 跳过 `materialize_leaders`，页树残留 `Node::Leaders`。
+    ///
+    /// 用例形状约束（缺一即失锁）：
+    /// - `\vsize 1200pt`：单页文档，页面只在作业末 ship——若段内 ship 触发，
+    ///   该段因 `ship_seq`/`page_shipped` 副作用差被拒绝，改走顺序执行；
+    /// - 每段单行：`last_par_line` 进入 `SideEffects` 判等，段行数须与窗口起点一致；
+    /// - 首段 `warmup` 是「吸收 `last_par_line` 过渡」的牺牲段（必然被拒、顺序执行、
+    ///   不含 leaders ⇒ 不置位标志），其后的引导符段才能真走采纳路径。
+    ///
+    /// 反事实：删掉 `adopt_spec_result` 里的 `b.leaders_seen |= spec_leaders`
+    /// 后本锁红（顺序路径把 Leaders 物化成 Rules，投机路径页树残留 Leaders）。
+    /// 早期版本用多页长段落，引导符段被拒后顺序 `append` 提前置位，删 OR 仍绿——
+    /// `spec_rejected ≤ 1` 断言防该退化重演。
+    #[test]
+    fn speculative_adopts_leaders_flag_from_fork() {
+        use crate::node::Node;
+        fn contains_leaders(nodes: &[Node]) -> bool {
+            nodes.iter().any(|n| match n {
+                Node::Leaders { .. } => true,
+                Node::Box(b) => contains_leaders(&b.children),
+                _ => false,
+            })
+        }
+        fn count_rules(nodes: &[Node]) -> usize {
+            nodes
+                .iter()
+                .map(|n| match n {
+                    Node::Rule { .. } => 1,
+                    Node::Box(b) => count_rules(&b.children),
+                    _ => 0,
+                })
+                .sum()
+        }
+        let mut doc = String::new();
+        doc.push_str("\\hsize 1000pt\n\\vsize 1200pt\n\\parindent 0pt\n");
+        doc.push_str(&font_preamble());
+        doc.push('\n');
+        doc.push_str("warmup paragraph endsx\n\n");
+        doc.push_str(
+            "hello \\hbox to 50pt{\\leaders\\hrule width 10pt height 1pt\\hfill} worldx\n\n",
+        );
+        doc.push_str("another plain paragraphx\n\n");
+        let (seq, seqt) = compile(&doc, false);
+        let (spe, spet, st) = compile_stats(&doc, true);
+        assert_same(&seq, &seqt, &spe, &spet, "引导符投机 vs 顺序");
+        assert!(st.adopted >= 2, "引导符段与后续正文段应被采纳：{st:?}");
+        assert!(
+            st.spec_rejected <= 1,
+            "仅 warmup 可被拒；引导符段若被拒则顺序回退会提前置位标志使锁失义：{st:?}"
+        );
+        assert!(
+            seq.pages.iter().all(|p| !contains_leaders(&p.children)),
+            "顺序路径页树不得残留未物化 Leaders"
+        );
+        assert!(
+            spe.pages.iter().all(|p| !contains_leaders(&p.children)),
+            "投机路径页树不得残留未物化 Leaders（fork leaders_seen 须合入主 builder）"
+        );
+        assert!(
+            spe.pages
+                .iter()
+                .map(|p| count_rules(&p.children))
+                .sum::<usize>()
+                > 0,
+            "页树应含引导符重复产出的规则线"
+        );
+    }
+
     /// 非 neutral 段（宏定义 / 寄存器赋值 / `\setbox`）：窗口终止 + 主线程顺序执行。
     #[test]
     fn speculative_matches_with_non_neutral_segments() {

@@ -200,6 +200,8 @@ impl ntex_io::Vfs for SpeculationVfs {
 /// 单段投机执行结果（RFC-5 §3.2）。
 #[derive(Debug)]
 struct SegSpecResult {
+    /// fork 血缘产出过引导符；采纳前合入主 builder 的单调标志。
+    leaders_seen: bool,
     /// 该段进入主列表的节点流（**段首胶水未烘焙**，见 `first_glue_pending`）。
     contrib: Vec<Node>,
     /// 段缓冲转录（`\message`/`\write16`/Overfull 警告…）；采纳时按段序 flush。
@@ -298,6 +300,7 @@ fn speculate_segment(
         .downcast_mut::<NodeBuilder>()
         .expect("投机执行器安装的是 NodeBuilder");
     SegSpecResult {
+        leaders_seen: b.leaders_seen,
         contrib: b.record_main.take().unwrap_or_default(),
         transcript: b.io_state.transcript[transcript_len..].to_owned(),
         neutral: snapshot_states_equal(s0_state, &post_state) && s0_side.matches(b),
@@ -443,6 +446,7 @@ impl IncrementalTypesetter {
         let entry_ctx = main_above_depth(sink_builder(&mut self.expander));
         let tail_pre = TailReads::capture(sink_builder(&mut self.expander));
         let resets_before = sink_builder(&mut self.expander).page_state.page.page_resets();
+        let spec_leaders = r.leaders_seen;
         let mut full: Vec<Node> = r.contrib;
         if let Some((at, height)) = r.first_glue_pending {
             let b = sink_builder(&mut self.expander);
@@ -453,6 +457,7 @@ impl IncrementalTypesetter {
         }
         {
             let b = sink_builder(&mut self.expander);
+            b.leaders_seen |= spec_leaders;
             for node in &full {
                 b.append(node.clone());
             }

@@ -388,6 +388,8 @@ fn main_above_depth(b: &NodeBuilder) -> InterlineContext {
 /// 产出）、`transcript`（转录不参与逐位一致口径）、`nodes_appended`/`last_char`/
 /// `last_tag`（惰性诊断标量）、`pagination`/`fonts`/`record_main`（配置与共享设施）；
 /// `used_insert_classes` 随主列表贡献推进，随整份 builder 回滚，不从段后快照覆盖。
+/// `leaders_seen` 刻意不进快照：它是「血缘是否产出过引导符」的单调标志，
+/// 只增不减（回滚/投机采纳均 OR），由其单调性而非副作用判等保证缓存材料安全。
 /// **新增 builder 字段时同步 [`NodeBuilder::side_effects`] /
 /// [`NodeBuilder::restore_side_effects`] 两处。**
 ///
@@ -811,7 +813,9 @@ impl LayoutBoundary {
         let mut pages = std::mem::take(&mut b.page_state.shipped);
         // 页号链快照与页面同长同截（输出例程刀 5：push_shipped 双表同步）。
         let mut page_counts = std::mem::take(&mut b.page_state.shipped_counts);
+        let seen = b.leaders_seen;
         *b = self.builder.clone();
+        b.leaders_seen |= seen;
         pages.truncate(self.shipped_count);
         page_counts.truncate(self.shipped_count);
         b.page_state.shipped = pages;
@@ -1790,7 +1794,10 @@ impl IncrementalTypesetter {
                 // **不重放前段**——前段执行的 `\write`/`\message` 已落到 VFS/转录，
                 // 重放会重复写出（Codex review P1-2）；expand 状态未被注入触碰，
                 // `prev_post` 仍是本段合法的段前快照。
-                *sink_builder(&mut self.expander) = guard.expect("OutputSynced 已留守卫");
+                let b = sink_builder(&mut self.expander);
+                let seen = b.leaders_seen;
+                *b = guard.expect("OutputSynced 已留守卫");
+                b.leaders_seen |= seen;
                 self.rejects[j] = Some("段内输出例程点火（回退执行路径）");
                 restarts += 1;
                 let old_neutral = self.cache[j].as_ref().is_some_and(|c| c.state_neutral);
