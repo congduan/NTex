@@ -557,56 +557,56 @@ Missing number 与 R17 归因表逐条吻合，全部为 TRIP 折磨构造（`\s
 
 ---
 
-### 0.5 执行计划：迈向专业排版工具（2026-12-17 重排 · 唯一执行序）
+### 0.5 执行计划（2026-12-17 战略重排 v2 · 唯一执行序）：替代主流 TeX 引擎
+
+**战略定位**：不再以「补齐 TeX 规格」为终点，而是做成 **XeLaTeX / LuaLaTeX / ctex 的替代品**——同一份文档不改源码就能排、更快、零安装、错了不糊。
+
+**替代的三根楔子（按用户切换成本排序）**
+1. **兼容**：今天用 `xelatex` + ctex/xeCJK/fontspec + amsmath/geometry/graphicx/hyperref/booktabs 排的文档，NTex 不改源码 0 错出等价结果（主战场 = 中文论文/报告/简历 + 常见英文模板）
+2. **快**：冷启动 <200ms（发行 fmt）、300 页 ctex 文档冷编 <5s（fmt v2 + 并行）、改 1 字 <50ms（预览三端接增量）
+3. **省事**：零 TeX Live 安装（自动取包 + 校验）、任意错误不中断且定位到源码行、SyncTeX/编辑器/AI 工具直接可用
 
 **完成定义（DoD，全部满足才算「项目完结」）**
-- D1 常见真实文档全链 0 错出 PDF：article/report + amsmath/geometry/graphicx/hyperref/booktabs/ctex
-- D2 任意语法错误不中断渲染且定位到源码行（nonstop 契约，fuzz 锁死）
-- D3 `\documentclass{article}` 冷启动 <200ms（发行 fmt）；ctex 300 页冷编 <10s
-- D4 改 1 字重排 <50ms 且三端预览无感刷新（增量接线完成）
-- D5 零安装：缺包即报 + 一条命令补（CTAN/tlnet 取料 + 校验和），目标机无需 TeX Live
-- D6 CI 硬门禁全绿：check + real-engine + 宏包回归集 + fuzz（已达成，保持）
+- D1 **兼容矩阵**：语料库（中文 ctex 模板 20+、英文常用模板 10+）**0 错率 ≥95%**；输出对拍 XeLaTeX 视觉一致（像素级）
+- D2 错误恢复：任意语法错误 nonstop 不中断 + 源码行定位（fuzz 锁死）
+- D3 速度：冷启动 <200ms、300 页 ctex 冷编 <5s、改 1 字 <50ms
+- D4 零安装：干净机器单二进制 + 缺包一条命令补齐出 PDF
+- D5 CI 硬门禁全绿（check + real-engine + 宏包/语料回归 + fuzz）——已达成，保持
 
-**排序原则**：① 正确性 > 速度（排不对的文档，增量/并行无价值）；② 用户可感知指标（冷启动/编辑延迟/零安装）优先，内部比值降级为观测；③ 地基一次做对（fmt v2 顺带补快照缺口，避免二次改格式）；④ 性能按依赖排：fmt v2 → 预览增量 → 解析并行；⑤ 每阶段硬验收进 CI。
+**排序原则**：① 兼容 > 速度 > 省事（用户不换过来的第一名原因是"排不对"）；② 一切以「真实文档语料 0 错率」为唯一进度尺；③ 速度楔子只做用户可感知的三项（冷启动/冷编/编辑延迟）；④ 内部比值与冷门规格原语不再设门禁。
 
-#### 阶段 A（P0）正确性闭环 —— 让「什么文档都能排」真的成立
-- A1 错误恢复收口：`\read` 未开流恢复臂、`errorstopmode` 停等、`half_error_line` 口径、`\write` 展开层静默丢弃；契约 = 任意畸形输入不 panic、nonstop 不中断
-- A2 脚注/insert：长脚注 split/holdover、`\insertpenalties`、`\vsplit` marks 拆分 → 样张 0 错、与 pdfTeX 文本层同构
-- A3 表格/数学：`\halign`/`\valign` 精化剩余刀（刀 2 preamble + S3–S7）、数学矩阵 `\matrix`/`\eqalign`、`\output` 消费判定改显式 `\shipout\box255`
-- A4 宏包生态闭包（按使用频次推进）：amsmath 余项 → hyperref → geometry/graphicx → ctex/xeCJK 子集（含 ctexart mark 页眉泄漏 WIP）→ biblatex → tikz；宏包 CI 回归集 13 → 20
-- A5 TRIP/ETRIP semantic diff 复测归零，此后只作回归护栏不再背债
+#### 阶段 A（P0）兼容性冲刺 —— 替代的前提：主流文档「不改就能排」
+- A1 **中文主战场（对 ctex 的替代）**：ctexart/ctexrep 全链；xeCJK 子集（fontset/family 切换、`\zihao`、标点挤压、禁则、行距）；fontspec（OpenType 字体选择/特性/字号）；Fandol / Noto / Source Han 字体链路；ctexart mark 页眉泄漏 WIP 收口
+- A2 **英文/通用宏包矩阵**（按真实文档使用频次）：amsmath+amssymb → geometry → graphicx → hyperref → booktabs/multirow/xcolor → 其余按语料命中推进；biblatex/tikz 排最后并明示支持等级
+- A3 **错误恢复收口**：`\read` 未开流、`errorstopmode` 停等、`\write` 展开层静默丢弃、`half_error_line`；契约 = nonstop 不中断 + 行号定位
+- A4 **语料回归基建**：建 `fixtures/corpus/` 真实文档库（中文论文/报告/简历 + 英文模板），每篇断言「0 错 + 对拍 XeLaTeX 像素级一致」；宏包回归 13 → 30+
+- A5 长脚注 split/holdover、`\halign` 精化、数学矩阵（语料撞上即做）
+- 验收：D1 + D2
 
-#### 阶段 B（P0）冷启动 `.fmt` v2 —— 产品化硬门槛（当前唯一完全没动的整块）
-- B1 fmt v2：mmap 零拷贝 + 三层 fmt + 部分求值 + 项目级 fmt
-- B2 一次补齐快照缺口：凸出表 `\rpcode`/`\lpcode`、断字表 PatternTrie 入 fmt、misc 版本兼容
-- B3 字体按需备料
-- 验收：`latex.ltx` 加载 <200ms、ctex 300 页冷编 <10s、fmt 往返逐字节一致
+#### 阶段 B（P0）速度楔子 —— 把「比 XeLaTeX 快一个量级」做成可测事实
+- B1 `.fmt` v2：mmap 零拷贝 + 三层 fmt + 部分求值 + 项目级 fmt；顺带补快照缺口（凸出表、断字表入 fmt）
+- B2 冷启动对标：`latex.ltx` 加载 <200ms、ctex 300 页冷编 <5s；bench 仪表盘对照 xelatex/lualatex（同机同文档）
+- B3 并行（M6）：`Send` 化 + rayon，8 核 ≥3x（为 300 页冷编目标服务，提前到本阶段）
+- 验收：D3（冷编部分）
 
-#### 阶段 C（P1）改字无感 —— 把增量从引擎能力变成产品体验
-- C1 预览三端接 `IncrementalTypesetter`（wasm 绑定 / studio / tauri），撤掉 250ms 防抖全量重排
-- C2 增量收尾：参数归因续做（先归因 VM 隐式参数读 + misc 64 特殊映射，再解除 params 全局闸）
-- C3 增量冲高：增量断页 + 增量 shipout + 判定 O(1) 索引；目标改为**大文档端到端编辑 <10ms**，100x 比值不再设门禁
-- C4 SyncTeX 源码映射（点击跳转 / 错误波浪线）
-- 验收：300 页文档改 1 字 <50ms、预览无闪烁、定位正确
+#### 阶段 C（P1）改字无感 —— 增量变成产品体验（差异化）
+- C1 三端预览接 `IncrementalTypesetter`（wasm / studio / tauri），撤 250ms 全量防抖
+- C2 参数归因续做 + 增量断页/shipout（目标大文档编辑 <50ms；100x 比值只作观测）
+- C3 SyncTeX 源码映射
+- 验收：D3（编辑部分）
 
-#### 阶段 D（P1）真并行 M6
-- D1 `Send` 化（投机执行器单线程模拟 → rayon 并行）+ 自适应窗口 + Amdahl 实测
-- 验收：8 核 ≥3x（300 页基准），逐位一致性测试锁定
-- 顺序理由：fmt v2 先把冷编砍一个量级，再做并行收益才可见
+#### 阶段 D（P1）零安装与交付 —— 切换成本的最后一公里
+- D1 取料 ③ CTAN / ④ 离线归档 + GPG detached 验签；`--auto-pkg` 全链
+- D2 单二进制分发（CLI `ntex` 对齐 xelatex 常用参数）+ 字体资产自动备料
+- D3 MCP/AI 工具链（差异化卖点：AI 文档生成直接调引擎）
+- 验收：D4
 
-#### 阶段 E（P1）零安装生态
-- E1 `ntex-pkg` 取料 ③ CTAN / ④ 离线归档 + GPG detached 验签
-- E2 引擎身份模拟（`\pdftexversion` 等）
-- E3 `--auto-pkg` 全链体验（缺包即报 + 一条命令补）
-- 验收：干净机器上 `\documentclass` + 常见 `\usepackage` 零手工备料出 PDF
+#### 阶段 E（P2）工程护栏
+- panic 审计、bench 对标进 CI（nightly）、L2 逐字节兼容、vello web 后端、文档与发布
 
-#### 阶段 F（P2）工程与冻结项
-- F1 panic 审计（生产禁 unwrap 门禁）、bench 进 CI（nightly perf job）、divan 微基准
-- F2 L2 逐字节兼容、vello web 后端
-- F3 **冻结**：M2 字节码吞吐（1.01x→2x，结构性收益小）暂停；投机默认关（待 D1）；100x 目标改为北极星观测项
-- F4 文档与发布：README/站点更新、版本发布、MCP server 补齐
+**冻结 / 降级（不再占主线）**：M2 字节码吞吐（1.01x→2x）；TRIP/ETRIP 逐字节洁癖（只作回归护栏）；100x 内部比值；语料撞不上的冷门 TeX 原语。
 
-**节奏建议**：A 与 B 可并行推进（不同 crate 面，A 持续消耗 + B 集中攻关）；A/B 收口后按 C → D → E → F 顺序推进。
+**节奏**：A（兼容冲刺，决定「有没有人用」）与 B（fmt v2 + 并行，决定「为什么用 NTex 而不是 XeLaTeX」）并行推进；**A1 中文主战场优先于一切**，A 收口后 C → D → E。
 
 ---
 
