@@ -34,6 +34,10 @@
 | `\documentclass` / article.cls | ✅ 最小闭环已通 | **主控实测（fae2350，2026-10-02）**：small2e **0 错** 1 页、sample2e **0 错**（原 Missing number ×2，第十九刀 `scan_dimen` mu 参数内部量臂 + 正号小数臂清零，b497294 同日先修 `\read` 未开流臂）、testpage `\read` 未开流已对齐 GT（Emergency stop 语义，GT nonstop 同 fatal，销账）；transformer-standalone **18 页/87 字体/49245B 与基线一致**、40 错（hypertext/URL 域字符为主） |
 | 结构宏（`\maketitle`/`\section`）+ NFSS 字体 | 🟡 主体已通 | `\section`/`\maketitle`/`\LaTeX` 徽标/字号代换链已通（09-24/25 现场四连）；余 NFSS 长尾（`\ifdim` size range、`try@simples`）见 §5 P1 |
 
+**近期进展**（2026-12-18，新在上）：
+
+- **A4 兼容记分板落地 + A1 基线（2026-12-18）**：新建 `fixtures/compat/`（3 篇：`ctex-01-article` ctexart 论文、`ctex-02-report` ctexrep 报告、`en-01-article` article+amsmath/geometry/booktabs/xcolor）+ `scripts/compat-scoreboard.py`（判据：NTex 错 0 + 页数 == XeLaTeX GT + 纸张尺寸一致 + 72dpi 灰度平均像素差 ≤8）。**基线 0/3**，三个缺口：① `ctexart` 编号 `\section` 死循环（>150s；`\section*` 正常、`\section{Intro}` 报 `! Illegal unit of measure (pt inserted)`）；② 纸张尺寸未传播（`a4paper` 无效：PDF 恒 letter 612×792，GT A4 595×842）；③ `ctexrep` `\maketitle` 丢标题/作者（只出日期）；另 ctexrep 与 en-01 文本层/页数已对齐（待纸张修复后看像素差）。见 `docs/compat-baseline.md`。
+
 **近期进展**（2026-12-17，新在上）：
 
 - **M5 阶段六第三十一刀**：页面装配/shipout 快路——`NodeBuilder::leaders_seen` 血缘单调标志（整体回滚 `restore_full`、段内点火回退、投机采纳均只增不减 OR）使 `push_shipped` 跳过无引导符页树的 `materialize_leaders` 扫描；`insert_accumulate` 无顶层 `Node::Ins` 时恒等返回，保留页 `children` 的 `Rc` 共享句柄（免 `unwrap_or_clone` 整表克隆）。场景 A 改正文增量 6.50–6.75 ms（27.4–27.5x）→ **5.49–6.22 ms（29.5–35.6x）**，`phase inject block` 2.65→1.98–2.06 ms、`phase append node` 1.74→1.10–1.18 ms；场景 B 无回退。新增 4 把回归锁（`leaders_seen` 回滚存活 / 无 insert 共享句柄 / 复用注入不丢引导符 / 投机采纳合入 fork 标志），逐把反事实实跑红灯——其中投机锁首版因拒绝段顺序回退提前置位而**失锁**，改为单页单行 + warmup 牺牲段形状并加 `spec_rejected ≤ 1` 断言后反事实真红。**Codex 只读 review「可继续」无阻塞项**（采纳 2 项非阻塞建议：投机专锁加强 / SideEffects 例外说明；`mid_segment_fire` 专锁与 `last_par_line` 进 SideEffects 判等限制登记残留）。门禁：core 639 / layout 442、fuzz quick 7 / deep 7（串行 159.83s）、clippy（排除 GUI）/ fmt / TRIP 177B+750B SHA / 宏包 13/13 全绿。见 [战报](docs/archive/m5-stage6-blade31-leaders-seen-fastpath-2026-12-18.md)。

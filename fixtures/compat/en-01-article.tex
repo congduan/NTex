@@ -1,0 +1,40 @@
+% Compat corpus 03: article + amsmath/geometry/booktabs/xcolor (XeLaTeX baseline)
+\documentclass[11pt]{article}
+\usepackage[a4paper,margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\title{Incremental Typesetting: A Measurement Study}
+\author{Test Author}
+\date{2026-12-18}
+\begin{document}
+\maketitle
+\section{Introduction}
+Incremental typesetting keeps unchanged paragraphs untouched\footnote{A footnote with \texttt{typewriter} text.}.
+We study the cost of re-typesetting a single paragraph after an edit.
+\subsection{Prior work}
+Prior systems include \textbf{incremental compilation} and parallel expansion.
+\begin{itemize}
+\item segment-level dependency tracking;
+\item rollback checkpoints;
+\item side-effect isolation.
+\end{itemize}
+\section{Method}
+\begin{equation}
+T(n) = \sum_{i=1}^{n} c_i \log n
+\end{equation}
+\begin{table}[htbp]
+\centering
+\caption{Benchmark results}
+\begin{tabular}{lcc}
+\toprule
+Scenario & Full (ms) & Incremental (ms) \\
+\midrule
+Body edit & 31.0 & 4.4 \\
+Macro edit & 16.0 & 16.0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+\section{Conclusion}
+The incremental path is roughly $7\times$ faster for body edits.
+\end{document}

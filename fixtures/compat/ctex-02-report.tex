@@ -1,0 +1,24 @@
+% 兼容语料 02：ctexrep 报告样本（章节层级 / 列表 / 公式）
+\documentclass[11pt]{ctexrep}
+\title{排版引擎测试报告}
+\author{测试作者}
+\date{2026-12-18}
+\begin{document}
+\maketitle
+\chapter{概述}
+本报告测试 ctexrep 的章、节结构与中文段落排版。
+\section{测试范围}
+覆盖标题、列表、公式与脚注四类元素\footnote{脚注：章节编号应连续。}。
+\begin{enumerate}
+\item 章标题；
+\item 节标题；
+\item 段落与标点。
+\end{enumerate}
+\chapter{公式}
+行内公式 $a^2 + b^2 = c^2$ 与行间公式：
+\[
+\int_0^1 x^2 \, dx = \frac{1}{3}
+\]
+\chapter{结论}
+文档应无错误编译并产生连续页码。
+\end{document}

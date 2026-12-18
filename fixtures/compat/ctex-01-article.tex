@@ -1,0 +1,39 @@
+% 兼容语料 01：ctexart 论文样本（替代目标 = XeLaTeX + ctex）
+\documentclass[12pt]{ctexart}
+\title{基于段级增量的排版引擎研究}
+\author{测试作者}
+\date{2026-12-18}
+\begin{document}
+\maketitle
+\begin{abstract}
+本文测试 ctexart 的基本文档结构：标题、摘要、章节、列表、表格、数学公式与脚注。
+\end{abstract}
+\section{引言}
+排版引擎需要在正确性与速度之间取得平衡\footnote{脚注测试：中文与 English 混排。}。
+本文提出一种段级增量方法，单段重排的复杂度为 $O(1)$。
+\subsection{相关工作}
+已有工作包括 \textbf{增量编译}、\emph{增量排版}与并行展开。
+\begin{itemize}
+\item 段级依赖追踪；
+\item 可回滚检查点；
+\item 副作用隔离。
+\end{itemize}
+\section{方法}
+\begin{equation}
+T(n) = \sum_{i=1}^{n} c_i \log n
+\end{equation}
+\begin{table}[htbp]
+\centering
+\caption{基准结果}
+\begin{tabular}{lcc}
+\hline
+场景 & 全量 (ms) & 增量 (ms) \\
+\hline
+改正文 & 31.0 & 4.4 \\
+改宏体 & 16.0 & 16.0 \\
+\hline
+\end{tabular}
+\end{table}
+\section{结论}
+增量方法在改正文场景下取得 7 倍加速，结果与全量逐位一致。
+\end{document}
