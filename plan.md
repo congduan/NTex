@@ -474,6 +474,8 @@ Missing number 与 R17 归因表逐条吻合，全部为 TRIP 折磨构造（`\s
 
 ### 0.4 下一步（按执行序，2026-10-11 口径刷新）
 
+> ⚠ **2026-12-17 已重排**：当前唯一执行序见 **§0.5 执行计划：迈向专业排版工具**；本节仅保留历史口径。
+
 > 主墙 88.4% 已越、`\documentclass` 最小闭环已通（见 §0.1），本节旧序作废重排：
 
 1. **`\read` 未开流恢复臂** ~~（testpage 卡死点）~~ ✅ 已修（b497294，第十八刀）；
@@ -552,6 +554,59 @@ Missing number 与 R17 归因表逐条吻合，全部为 TRIP 折磨构造（`\s
 5. 并行线：M1-13 错误恢复通用机制收口（刀A/C 已落，余 `errorstopmode` 停等 /
    half_error_line 口径，见 §5 P0）、M5 阶段六、M7 `.fmt` v2
    （发行 fmt 载入仍分钟级，产品化前必修）。
+
+---
+
+### 0.5 执行计划：迈向专业排版工具（2026-12-17 重排 · 唯一执行序）
+
+**完成定义（DoD，全部满足才算「项目完结」）**
+- D1 常见真实文档全链 0 错出 PDF：article/report + amsmath/geometry/graphicx/hyperref/booktabs/ctex
+- D2 任意语法错误不中断渲染且定位到源码行（nonstop 契约，fuzz 锁死）
+- D3 `\documentclass{article}` 冷启动 <200ms（发行 fmt）；ctex 300 页冷编 <10s
+- D4 改 1 字重排 <50ms 且三端预览无感刷新（增量接线完成）
+- D5 零安装：缺包即报 + 一条命令补（CTAN/tlnet 取料 + 校验和），目标机无需 TeX Live
+- D6 CI 硬门禁全绿：check + real-engine + 宏包回归集 + fuzz（已达成，保持）
+
+**排序原则**：① 正确性 > 速度（排不对的文档，增量/并行无价值）；② 用户可感知指标（冷启动/编辑延迟/零安装）优先，内部比值降级为观测；③ 地基一次做对（fmt v2 顺带补快照缺口，避免二次改格式）；④ 性能按依赖排：fmt v2 → 预览增量 → 解析并行；⑤ 每阶段硬验收进 CI。
+
+#### 阶段 A（P0）正确性闭环 —— 让「什么文档都能排」真的成立
+- A1 错误恢复收口：`\read` 未开流恢复臂、`errorstopmode` 停等、`half_error_line` 口径、`\write` 展开层静默丢弃；契约 = 任意畸形输入不 panic、nonstop 不中断
+- A2 脚注/insert：长脚注 split/holdover、`\insertpenalties`、`\vsplit` marks 拆分 → 样张 0 错、与 pdfTeX 文本层同构
+- A3 表格/数学：`\halign`/`\valign` 精化剩余刀（刀 2 preamble + S3–S7）、数学矩阵 `\matrix`/`\eqalign`、`\output` 消费判定改显式 `\shipout\box255`
+- A4 宏包生态闭包（按使用频次推进）：amsmath 余项 → hyperref → geometry/graphicx → ctex/xeCJK 子集（含 ctexart mark 页眉泄漏 WIP）→ biblatex → tikz；宏包 CI 回归集 13 → 20
+- A5 TRIP/ETRIP semantic diff 复测归零，此后只作回归护栏不再背债
+
+#### 阶段 B（P0）冷启动 `.fmt` v2 —— 产品化硬门槛（当前唯一完全没动的整块）
+- B1 fmt v2：mmap 零拷贝 + 三层 fmt + 部分求值 + 项目级 fmt
+- B2 一次补齐快照缺口：凸出表 `\rpcode`/`\lpcode`、断字表 PatternTrie 入 fmt、misc 版本兼容
+- B3 字体按需备料
+- 验收：`latex.ltx` 加载 <200ms、ctex 300 页冷编 <10s、fmt 往返逐字节一致
+
+#### 阶段 C（P1）改字无感 —— 把增量从引擎能力变成产品体验
+- C1 预览三端接 `IncrementalTypesetter`（wasm 绑定 / studio / tauri），撤掉 250ms 防抖全量重排
+- C2 增量收尾：参数归因续做（先归因 VM 隐式参数读 + misc 64 特殊映射，再解除 params 全局闸）
+- C3 增量冲高：增量断页 + 增量 shipout + 判定 O(1) 索引；目标改为**大文档端到端编辑 <10ms**，100x 比值不再设门禁
+- C4 SyncTeX 源码映射（点击跳转 / 错误波浪线）
+- 验收：300 页文档改 1 字 <50ms、预览无闪烁、定位正确
+
+#### 阶段 D（P1）真并行 M6
+- D1 `Send` 化（投机执行器单线程模拟 → rayon 并行）+ 自适应窗口 + Amdahl 实测
+- 验收：8 核 ≥3x（300 页基准），逐位一致性测试锁定
+- 顺序理由：fmt v2 先把冷编砍一个量级，再做并行收益才可见
+
+#### 阶段 E（P1）零安装生态
+- E1 `ntex-pkg` 取料 ③ CTAN / ④ 离线归档 + GPG detached 验签
+- E2 引擎身份模拟（`\pdftexversion` 等）
+- E3 `--auto-pkg` 全链体验（缺包即报 + 一条命令补）
+- 验收：干净机器上 `\documentclass` + 常见 `\usepackage` 零手工备料出 PDF
+
+#### 阶段 F（P2）工程与冻结项
+- F1 panic 审计（生产禁 unwrap 门禁）、bench 进 CI（nightly perf job）、divan 微基准
+- F2 L2 逐字节兼容、vello web 后端
+- F3 **冻结**：M2 字节码吞吐（1.01x→2x，结构性收益小）暂停；投机默认关（待 D1）；100x 目标改为北极星观测项
+- F4 文档与发布：README/站点更新、版本发布、MCP server 补齐
+
+**节奏建议**：A 与 B 可并行推进（不同 crate 面，A 持续消耗 + B 集中攻关）；A/B 收口后按 C → D → E → F 顺序推进。
 
 ---
 
