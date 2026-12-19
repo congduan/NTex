@@ -1,0 +1,19 @@
+% 兼容语料 09：article + xeCJK 中文
+\documentclass[11pt]{article}
+\usepackage{xeCJK}
+\setCJKmainfont{FandolSong-Regular.otf}
+\setCJKsansfont{FandolHei-Regular.otf}
+\setCJKmonofont{FandolFang-Regular.otf}
+\title{xeCJK 中文测试}
+\author{测试作者}
+\date{2026-12-18}
+\begin{document}
+\maketitle
+\section{引言}
+这是一段使用 xeCJK 排版的中文段落，测试中英文混排：NTex 引擎与 XeLaTeX 的输出应当一致。
+\section{列表}
+\begin{itemize}
+\item 第一项中文条目；
+\item 第二项 English item。
+\end{itemize}
+\end{document}

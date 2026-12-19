@@ -241,7 +241,17 @@ impl NodeBuilder {
                 penalty: self.params.postdisplaypenalty,
             });
             self.append_param_glue(below);
-            // 后续文字续排：无 parskip/缩进（TeX 公式仍在段内）
+            // TeX after_math（tex.web §1193）：显示公式结束后**立即处于水平模式**，
+            // 后续文字作为空段落续排（无 parskip/缩进）。此前靠 Vertical +
+            // after_display 惰性标志模拟，\ifhmode 为假，LaTeX \@trivlist/\@item
+            // 走错分支（equation/\[...\] 后紧跟 center/itemize 误报 missing \item）。
+            // 这里立刻压空 Horizontal 列表使 mode() 为 Horizontal；外层非 Vertical
+            // （异常恢复路径，如行内数学里遇到 $$）不多压，公式随外层列表走。
+            if self.mode() == Mode::Vertical {
+                self.lists.push(Vec::new());
+                self.list_modes.push(Mode::Horizontal);
+                self.space_factor = 1000;
+            }
             self.math_state.after_display = true;
         } else {
             for n in nodes {

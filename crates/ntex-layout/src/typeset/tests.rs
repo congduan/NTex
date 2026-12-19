@@ -41,18 +41,7 @@ mod tests {
         assert!(!log.lines().any(|l| l.starts_with('!')), "{log}");
     }
 
-    #[test]
-    fn latex_shipout_hook_reads_current_paper_dimensions() {
-        let mut ts = host_bridge_typesetter();
-        ts.typeset(
-            r"\paperwidth=210mm \paperheight=297mm
-            \shipout\vbox{}
-            \paperwidth=8.5in \paperheight=11in
-            \shipout\vbox{}",
-        )
-        .unwrap();
-        let log = ts.take_transcript();
-        assert!(!log.lines().any(|l| l.starts_with('!')), "{log}");
+    fn papersize_specials(ts: &Typesetter) -> Vec<String> {
         fn specials(nodes: &[Node], out: &mut Vec<String>) {
             for node in nodes {
                 match node {
@@ -69,12 +58,57 @@ mod tests {
         for page in ts.shipped_pages() {
             specials(&page.children, &mut payloads);
         }
+        payloads
+    }
+
+    #[test]
+    fn latex_shipout_hook_reads_current_pdf_page_dimensions() {
+        // 仿 XeTeX：shipout 读 \pdfpagewidth/\pdfpageheight，不再读 \paperwidth。
+        let mut ts = host_bridge_typesetter();
+        ts.typeset(
+            r"\pdfpagewidth=210mm \pdfpageheight=297mm
+            \shipout\vbox{}
+            \pdfpagewidth=8.5in \pdfpageheight=11in
+            \shipout\vbox{}",
+        )
+        .unwrap();
+        let log = ts.take_transcript();
+        assert!(!log.lines().any(|l| l.starts_with('!')), "{log}");
         assert_eq!(
-            payloads,
+            papersize_specials(&ts),
             [
                 "papersize=597.50787pt,845.04684pt",
                 "papersize=614.295pt,794.96999pt"
             ]
+        );
+    }
+
+    #[test]
+    fn latex_shipout_hook_defaults_to_a4_when_pdf_page_dimensions_unset() {
+        // 初值 0pt（geometry 等未设置）→ 仿 dvipdfmx `p a4` 出 A4 special。
+        let mut ts = host_bridge_typesetter();
+        ts.typeset(r"\pdfpagewidth=0pt \pdfpageheight=0pt \shipout\vbox{}")
+            .unwrap();
+        let log = ts.take_transcript();
+        assert!(!log.lines().any(|l| l.starts_with('!')), "{log}");
+        assert_eq!(papersize_specials(&ts), ["papersize=210mm,297mm"]);
+    }
+
+    #[test]
+    fn latex_display_math_then_list_has_no_missing_item_error() {
+        // 真 latex.fmt（host_bridge_typesetter）：display 后紧跟 trivlist
+        // （center/itemize）不得误报 LaTeX "missing \item"（靶 1 复现锁）。
+        // 不带 \begin{document} 包装：夹具未装 VFS/终端 \read 流，preamble
+        // 读取型命令会报 "\read 流 0 未打开"；center 环境本身在格式加载后可用。
+        let mut ts = host_bridge_typesetter();
+        ts.typeset(
+            r"\begin{equation}E=mc^2\end{equation}\begin{center}hello\end{center}",
+        )
+        .unwrap();
+        let log = ts.take_transcript();
+        assert!(
+            !log.contains("Something's wrong--perhaps a missing \\item"),
+            "{log}"
         );
     }
 

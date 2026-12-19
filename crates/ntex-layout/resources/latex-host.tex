@@ -21,31 +21,17 @@
     \cs_new_protected:Npn \__ntex_papersize:
       {
         \group_begin:
-        \bool_set_false:N \l_tmpa_bool
-        % ctex 从 article/report 继承 Letter 逻辑尺寸，但当前 XeLaTeX 的
-        % dvipdfmx 配置缺省物理纸张为 A4。显式 class 纸张选项、geometry 与
-        % 非默认尺寸优先；只改变输出纸面，不改变 class 版心。
-        \cs_if_exist:NT \ctexset
+        % 仿 XeTeX：物理纸面取 \pdfpagewidth/\pdfpageheight（geometry 等包设置），
+        % 与 \paperwidth/\paperheight（逻辑版心）解耦——class 的 paper 选项不改
+        % pdfpagewidth。两者均 >0 才发 special；初值 0pt（未设置）时仿 dvipdfmx
+        % 缺省 `p a4` 出 A4。不读 class 选项/ctex 特判。
+        \dim_compare:nNnTF { \pdfpagewidth } > { 0pt }
           {
-            \dim_compare:nNnT {\paperwidth} = {8.5in}
-              {
-                \dim_compare:nNnT {\paperheight} = {11in}
-                  {
-                    \bool_set_true:N \l_tmpa_bool
-                    \clist_map_inline:nn
-                      {a4paper,a5paper,b5paper,letterpaper,legalpaper,executivepaper,landscape}
-                      {
-                        \clist_if_in:cnT {@classoptionslist} {##1}
-                          {\bool_set_false:N \l_tmpa_bool}
-                      }
-                    \cs_if_exist:cT {ver@geometry.sty}
-                      {\bool_set_false:N \l_tmpa_bool}
-                  }
-              }
+            \dim_compare:nNnTF { \pdfpageheight } > { 0pt }
+              { \special{papersize=\the\pdfpagewidth,\the\pdfpageheight} }
+              { \special{papersize=210mm,297mm} }
           }
-        \bool_if:NTF \l_tmpa_bool
-          {\special{papersize=210mm,297mm}}
-          {\special{papersize=\the\paperwidth,\the\paperheight}}
+          { \special{papersize=210mm,297mm} }
         \group_end:
       }
     \AddToHook{shipout/background}[ntex/papersize]{\__ntex_papersize:}

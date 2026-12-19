@@ -225,13 +225,13 @@ type VfsSnapshot = Vec<(String, Option<Vec<u8>>)>;
 #[cfg(test)]
 thread_local! {
     static INCR_PROFILE_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static INCR_PHASES: std::cell::RefCell<[(u128, u32); 21]> =
-        const { std::cell::RefCell::new([(0, 0); 21]) };
+    static INCR_PHASES: std::cell::RefCell<[(u128, u32); 27]> =
+        const { std::cell::RefCell::new([(0, 0); 27]) };
 }
 
 #[cfg(test)]
 fn incr_phase_reset() {
-    INCR_PHASES.with(|p| *p.borrow_mut() = [(0, 0); 21]);
+    INCR_PHASES.with(|p| *p.borrow_mut() = [(0, 0); 27]);
     APPEND_PROBE.with(|p| *p.borrow_mut() = [(0, 0); 4]);
     INCR_PROFILE_ENABLED.with(|enabled| enabled.set(true));
 }
@@ -253,12 +253,13 @@ fn incr_strict_link(on: bool) {
 #[cfg(test)]
 fn incr_phase_report() {
     INCR_PROFILE_ENABLED.with(|enabled| enabled.set(false));
-    const NAMES: [&str; 21] = [
+    const NAMES: [&str; 27] = [
         "pre snapshot", "lex deps", "expand run", "post snapshot", "neutral compare",
         "side boundary", "layout rollback", "reuse verdict", "chain delta",
         "contrib clone", "inject block", "capture boundary", "append node",
         "seed params", "append loop", "restore side", "marks capture+restore", "vfs snapshot", "finish doc", "rollback restore",
         "boundary refresh",
+        "verdict flags", "verdict matches_live", "verdict delta checks", "verdict assembly read", "verdict entry ctx", "inject side block",
     ];
     INCR_PHASES.with(|p| {
         for (name, (ns, count)) in NAMES.iter().zip(p.borrow().iter()) {
@@ -2169,14 +2170,16 @@ impl IncrementalTypesetter {
                 Some(p) => p,
                 None => return Err("无录制时段前排版上下文（投机采纳段，保守执行）"),
             };
+            incr_timed!(22, {
             let b = sink_builder(&mut self.expander);
             let insert_classes =
                 insert_classes_for_reuse(&b.page_state.used_insert_classes, &cache.contrib);
             if !pre.matches_live(b, &insert_classes) {
                 return Err("排版上下文偏离录制时段前状态（字体/参数/marks/盒子/页号链/断字表）");
             }
+            });
         }
-        self.entry_ctx_verdict(j)?;
+        incr_timed!(25, self.entry_ctx_verdict(j))?;
         Ok(ReuseVerdict::DepsCleared)
     }
 
@@ -2376,10 +2379,26 @@ impl IncrementalTypesetter {
             Some(c) => (c.state_neutral, c.side_neutral),
             None => return Err("无缓存（合并段 / 前轮执行止于此段之前）"),
         };
-        let flags = self.verdict_flags(j);
-        self.assembly_read_verdict(j, flags)?;
+        let __t0 = std::time::Instant::now();
+        let flags = incr_timed!(21, self.verdict_flags(j));
+        let __t1 = std::time::Instant::now();
+        if std::env::var_os("NTEX_INCR_VERDIAG").is_some() {
+            let c = self.cache[j].as_ref().unwrap();
+            eprintln!(
+                "[verdiag] j={j} seg={:?} slots={} read_cs={} write_cs={} dyn={} deps_flags={} flags={:?} delta_value={} delta_slots={} delta_regs={} delta_params={} delta_global={} delta_ctrl={} vflags_us={} assembly_us={}",
+                self.segments[j].chars().take(40).collect::<String>(),
+                self.expander.eqtb().slots().len(), c.deps.read_cs.len(), c.deps.write_cs.len(), c.deps.dynamic_cs, c.deps_flags.is_some(), flags,
+                delta.value_differs, delta.slots.len(), delta.reg_changes.len(), delta.param_changes.len(), delta.param_global, delta.control_differs,
+                __t1.duration_since(__t0).as_micros(), 0
+            );
+        }
+        let __t2 = std::time::Instant::now();
+        incr_timed!(24, self.assembly_read_verdict(j, flags))?;
+        if std::env::var_os("NTEX_INCR_VERDIAG").is_some() {
+            eprintln!("[verdiag] j={j} assembly_us={}", __t2.elapsed().as_micros());
+        }
         if let Some(cache) = self.cache[j].as_ref() {
-            self.external_io_verdict(cache, flags)?;
+            incr_timed!(24, self.external_io_verdict(cache, flags))?;
         }
         if !delta.is_empty() {
             if delta.value_differs {
@@ -2449,12 +2468,14 @@ impl IncrementalTypesetter {
                 Some(p) => p,
                 None => return Err("无录制时段前排版上下文（投机采纳段，保守执行）"),
             };
+            incr_timed!(22, {
             let b = sink_builder(&mut self.expander);
             let insert_classes =
                 insert_classes_for_reuse(&b.page_state.used_insert_classes, &cache.contrib);
             if !pre.matches_live(b, &insert_classes) {
                 return Err("排版上下文偏离录制时段前状态（字体/参数/marks/盒子/页号链/断字表）");
             }
+            });
         }
         // 段前遗留待执行页面：全量路径在下一 token 边界先执行例程再产出本段
         // 节点；注入路径先注入节点，顺序不一致，保守拒绝交给执行路径。
@@ -2465,7 +2486,7 @@ impl IncrementalTypesetter {
         {
             return Err("段前有待执行的输出页（注入顺序与全量不一致）");
         }
-        self.entry_ctx_verdict(j)?;
+        incr_timed!(25, self.entry_ctx_verdict(j))?;
         Ok(ReuseVerdict::OutputSynced)
     }
 

@@ -1,0 +1,45 @@
+% Compat corpus 07: article + hyperref + graphicx + booktabs/multirow
+\documentclass[11pt]{article}
+\usepackage[a4paper,margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs,multirow}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue,urlcolor=blue}
+\title{Typesetting with Hyperlinks}
+\author{Test Author}
+\date{2026-12-18}
+\begin{document}
+\maketitle
+\tableofcontents
+\section{Introduction}\label{sec:intro}
+See Section~\ref{sec:method} and the project page
+\href{https://example.com/ntex}{\texttt{example.com/ntex}}.
+\section{Method}\label{sec:method}
+\begin{table}[htbp]
+\centering
+\caption{Comparison of engines}
+\begin{tabular}{lcc}
+\toprule
+\multirow{2}{*}{Engine} & \multicolumn{2}{c}{Time (ms)} \\
+\cmidrule(lr){2-3}
+ & Cold & Warm \\
+\midrule
+NTex  & 120 & 5 \\
+XeLaTeX & 900 & 400 \\
+\bottomrule
+\end{tabular}
+\end{table}
+\subsection{Scaling}
+\begin{equation}
+E = mc^2
+\end{equation}
+\begin{center}
+\rotatebox{90}{\textcolor{red}{Rotated text}}
+\quad
+\scalebox{1.2}{Scaled text}
+\end{center}
+\section{Conclusion}
+Cross references and hyperlinks work.
+\end{document}

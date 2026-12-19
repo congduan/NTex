@@ -1,0 +1,36 @@
+% 兼容语料 05：ctexart + amsmath/amssymb 数学公式（定理 / 多行 / 矩阵 / cases）
+\documentclass[12pt]{ctexart}
+\usepackage{amsmath,amssymb}
+\newtheorem{theorem}{定理}[section]
+\title{数学公式测试}
+\author{测试作者}
+\date{2026-12-18}
+\begin{document}
+\maketitle
+\section{定理与公式}
+\begin{theorem}[收敛性]
+设 $x_n$ 为单调有界数列，则 $\lim_{n\to\infty} x_n$ 存在。
+\end{theorem}
+行内公式 $a^2 + b^2 = c^2$，以及集合 $\{x \in \mathbb{R} \mid x > 0\}$。
+\begin{align}
+f(x) &= \int_0^x e^{-t^2} \, dt, \\
+f'(x) &= e^{-x^2}.
+\end{align}
+分组函数：
+\begin{equation}
+g(x) = \begin{cases}
+1, & x > 0, \\
+0, & x = 0, \\
+-1, & x < 0.
+\end{cases}
+\end{equation}
+矩阵：
+\[
+A = \begin{pmatrix}
+a_{11} & a_{12} \\
+a_{21} & a_{22}
+\end{pmatrix}.
+\]
+\section{结论}
+其中 $\alpha + \beta = \gamma$，中文文本与公式混排正常\footnote{脚注：数学与中文混排。}。
+\end{document}

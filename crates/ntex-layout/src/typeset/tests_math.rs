@@ -303,6 +303,23 @@ use super::*;
     }
 
     #[test]
+    fn display_math_leaves_horizontal_mode_for_continuation() {
+        // TeX after_math（tex.web §1193）：显示公式结束后 \ifhmode 真、
+        // \ifvmode 假（空段落续排）。这是 LaTeX trivlist/center/itemize
+        // 紧跟显示公式不再误报 missing \item 的根因锁。
+        let mut ts = Typesetter::with_tfm().plain_params();
+        ts.typeset(
+            r"$$x$$\ifhmode\message{AFTER-HMODE}\else\message{AFTER-NO-HMODE}\fi \ifvmode\message{AFTER-VMODE}\else\message{AFTER-NO-VMODE}\fi",
+        )
+        .unwrap();
+        let transcript = ts.take_transcript();
+        assert!(transcript.contains("AFTER-HMODE"), "{transcript}");
+        assert!(transcript.contains("AFTER-NO-VMODE"), "{transcript}");
+        assert!(!transcript.contains("AFTER-VMODE"), "{transcript}");
+        assert!(!transcript.contains("AFTER-NO-HMODE"), "{transcript}");
+    }
+
+    #[test]
     fn consecutive_unbraced_math_accents_do_not_leave_pending_field() {
         let mut ts = Typesetter::with_tfm().plain_params();
         ts.typeset(r#"$\mathaccent"7058 X+\mathaccent"7058 x$"#)

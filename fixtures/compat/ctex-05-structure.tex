@@ -1,0 +1,25 @@
+% 兼容语料 06：ctexart 文档结构（目录 / 交叉引用 / 引文 / 描述列表）
+\documentclass[12pt]{ctexart}
+\title{文档结构测试}
+\author{测试作者}
+\date{2026-12-18}
+\begin{document}
+\maketitle
+\tableofcontents
+\section{引言}\label{sec:intro}
+本文测试目录、交叉引用与列表环境。第 \ref{sec:method} 节介绍方法。
+\begin{quote}
+这是一段引文，用于测试左右缩进与段落间距。
+\end{quote}
+\begin{description}
+\item[增量] 仅重排受影响的段落；
+\item[检查点] 支持回滚到任意段边界。
+\end{description}
+\section{方法}\label{sec:method}
+如第 \ref{sec:intro} 节所述，方法包含两个阶段。
+\subsection{细节}
+\subsubsection{补充}
+更深层级的标题应正常编号。
+\section*{致谢}
+感谢测试团队。
+\end{document}

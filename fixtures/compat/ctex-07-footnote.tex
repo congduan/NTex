@@ -1,0 +1,12 @@
+% 兼容语料 10：ctexart 长脚注与多脚注
+\documentclass[12pt]{ctexart}
+\title{脚注测试}
+\author{测试作者}
+\date{2026-12-18}
+\begin{document}
+\maketitle
+\section{短脚注}
+正文第一句带脚注\footnote{第一条脚注：简短说明。}，第二句也带脚注\footnote{第二条脚注：English 与中文混排。}。
+\section{长脚注}
+这一段有一个较长的脚注\footnote{长脚注内容：这是一段用于测试脚注跨行排版的较长文字，包含多个分句，用于验证脚注区域在页面底部的基线间距与折行行为是否正确，同时检查脚注标记与正文的对应关系。再补充一些文字以确保脚注至少跨越两行，并且仍然保持可读的排版效果。}，正文继续。
+\end{document}

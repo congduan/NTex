@@ -54,7 +54,17 @@ impl CoreSink for NodeBuilder {
         if tok.catcode() == Some(ntex_core::Catcode::Space) {
             match self.mode() {
                 Mode::Vertical | Mode::Math | Mode::DisplayMath => {}
-                Mode::Horizontal | Mode::RestrictedHorizontal => self.append_space_glue(),
+                Mode::Horizontal | Mode::RestrictedHorizontal => {
+                    // after_math 续排段首空格照 TeX 丢弃（旧 Vertical+after_display
+                    // 路径在 vmode 天然吞掉公式后的空格；急切压 Horizontal 列表后
+                    // 需在此显式吞，否则 `$$x$$ cd` 的行首多一段词间空白胶水）。
+                    if self.math_state.after_display
+                        && self.lists.last().is_some_and(Vec::is_empty)
+                    {
+                        return Ok(());
+                    }
+                    self.append_space_glue()
+                }
             }
             return Ok(());
         }
@@ -79,7 +89,9 @@ impl CoreSink for NodeBuilder {
             Mode::Vertical => {
                 // 垂直模式字符触发段落（TeX new_graf）
                 if self.math_state.after_display {
-                    // M4-4：显示公式后续文字仍在段内——无 parskip、无缩进（续排）
+                    // 兼容/恢复路径：正常显示公式收尾已在 close_math 压好空 Horizontal
+                    // 续排列表（mode 为 Horizontal），不会走到这里；仅异常恢复导致
+                    // 退回 Vertical + after_display 时沿用旧的无 parskip/缩进续排。
                     self.lists.push(Vec::new());
                     self.list_modes.push(Mode::Horizontal);
                     self.space_factor = 1000;

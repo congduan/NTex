@@ -1,0 +1,21 @@
+% Compat corpus 08: article + fontspec (OpenType font selection via file names)
+\documentclass[11pt]{article}
+\usepackage{fontspec}
+\setmainfont{lmroman10-regular.otf}[BoldFont=lmroman10-bold.otf,ItalicFont=lmroman10-italic.otf]
+\setsansfont{lmsans10-regular.otf}[BoldFont=lmsans10-bold.otf]
+\setmonofont{lmmono10-regular.otf}
+\title{OpenType Font Selection}
+\author{Test Author}
+\date{2026-12-18}
+\begin{document}
+\maketitle
+\section{Main text}
+The main font is selected via \texttt{fontspec}.
+\textbf{Bold text}, \emph{italic text}, and \textsf{sans-serif text} should render.
+\texttt{Monospaced code} appears here.
+\section{Math}
+Inline $x + y = z$ and display:
+\[
+\int_0^1 x^2\,dx = \frac{1}{3}.
+\]
+\end{document}

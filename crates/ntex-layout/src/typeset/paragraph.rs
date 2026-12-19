@@ -4,6 +4,10 @@ impl NodeBuilder {
             return None; // 防御：列表栈异常为空（错误恢复弹栈失衡）
         };
         self.list_modes.pop();
+        // 显示公式续排段（math.rs close_math 压的空 Horizontal 列表）在此结束：
+        // 清掉 after_display，下一段的 \everypar 才不会被旧标志抑制（LaTeX
+        // \@item 先 \par 关续排段再装 \everypar，收尾 \@newlist 才为假）。
+        self.math_state.after_display = false;
         while children.last().is_some_and(Node::is_discardable) {
             children.pop();
         }

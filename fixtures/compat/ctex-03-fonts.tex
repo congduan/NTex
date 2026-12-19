@@ -1,0 +1,30 @@
+% 兼容语料 04：ctexart 字体与字号（字号 / 字体族切换 / 中文标点）
+\documentclass[12pt,a4paper]{ctexart}
+\title{字体与字号测试}
+\author{测试作者}
+\date{2026-12-18}
+\begin{document}
+\maketitle
+\section{正文字体}
+本段使用小四号字排版，测试中文标点：逗号、句号；分号：冒号？问号！还有“引号”与《书名》。
+\subsection{字体切换}
+正文之后切换字体：{\kaishu 楷书一段，用于引言或引文。}{\heiti 黑体一段，用于强调。}{\fangsong 仿宋一段，用于说明。}
+加粗\textbf{黑体强调}与斜体\emph{强调文字}以及\textsf{无衬线}和\texttt{等宽}。
+\section{列表与表格}
+\begin{itemize}
+\item 第一项：\textbf{粗体条目}；
+\item 第二项：\emph{强调条目}。
+\end{itemize}
+\begin{table}[htbp]
+\centering
+\caption{字号对照}
+\begin{tabular}{lc}
+\hline
+用途 & 字号 \\
+\hline
+正文 & 小四 \\
+标题 & 三号 \\
+\hline
+\end{tabular}
+\end{table}
+\end{document}
