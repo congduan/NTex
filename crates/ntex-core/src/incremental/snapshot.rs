@@ -92,9 +92,13 @@ pub fn snapshot_states_equal(a: &StateSnapshot, b: &StateSnapshot) -> bool {
     let t2 = std::time::Instant::now();
     let c = a.cp.control.output_visible_equal(&b.cp.control);
     if prof {
-        eprintln!("[coreprof] states_equal value={}us slots={}us ctrl={}us value_eq={}",
-            t1.duration_since(t0).as_micros(), t2.duration_since(t1).as_micros(),
-            t2.elapsed().as_micros(), v);
+        eprintln!(
+            "[coreprof] states_equal value={}us slots={}us ctrl={}us value_eq={}",
+            t1.duration_since(t0).as_micros(),
+            t2.duration_since(t1).as_micros(),
+            t2.elapsed().as_micros(),
+            v
+        );
     }
     v && s && c
 }

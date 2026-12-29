@@ -58,8 +58,7 @@ impl CoreSink for NodeBuilder {
                     // after_math 续排段首空格照 TeX 丢弃（旧 Vertical+after_display
                     // 路径在 vmode 天然吞掉公式后的空格；急切压 Horizontal 列表后
                     // 需在此显式吞，否则 `$$x$$ cd` 的行首多一段词间空白胶水）。
-                    if self.math_state.after_display
-                        && self.lists.last().is_some_and(Vec::is_empty)
+                    if self.math_state.after_display && self.lists.last().is_some_and(Vec::is_empty)
                     {
                         return Ok(());
                     }
