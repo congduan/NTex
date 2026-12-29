@@ -1522,6 +1522,10 @@ impl Expander {
         //   （已知 v27 线格式边界：仅当用户在 dump 前将普通 `\csname ^^@F<f>\endcsname` 用 `\font`
         //   绑定成恰好同编号 FontId f 且先于 `frozen_font_cs(f)` 出现时，重载无法在不升 FORMAT_VERSION
         //   的前提下区分二者。）
+        // - `\u{0}inaccessible` 槽名在 v27 线格式中同样不可区分用户槽与内部槽：用户在 dump 前
+        //   定义普通 `\catcode0=12 \expandafter\def\csname ^^@inaccessible\endcsname{...}` 后，
+        //   重载会把首个同名槽恢复为内部槽（用户 `\csname` 查找入口丢失）。这是维持 v27 的已知
+        //   限制，不是无条件身份保持；消除它需在 v28 线格式显式携带 internal 位图（见 r5 报告）。
         let mut intern = InternTable::new();
         for (i, name) in state.intern_names.iter().enumerate() {
             let is_internal = if let Some(f) = crate::token::parse_frozen_font_slot(name) {

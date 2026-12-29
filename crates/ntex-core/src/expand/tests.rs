@@ -3276,17 +3276,26 @@ I changed this one to zero.
             let tr = e.transcript().to_string();
             (out, tr, e)
         };
+        // 转录中全部 `! ` 错误首行（有序），用于锁定「错误集合与计数」而不是子串存在性。
+        let error_lines = |tr: &str| -> Vec<String> {
+            tr.lines()
+                .filter(|l| l.starts_with("! "))
+                .map(|l| l.trim_end().to_string())
+                .collect()
+        };
+        const MCS: &str = "! Missing control sequence inserted.";
 
         // --- 正向（冻结 cs 消费丢弃，完整消费参数，零残流泄漏） ---
 
         // 1) \expandafter\font\s=cmr7：`=cmr7` 被当作字体名吃掉，\f/\the\font 均仍为 cmr10
         let (out, tr, e) = run(concat!(
-            r"\font\f=cmr10 \f \edef\s{\the\font}",
+            r"\font\f=cmr10 \f \edef\s{\the\font}\edef\before{\the\font}",
             r"\expandafter\font\s=cmr7 ",
             r"AFTER1|\fontname\font|\meaning\f|\expandafter\fontname\s",
+            r"|\edef\after{\the\font}\ifx\before\after SAME\else DIFF\fi",
         ));
-        assert_eq!(out, "AFTER1|cmr10|select font cmr10|cmr10");
-        assert_eq!(tr.matches("! Missing control sequence inserted.").count(), 1, "tr={tr}");
+        assert_eq!(out, "AFTER1|cmr10|select font cmr10|cmr10|SAME");
+        assert_eq!(error_lines(&tr), vec![MCS.to_string()], "tr={tr}");
         assert!(tr.contains("<inserted text> \n                \\inaccessible \n"), "tr={tr}");
         assert!(!tr.contains("<to be read again>"), "frozen cs must not back_input: {tr}");
         assert!(!tr.contains("not loadable"), "cmr7 must load cleanly: {tr}");
@@ -3312,9 +3321,8 @@ I changed this one to zero.
             r"AFTER2|\meaning\f|\expandafter\meaning\s",
         ));
         assert_eq!(out, "AFTER2|select font cmr10|select font cmr10");
-        assert_eq!(tr.matches("! Missing control sequence inserted.").count(), 1, "tr={tr}");
+        assert_eq!(error_lines(&tr), vec![MCS.to_string()], "tr={tr}");
         assert!(!tr.contains("<to be read again>"), "tr={tr}");
-        assert!(!tr.contains('!') || tr.matches("! ").count() == 1, "unexpected extra error: {tr}");
 
         // 3) \expandafter\def\s{X}：`{X}` 被当宏体吃掉，X 不排进版面
         let (out, tr, _) = run(concat!(
@@ -3323,9 +3331,8 @@ I changed this one to zero.
             r"AFTER3|\expandafter\fontname\s|\meaning\f",
         ));
         assert_eq!(out, "AFTER3|cmr10|select font cmr10");
-        assert_eq!(tr.matches("! Missing control sequence inserted.").count(), 1, "tr={tr}");
+        assert_eq!(error_lines(&tr), vec![MCS.to_string()], "tr={tr}");
         assert!(!tr.contains("<to be read again>"), "tr={tr}");
-        assert_eq!(tr.matches("! ").count(), 1, "unexpected extra error: {tr}");
 
         // 4) \expandafter\chardef\s 65：`65` 被当字符码吃掉
         let (out, tr, _) = run(concat!(
@@ -3334,9 +3341,8 @@ I changed this one to zero.
             r"AFTER4|\expandafter\fontname\s",
         ));
         assert_eq!(out, "AFTER4|cmr10");
-        assert_eq!(tr.matches("! Missing control sequence inserted.").count(), 1, "tr={tr}");
+        assert_eq!(error_lines(&tr), vec![MCS.to_string()], "tr={tr}");
         assert!(!tr.contains("<to be read again>"), "tr={tr}");
-        assert_eq!(tr.matches("! ").count(), 1, "unexpected extra error: {tr}");
 
         // 5) \expandafter\futurelet\s XY 与 \countdef\s 10
         let (out, tr, _) = run(concat!(
@@ -3346,26 +3352,29 @@ I changed this one to zero.
             r"|AFTER5|\expandafter\fontname\s",
         ));
         assert_eq!(out, "XY|AFTER5|cmr10");
-        assert_eq!(tr.matches("! Missing control sequence inserted.").count(), 2, "tr={tr}");
+        assert_eq!(error_lines(&tr), vec![MCS.to_string(), MCS.to_string()], "tr={tr}");
         assert!(!tr.contains("<to be read again>"), "tr={tr}");
-        assert_eq!(tr.matches("! ").count(), 2, "unexpected extra error: {tr}");
 
-        // 6) \read / \readline 对冻结 cs 同样消费丢弃（借助 MemVfs；通过宏把展开后的冻结选择器直接送到 to 后）
-        {
+        // 6) \read / \readline 对冻结 cs 同样消费丢弃：拆成两个独立用例，各自在冻结读取之后
+        //    再读一行并断言内容为 line2 —— 证明被拒的冻结读取各消费**恰好一行**（不少读/多读）。
+        for (mac, mr) in [("doread", r"\read 0 to #1"), ("doreadline", r"\readline 0 to #1")] {
             let mut vfs = ntex_io::MemVfs::new();
             vfs.insert("r5in.txt", b"line1\nline2\n".to_vec());
             let mut e = Expander::new();
             e.set_vfs(Box::new(vfs));
             e.set_font_loader(Box::new(MultiFontLoader::default()));
-            e.run_source(concat!(
-                r"\font\f=cmr10 \f \edef\s{\the\font}",
-                r"\def\doread#1{\read 0 to #1}",
-                r"\def\doreadline#1{\readline 0 to #1}",
-                r"\openin0=r5in.txt\relax",
-                r"\expandafter\doread\s",
-                r"\expandafter\doreadline\s",
-                r"\closein0 ",
-                r"AFTER6|\expandafter\fontname\s",
+            e.run_source(&format!(
+                concat!(
+                    r"\font\f=cmr10 \f \edef\s{{\the\font}}",
+                    r"\def\{mac}#1{{{mr}}}",
+                    r"\openin0=r5in.txt\relax",
+                    r"\expandafter\{mac}\s",
+                    r"\read 0 to \next ",
+                    r"\closein0 ",
+                    r"AFTER6|\expandafter\meaning\s|\expandafter\meaning\next|\expandafter\fontname\s",
+                ),
+                mac = mac,
+                mr = mr,
             ))
             .unwrap();
             let out: String = e
@@ -3374,9 +3383,12 @@ I changed this one to zero.
                 .filter_map(|t| t.charcode().and_then(char::from_u32))
                 .collect();
             let tr = e.transcript().to_string();
-            assert_eq!(out, "AFTER6|cmr10");
-            assert_eq!(tr.matches("! Missing control sequence inserted.").count(), 2, "tr={tr}");
-            assert!(!tr.contains("<to be read again>"), "tr={tr}");
+            assert_eq!(
+                out, "AFTER6|select font cmr10|the letter line2 |cmr10",
+                "case {mac}"
+            );
+            assert_eq!(error_lines(&tr), vec![MCS.to_string()], "case {mac} tr={tr}");
+            assert!(!tr.contains("<to be read again>"), "case {mac} tr={tr}");
         }
 
         // --- 负向边界（非 cs 仍须回推 + <to be read again> 可见） ---
@@ -3384,30 +3396,37 @@ I changed this one to zero.
         // 7) \def 123{X}END 与 \def{X}END：被拒非 cs 回推，完成 \inaccessible 定义
         let (out, tr, _) = run(r"\def 123{X}END");
         assert_eq!(out, "END");
-        assert_eq!(tr.matches("! Missing control sequence inserted.").count(), 1, "tr={tr}");
+        assert_eq!(error_lines(&tr), vec![MCS.to_string()], "tr={tr}");
         assert!(tr.contains("<to be read again> \n                   1\n"), "tr={tr}");
 
         let (out, tr, _) = run(r"\def{X}END");
         assert_eq!(out, "END");
-        assert_eq!(tr.matches("! Missing control sequence inserted.").count(), 1, "tr={tr}");
+        assert_eq!(error_lines(&tr), vec![MCS.to_string()], "tr={tr}");
         assert!(tr.contains("<to be read again> \n                   {\n"), "tr={tr}");
 
         // 8) \let a=xZ：a 回推成为右值，=xZ 留在流里被后续排版
         let (out, tr, _) = run(r"\let a=xZ");
         assert_eq!(out, "=xZ");
-        assert_eq!(tr.matches("! Missing control sequence inserted.").count(), 1, "tr={tr}");
+        assert_eq!(error_lines(&tr), vec![MCS.to_string()], "tr={tr}");
         assert!(tr.contains("<to be read again> \n                   a\n"), "tr={tr}");
 
         // 9) \chardef 1=65Z：1 回推成为 charcode，=65Z 留在流里被后续排版（GT probe_noncs）
         let (out, tr, _) = run(r"\chardef 1=65Z");
         assert_eq!(out, "=65Z");
-        assert_eq!(tr.matches("! Missing control sequence inserted.").count(), 1, "tr={tr}");
+        assert_eq!(error_lines(&tr), vec![MCS.to_string()], "tr={tr}");
         assert!(tr.contains("<to be read again> \n                   1\n"), "tr={tr}");
 
         // 10) \font 1=cmr7 Z：1 回推并入字体名 1=cmr7（非 cmr7；GT probe_noncs）
         let (out, tr, _) = run(r"\font 1=cmr7 Z");
         assert_eq!(out, "Z");
-        assert_eq!(tr.matches("! Missing control sequence inserted.").count(), 1, "tr={tr}");
+        assert_eq!(
+            error_lines(&tr),
+            vec![
+                MCS.to_string(),
+                "! Font 1=cmr7 not loadable: Metric (TFM) file not found.".to_string(),
+            ],
+            "tr={tr}"
+        );
         assert!(tr.contains("<to be read again> \n                   1\n"), "tr={tr}");
         assert!(tr.contains("Font 1=cmr7 not loadable"), "tr={tr}");
     }
@@ -3506,6 +3525,38 @@ I changed this one to zero.
             1,
             "frozen selector must remain frozen after fmt import, tr={tr2}"
         );
+
+        // 4) 已知 v27 线格式边界（见 expand/mod.rs `import_state` 注释）：用户定义的
+        //    `\u{0}inaccessible` 槽在 export→import 往返后按名字被认作内部槽，用户
+        //    `\csname` 查找入口丢失（内部 eqtb 槽仍是原宏）。v27 线格式无 internal 位图，
+        //    这是已知限制；v28 显式携带位图后本断言应改为身份保持。
+        let mut eu = Expander::new();
+        eu.run_source(concat!(
+            r"\catcode0=12 \expandafter\def\csname ^^@inaccessible\endcsname{OK}",
+            r"\expandafter\meaning\csname ^^@inaccessible\endcsname",
+        ))
+        .unwrap();
+        let out_before: String = eu
+            .output()
+            .iter()
+            .filter_map(|t| t.charcode().and_then(char::from_u32))
+            .collect();
+        // 往返前用户槽确实是宏 `\u{0}inaccessible`，且无任何报错
+        assert_eq!(out_before, "macro:->OK");
+        assert!(!eu.transcript().to_string().contains("! "), "tr={}", eu.transcript());
+        let su = eu.export_state();
+        let mut eu2 = Expander::new();
+        eu2.import_state(su);
+        eu2.run_source(r"\catcode0=12 \expandafter\meaning\csname ^^@inaccessible\endcsname")
+            .unwrap();
+        let outu: String = eu2
+            .output()
+            .iter()
+            .filter_map(|t| t.charcode().and_then(char::from_u32))
+            .collect();
+        assert!(!eu2.transcript().to_string().contains("! "), "tr={}", eu2.transcript());
+        // TeX `\csname` 对未定义名字按 relax 定义（tex.web eq_define text_cs,relax）→ 输出 `\relax`
+        assert_eq!(outu, "\\relax", "v27 known limitation changed: {outu:?}");
     }
 
     /// r5 阻塞项 3 回归锁：所有用户可见诊断/错误上下文/errhelp/tracingcommands 均经
