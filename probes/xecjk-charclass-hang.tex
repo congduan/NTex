@@ -1,0 +1,24 @@
+% Minimal repro for ctex-06-xecjk timeout/hang (round c1 secondary probe, 2026-12-29).
+%
+% Repro command (runs in <2s with step guard):
+%   NTEX_MAX_STEPS=2000000 target/debug/ntex-dvi probes/xecjk-charclass-hang.tex /tmp/xecjk-probe.dvi \
+%     --auto-pkg --pkg-tlpdb ~/.TinyTeX/tlpkg/texlive.tlpdb --pkg-root ~/.TinyTeX --utf8 --interaction=nonstopmode
+%
+% Observed (2026-12-29 on latex-xetex.fmt):
+%   Does NOT even reach \setCJKmainfont or \begin{document}.
+%   Fails inside \usepackage{xeCJK} at xeCJK.sty:670 (\xeCJKResetCharClass), which loops over
+%   all CJK/Hangul/CM Unicode codepoint ranges invoking \tex_XeTeXcharclass:D (alias of \XeTeXcharclass).
+%   Because \XeTeXcharclass is undefined, every iteration emits `! Undefined control sequence.`
+%   and leaks `= <class>` tokens, exhausting the 2M step guard (or >60s timeout without guard).
+%
+% Missing XeTeX primitives referenced by xeCJK.sty (grep \tex_XeTeX*):
+%   - \XeTeXcharclass (7 sites; hot loop over ~60k+ Unicode codepoints)
+%   - \XeTeXinterchartokenstate (6 sites; integer toggle)
+%   - \XeTeXinterchartoks (3 sites; class-pair token list, read via \the and write)
+%   - \XeTeXglyphbounds (3 sites; dimen query)
+%   - \XeTeXcharglyph (1 site; glyph index query)
+\documentclass{article}
+\usepackage{xeCJK}
+\begin{document}
+x
+\end{document}

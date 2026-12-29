@@ -34,8 +34,9 @@
 | `\documentclass` / article.cls | ✅ 最小闭环已通 | **主控实测（fae2350，2026-10-02）**：small2e **0 错** 1 页、sample2e **0 错**（原 Missing number ×2，第十九刀 `scan_dimen` mu 参数内部量臂 + 正号小数臂清零，b497294 同日先修 `\read` 未开流臂）、testpage `\read` 未开流已对齐 GT（Emergency stop 语义，GT nonstop 同 fatal，销账）；transformer-standalone **18 页/87 字体/49245B 与基线一致**、40 错（hypertext/URL 域字符为主） |
 | 结构宏（`\maketitle`/`\section`）+ NFSS 字体 | 🟡 主体已通 | `\section`/`\maketitle`/`\LaTeX` 徽标/字号代换链已通（09-24/25 现场四连）；余 NFSS 长尾（`\ifdim` size range、`try@simples`）见 §5 P1 |
 
-**近期进展**（2026-12-18，新在上）：
+**近期进展**（2026-12-29，新在上）：
 
+- **A1 XeTeX TU 路径闭环 + 基线升至 9/10（2026-12-29）**：落地 `EngineIdentity::{PdfTeX,XeTeX}`、`--engine xetex`、`requires_xetex()` 自动切 `assets/fmt/latex-xetex.fmt`，补齐 XeTeX 身份/原生字体查询 14 原语 + `\Umathcode`（XeTeX 身份门控，复用 `mathcodes`，不升 `FORMAT_VERSION`）+ `\suppressfontnotfounderror`（尾部 count 槽，非零时 `\font` 缺字静默绑 `\nullfont` 供 fontspec 探测）+ INITEX 大写 A–Z `\sfcode=999` 对齐；刻意保持 `\Uchar` 未定义使 `load-unicode-data` 早退。重生成 `assets/fmt/latex-xetex.fmt` 实证走通 `fonttext.ltx` TU 分支（`tuenc.def`/`tulmr.fd`/`tulmss.fd`/`tulmtt.fd`）。兼容记分板 **8/10 → 9/10（90%）**：`en-03-fontspec` **PASS**（0 错 1 页 A4，像素差 2.1，5 款 LM OTF + 4 款 CM 数学字体与 XeLaTeX GT 逐一对齐），既有 8 篇零回退。另留 `ctex-06-xecjk` 最小复现探针 `probes/xecjk-charclass-hang.tex`（实锤卡在 `\usepackage{xeCJK}` l.670 `\xeCJKResetCharClass` 缺 `\XeTeXcharclass`，而非 `\setCJKmainfont`）。门禁：core 645 / format 13 / layout 448+28、clippy（core/layout/dvi `-D warnings`）/ fmt、宏包回归 13/13、TRIP 177B + tripos 750B SHA 全绿。见 `docs/compat-baseline.md` 与 [战报](docs/archive/compat-xetex-tu-fontspec-2026-12-29.md)。
 - **A4 兼容记分板落地 + A1 基线（2026-12-18）**：新建 `fixtures/compat/`（3 篇：`ctex-01-article` ctexart 论文、`ctex-02-report` ctexrep 报告、`en-01-article` article+amsmath/geometry/booktabs/xcolor）+ `scripts/compat-scoreboard.py`（判据：NTex 错 0 + 页数 == XeLaTeX GT + 纸张尺寸一致 + 72dpi 灰度平均像素差 ≤8）。**基线 0/3**，三个缺口：① `ctexart` 编号 `\section` 死循环（>150s；`\section*` 正常、`\section{Intro}` 报 `! Illegal unit of measure (pt inserted)`）；② 纸张尺寸未传播（`a4paper` 无效：PDF 恒 letter 612×792，GT A4 595×842）；③ `ctexrep` `\maketitle` 丢标题/作者（只出日期）；另 ctexrep 与 en-01 文本层/页数已对齐（待纸张修复后看像素差）。见 `docs/compat-baseline.md`。
 
 **近期进展**（2026-12-17，新在上）：
