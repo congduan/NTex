@@ -380,27 +380,33 @@ pub(crate) fn pdf_file_moddate_tokens(epoch_secs: u64) -> Vec<Token> {
     ))
 }
 
-/// 控制序列面向 TeX 文本/显示层的名字：普通 cs 返回 intern 原名；
-/// 冻结字体选择器（`\u{0}F<id>`，tex.web `font_id_base + f`）返回
-/// `font_cs_names[id]`（`id == 0` 为 `"nullfont"`），绝不泄漏内部前缀。
+/// 控制序列面向 TeX 文本/显示层的名字：普通用户 cs（`!intern.is_internal(csid)`）
+/// 恒返回 intern 原名，绝不因名字恰好撞上内部前缀而被误改写；
+/// 内部保留槽按槽身份解析：冻结字体选择器（`\u{0}F<id>`，tex.web `font_id_base + f`）
+/// 返回 `font_cs_names[id]`（`id == 0` 为 `"nullfont"`），`\inaccessible` 返回 `"inaccessible"`，
+/// 绝不泄漏内部前缀。
 fn resolve_cs_name<'a>(
     csid: u32,
     intern: &'a InternTable,
     font_cs_names: &'a [Option<String>],
 ) -> &'a str {
     let raw = intern.name(csid);
-    if let Some(f) = crate::token::parse_frozen_font_slot(raw) {
-        if f == 0 {
-            "nullfont"
-        } else {
-            font_cs_names
-                .get(f as usize)
-                .and_then(|s| s.as_deref())
-                .unwrap_or("FONT")
+    if intern.is_internal(csid) {
+        if let Some(f) = crate::token::parse_frozen_font_slot(raw) {
+            return if f == 0 {
+                "nullfont"
+            } else {
+                font_cs_names
+                    .get(f as usize)
+                    .and_then(|s| s.as_deref())
+                    .unwrap_or("FONT")
+            };
         }
-    } else {
-        raw
+        if raw == crate::token::INACCESSIBLE_SLOT {
+            return "inaccessible";
+        }
     }
+    raw
 }
 
 /// `\pdfstrcmp`：两 token 串的字符串比较（detokenize 同规则转字节）→ -1/0/1。

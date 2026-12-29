@@ -475,25 +475,7 @@ impl Expander {
         let idx = self.scan_stream_index("\\read", 15)?;
         self.scan_keyword(|w| w == "to")?;
         self.skip_spaces()?;
-        let t = self
-            .fetch()?
-            .ok_or_else(|| Error::invalid_input("\\read 后缺少控制序列"))?
-            .0;
-        let csid = match t.csid() {
-            Some(id) if !self.is_frozen_cs(id) => id,
-            Some(_) => {
-                let _ = self.sink.write16(
-                    "! Missing control sequence inserted.\n\
-                     Please don't say `\\def cs{...}', say `\\def\\cs{...}'.\n\
-                     I've inserted an inaccessible control sequence so that your\n\
-                     definition will be completed without mixing me up too badly.\n"
-                        .to_string(),
-                );
-                self.unread(t);
-                self.intern.intern("\u{0}inaccessible")
-            }
-            None => return Err(Error::invalid_input("\\read to 后必须是控制序列")),
-        };
+        let csid = self.scan_assign_target("\\read 后缺少控制序列")?.0;
         // 取下一行（到 \n 或文件末尾）
         let line = {
             let Some(stream) = self.read_streams.get_mut(idx).and_then(|s| s.as_mut()) else {

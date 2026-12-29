@@ -1369,12 +1369,13 @@ impl Expander {
     }
 
     /// 返回 `font` 对应的冻结字体选择器 csid（tex.web `font_id_base + font`）：
-    /// 永驻全局 `EqSlot::Font(font)`（不入 `save_stack`），不可被普通赋值覆写；
-    /// 惰性确保槽位有效，兼顾 `.fmt` v27 加载的旧字体（无需改快照格式）。
+    /// 通过 `intern_internal` 分配独立内部槽（不进入用户查找表，普通 `\csname`
+    /// 永远无法命中或别名化），永驻全局 `EqSlot::Font(font)`（不入 `save_stack`），
+    /// 不可被普通赋值覆写；惰性确保槽位有效，兼顾 `.fmt` v27 加载的旧字体（无需改快照格式）。
     pub(super) fn frozen_font_cs(&mut self, font: u32) -> u32 {
         let fid = self
             .intern
-            .intern(&format!("{}{font}", crate::token::FROZEN_FONT_PREFIX));
+            .intern_internal(&format!("{}{font}", crate::token::FROZEN_FONT_PREFIX));
         if !matches!(self.eqtb.slot(fid), EqSlot::Font(f) if *f == font) {
             self.eqtb.set_font(fid, font);
             self.eqtb.set_level(fid, 0);
@@ -1382,13 +1383,20 @@ impl Expander {
         fid
     }
 
-    /// 是否冻结控制序列（tex.web `cur_cs > frozen_control_sequence`）：不可作为
-    /// `\def`/`\let`/`\font` 等普通赋值目标。
-    pub(super) fn is_frozen_cs(&self, csid: u32) -> bool {
-        crate::token::parse_frozen_font_slot(self.intern.name(csid)).is_some()
+    /// 返回内部 `\inaccessible` 槽（tex.web `frozen_protection`，用于 `get_r_token` 错误恢复）。
+    pub(super) fn inaccessible_cs(&mut self) -> u32 {
+        self.intern.intern_internal(crate::token::INACCESSIBLE_SLOT)
     }
 
-    /// 控制序列面向 TeX 显示/字符串化的名字（冻结字体选择器回查 `font_cs_names`）。
+    /// 是否冻结控制序列（tex.web `cur_cs > frozen_control_sequence`）：不可作为
+    /// `\def`/`\let`/`\font` 等普通赋值目标。基于 `InternTable::is_internal` 槽身份判定，
+    /// 普通用户通过 `\csname ^^@F123\endcsname` 构造的同名 cs 不会被误判。
+    pub(super) fn is_frozen_cs(&self, csid: u32) -> bool {
+        self.intern.is_internal(csid)
+            && crate::token::parse_frozen_font_slot(self.intern.name(csid)).is_some()
+    }
+
+    /// 控制序列面向 TeX 显示/字符串化的名字（内部槽按身份解析，普通 cs 原样返回）。
     pub(super) fn resolve_cs_name(&self, csid: u32) -> &str {
         resolve_cs_name(csid, &self.intern, &self.font_cs_names)
     }

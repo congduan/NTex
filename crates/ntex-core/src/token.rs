@@ -24,11 +24,16 @@ pub const MAX_CHARCODE: u32 = (1 << 21) - 1;
 /// active 槽与同名普通 cs 槽隔离）。取回原字符一律经 [`Token::active_charcode`]。
 pub const ACTIVE_SLOT_PREFIX: &str = "\u{0}A";
 
-/// 冻结字体选择器槽名前缀（tex.web `font_id_base + f` 的内部槽隔离表示）：
+/// 冻结字体选择器槽名前缀（tex.web `font_id_base + f` 的内部槽键）：
+/// 通过 `InternTable::intern_internal` 分配，与用户名字空间彻底隔离；
 /// 永远指向对应 `FontId`，不可被 `\def`/`\let`/`\font` 等普通赋值覆写；
-/// 显示与字符串化时回查 `font_cs_names[f]`（`f == 0` 为 `"nullfont"`），
+/// 显示与字符串化时按槽身份回查 `font_cs_names[f]`（`f == 0` 为 `"nullfont"`），
 /// 绝不把内部前缀 `\u{0}F<id>` 泄入输出。
 pub const FROZEN_FONT_PREFIX: &str = "\u{0}F";
+
+/// 不可访问占位控制序列的内部槽键（tex.web L22808 `text(frozen_protection):="inaccessible"`）：
+/// 通过 `InternTable::intern_internal` 分配，与用户 `\csname` 隔离；显示层解析为 `"inaccessible"`。
+pub const INACCESSIBLE_SLOT: &str = "\u{0}inaccessible";
 
 /// 若内部槽名属于冻结字体选择器（`\u{0}F<font_id>`），解析出其 `FontId`。
 pub fn parse_frozen_font_slot(name: &str) -> Option<u32> {

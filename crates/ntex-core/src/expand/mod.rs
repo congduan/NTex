@@ -1513,12 +1513,30 @@ impl Expander {
     ///
     /// 宏定义在字节码轨道下重建预编译字节码（`code` 不随快照序列化）。
     pub fn import_state(&mut self, state: FmtState) {
-        // 重建 intern（按名字顺序驻留 → csid 与导出时一致）
+        // 重建 intern（按名字顺序逐槽推入 → csid 与导出时逐位一致，绝不因去重偏移）。
+        // `.fmt` v27 线格式不含 `internal: Vec<bool>` 列：
+        // - 现存发行 v27 fmt（latex.fmt / latex-xetex.fmt）均不含 `\u{0}F<id>` 或 `\u{0}inaccessible`；
+        // - 新 dump 的 v27 fmt 中，仅当槽名命中 `\u{0}F<f>` 且对应 `eqtb[i]` 确为 `EqSlot::Font(f)`
+        //   （尚未登记同键内部槽）时恢复为内部冻结槽；若用户用 `\catcode0=12 \csname ^^@F123\endcsname`
+        //   定义了普通宏，其 eqtb 槽不是 `EqSlot::Font(123)`，仍按普通用户 cs 恢复。
+        //   （已知 v27 线格式边界：仅当用户在 dump 前将普通 `\csname ^^@F<f>\endcsname` 用 `\font`
+        //   绑定成恰好同编号 FontId f 且先于 `frozen_font_cs(f)` 出现时，重载无法在不升 FORMAT_VERSION
+        //   的前提下区分二者。）
         let mut intern = InternTable::new();
-        for name in &state.intern_names {
-            intern.intern(name);
+        for (i, name) in state.intern_names.iter().enumerate() {
+            let is_internal = if let Some(f) = crate::token::parse_frozen_font_slot(name) {
+                !intern.has_internal(name)
+                    && matches!(state.eqtb.get(i), Some(EqSlot::Font(slot_f)) if *slot_f == f)
+            } else if name == crate::token::INACCESSIBLE_SLOT {
+                !intern.has_internal(name)
+            } else {
+                false
+            };
+            intern.push_imported(name, is_internal);
         }
+        debug_assert_eq!(intern.len(), state.intern_names.len());
         self.intern = intern;
+        self.csname_cache = None;
         self.catcodes = state.catcodes;
         self.catcode_tables = state.catcode_tables;
         self.sfcodes = state.sfcodes;
@@ -2032,7 +2050,7 @@ impl Expander {
     /// 控制序列 `\名`；字符按 catcode 分类显示 "the letter A" / "blank space  " 等）。
     fn trace_token_desc(&self, tok: Token) -> String {
         if let Some(csid) = tok.csid() {
-            return format!("\\{}", self.intern.name(csid));
+            return format!("\\{}", self.resolve_cs_name(csid));
         }
         let c = tok
             .charcode()

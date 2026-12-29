@@ -28,7 +28,7 @@ impl Expander {
             Some((tok, noexpand)) => {
                 // 诊断：记录最近处理的 token（watchdog/单步超时 dump 用；cs 显示真实名字）
                 self.last_tok = Some(match tok.csid() {
-                    Some(csid) => format!("\\{}", self.intern.name(csid)),
+                    Some(csid) => format!("\\{}", self.resolve_cs_name(csid)),
                     None => format!("{tok:?}"),
                 });
                 // 第十八刀（四）：控制序列真正进入 dispatcher 的现场。`fetch` 内的
@@ -415,7 +415,9 @@ impl Expander {
                     // M1-13 错误恢复（ETRIP）：未定义 cs 报 "! Undefined control
                     // sequence." 到转录并**当 \relax 继续**（TeX 错误恢复；上下文行
                     // "l.N …" 留 M1-13 后续细化）。
-                    EqSlot::Undefined => SlotAction::Undefined(self.intern.name(csid).to_owned()),
+                    EqSlot::Undefined => {
+                        SlotAction::Undefined(self.resolve_cs_name(csid).to_owned())
+                    }
                     EqSlot::Alias(target) => SlotAction::Alias(*target),
                     EqSlot::Char {
                         catcode, charcode, ..

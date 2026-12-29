@@ -1044,7 +1044,7 @@ impl Expander {
                     EqSlot::Undefined => {
                         let _ = self.sink.write16(format!(
                             "! Undefined control sequence.\n\\{}\n",
-                            self.intern.name(csid)
+                            self.resolve_cs_name(csid)
                         ));
                         // tex.web get_x_token 错误恢复：当 \relax → 非字符
                         return Ok((None, None));
@@ -1224,7 +1224,7 @@ impl Expander {
                     EqSlot::Undefined => {
                         let _ = self.sink.write16(format!(
                             "! Undefined control sequence.\n\\{}\n",
-                            self.intern.name(csid)
+                            self.resolve_cs_name(csid)
                         ));
                         true
                     }
@@ -1277,7 +1277,7 @@ impl Expander {
                     // 关系按 = 恢复（tex.web back_error）
                     let name = tok
                         .csid()
-                        .map(|id| self.intern.name(id).to_string())
+                        .map(|id| self.resolve_cs_name(id).to_string())
                         .unwrap_or_else(|| format!("{:?}", tok));
                     let _ = self.sink.write16(format!(
                         "! Missing = inserted for \\{cond}.\n\

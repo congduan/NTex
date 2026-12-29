@@ -73,7 +73,7 @@ impl Expander {
                 // TRIP L347 `\textfont16=\relax`）
                 let _ = self.sink.write16(format!(
                     "! \\textfont 的 \\{} 不是字体选择器。\n",
-                    self.intern.name(csid)
+                    self.resolve_cs_name(csid)
                 ));
                 0
             }
@@ -289,26 +289,9 @@ impl Expander {
     /// 语法扫描在 VM 侧（cs、可选 `=`、字体名、可选 at/scaled），实际加载交给
     /// [`FontLoader`]（ntex-layout 的 TFM 加载器维护字体表并返回 FontId）。
     fn exec_font(&mut self) -> Result<()> {
-        let name = self
-            .fetch()?
-            .ok_or_else(|| Error::invalid_input("\\font 后缺少控制序列"))?
-            .0;
-        let csid = match name.csid() {
-            Some(id) if !self.is_frozen_cs(id) => id,
-            Some(_) => {
-                // tex.web `get_r_token`（L22793）：冻结字体选择器不可被 `\font` 重绑
-                let _ = self.sink.write16(
-                    "! Missing control sequence inserted.\n\
-                     Please don't say `\\def cs{...}', say `\\def\\cs{...}'.\n\
-                     I've inserted an inaccessible control sequence so that your\n\
-                     definition will be completed without mixing me up too badly.\n"
-                        .to_string(),
-                );
-                self.unread(name);
-                self.intern.intern("\u{0}inaccessible")
-            }
-            None => return Err(Error::invalid_input("\\font 后必须是控制序列")),
-        };
+        // tex.web `new_font`（L23358）走 `get_r_token`：普通 cs 直取、非 cs 回推并插
+        // `\inaccessible`、冻结 cs 消费丢弃并插 `\inaccessible`。
+        let csid = self.scan_assign_target("\\font 后缺少控制序列")?.0;
         // 可选赋值符 '='
         self.skip_spaces()?;
         let probe = self
@@ -401,8 +384,9 @@ impl Expander {
                 self.trace_assign(csid, global, &prev, &EqSlot::Font(font));
             }
             self.eqtb.set_font(csid, font);
-            // ETRIP showbox：登记 FontId → cs 名（tex.web 字体标识显示用 cs 名）
-            let cs_name = self.intern.name(csid).to_string();
+            // ETRIP showbox：登记 FontId → cs 名（tex.web 字体标识显示用 cs 名；
+            // 经 resolve_cs_name 避免 `\inaccessible` 内部前缀泄入 font_cs_names）
+            let cs_name = self.resolve_cs_name(csid).to_string();
             if self.font_cs_names.len() <= font as usize {
                 self.font_cs_names.resize(font as usize + 1, None);
             }

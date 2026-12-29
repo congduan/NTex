@@ -3209,7 +3209,8 @@ I changed this one to zero.
         ));
         assert_eq!(out, r"macro:->\g |cmr12|cmr12|g");
 
-        // 3) 冻结选择器不可被 \def / \let / \font 覆写（报 Missing control sequence inserted）
+        // 3) 冻结选择器不可被 \def / \let / \font 覆写（报 Missing control sequence inserted），
+        // 且按 tex.web L22802（if cur_cs=0 then back_input）消费丢弃被拒的冻结 cs、不残留后续参数
         let (out, tr) = run(concat!(
             r"\font\f=cmr10 \f \edef\s{\the\font}",
             r"\expandafter\def\s{HACK}",
@@ -3218,12 +3219,17 @@ I changed this one to zero.
             r"|\expandafter\fontname\s|",
             r"\s\fontname\font",
         ));
-        assert!(out.ends_with("|cmr10|cmr10"), "unexpected out: {out}");
+        assert_eq!(out, "|cmr10|cmr10", "unexpected out: {out}");
         assert_eq!(
             tr.matches("! Missing control sequence inserted.").count(),
             3,
             "expected 3 Missing control sequence errors, got: {tr}"
         );
+        assert!(
+            !tr.contains("not loadable") && !tr.contains("<to be read again>"),
+            "frozen cs recovery must consume token cleanly without empty font name or read-again: {tr}"
+        );
+        assert!(!out.contains('\0') && !tr.contains('\0'), "NUL leaked!");
 
         // 4) \nullfont 被普通 \def 覆写后，\the\font 仍返回固定 nullfont 选择器，且可切换回 nullfont
         let (out, _) = run(concat!(
@@ -3233,6 +3239,346 @@ I changed this one to zero.
             r"\font\f=cmr10 \f\nf\expandafter\ifx\the\font\f F\else T\fi",
         ));
         assert_eq!(out, r"macro:->\nullfont |\nullfont|select font nullfont|T");
+    }
+
+    /// r5 阻塞项 1 回归锁（tex.web L22789-22805 `get_r_token`）：
+    /// - 冻结 cs（`cur_cs > frozen_control_sequence`）报错后**消费丢弃**（不回推、无 `<to be read again>`），
+    ///   以 `\inaccessible` 完整消费后续参数/赋值源/字体名/数字/宏体，不泄漏残流（对照 xelatex GT `probe_rec.tex`）；
+    /// - 负向边界：非 cs（`cur_cs == 0`）仍须**回推**（`<to be read again>` 可见，被拒 token 留在输入流）。
+    #[test]
+    fn frozen_cs_error_recovery_and_non_cs_boundary_r5() {
+        #[derive(Debug, Default)]
+        struct MultiFontLoader {
+            fonts: Vec<String>,
+        }
+        impl FontLoader for MultiFontLoader {
+            fn load(&mut self, name: &str, _at: Option<i64>, _scaled: Option<i64>) -> Result<u32> {
+                if name.contains('=') {
+                    return Err(Error::invalid_input("font not found"));
+                }
+                if let Some(pos) = self.fonts.iter().position(|n| n == name) {
+                    return Ok((pos + 1) as u32);
+                }
+                self.fonts.push(name.to_owned());
+                Ok(self.fonts.len() as u32)
+            }
+        }
+
+        let run = |src: &str| -> (String, String, Expander) {
+            let mut e = Expander::new();
+            e.set_font_loader(Box::new(MultiFontLoader::default()));
+            e.run_source(src).unwrap();
+            let out: String = e
+                .output()
+                .iter()
+                .filter_map(|t| t.charcode().and_then(char::from_u32))
+                .collect();
+            let tr = e.transcript().to_string();
+            (out, tr, e)
+        };
+
+        // --- 正向（冻结 cs 消费丢弃，完整消费参数，零残流泄漏） ---
+
+        // 1) \expandafter\font\s=cmr7：`=cmr7` 被当作字体名吃掉，\f/\the\font 均仍为 cmr10
+        let (out, tr, e) = run(concat!(
+            r"\font\f=cmr10 \f \edef\s{\the\font}",
+            r"\expandafter\font\s=cmr7 ",
+            r"AFTER1|\fontname\font|\meaning\f|\expandafter\fontname\s",
+        ));
+        assert_eq!(out, "AFTER1|cmr10|select font cmr10|cmr10");
+        assert_eq!(tr.matches("! Missing control sequence inserted.").count(), 1, "tr={tr}");
+        assert!(tr.contains("<inserted text> \n                \\inaccessible \n"), "tr={tr}");
+        assert!(!tr.contains("<to be read again>"), "frozen cs must not back_input: {tr}");
+        assert!(!tr.contains("not loadable"), "cmr7 must load cleanly: {tr}");
+        assert!(!out.contains('\0') && !tr.contains('\0'), "NUL leaked");
+        // cmr7 赋给 \inaccessible 后，font_cs_names 中不得含 \0
+        assert!(
+            e.font_cs_names_ref()
+                .iter()
+                .flatten()
+                .all(|n| !n.contains('\0')),
+            "font_cs_names leaked NUL: {:?}",
+            e.font_cs_names_ref()
+        );
+        assert_eq!(
+            e.font_cs_names_ref().get(2).and_then(|s| s.as_deref()),
+            Some("inaccessible")
+        );
+
+        // 2) \expandafter\let\s=\relax：`=\relax` 被完整消费，\f 与 \s 未被改为 \relax
+        let (out, tr, _) = run(concat!(
+            r"\font\f=cmr10 \f \edef\s{\the\font}",
+            r"\expandafter\let\s=\relax ",
+            r"AFTER2|\meaning\f|\expandafter\meaning\s",
+        ));
+        assert_eq!(out, "AFTER2|select font cmr10|select font cmr10");
+        assert_eq!(tr.matches("! Missing control sequence inserted.").count(), 1, "tr={tr}");
+        assert!(!tr.contains("<to be read again>"), "tr={tr}");
+        assert!(!tr.contains('!') || tr.matches("! ").count() == 1, "unexpected extra error: {tr}");
+
+        // 3) \expandafter\def\s{X}：`{X}` 被当宏体吃掉，X 不排进版面
+        let (out, tr, _) = run(concat!(
+            r"\font\f=cmr10 \f \edef\s{\the\font}",
+            r"\expandafter\def\s{X}",
+            r"AFTER3|\expandafter\fontname\s|\meaning\f",
+        ));
+        assert_eq!(out, "AFTER3|cmr10|select font cmr10");
+        assert_eq!(tr.matches("! Missing control sequence inserted.").count(), 1, "tr={tr}");
+        assert!(!tr.contains("<to be read again>"), "tr={tr}");
+        assert_eq!(tr.matches("! ").count(), 1, "unexpected extra error: {tr}");
+
+        // 4) \expandafter\chardef\s 65：`65` 被当字符码吃掉
+        let (out, tr, _) = run(concat!(
+            r"\font\f=cmr10 \f \edef\s{\the\font}",
+            r"\expandafter\chardef\s 65 ",
+            r"AFTER4|\expandafter\fontname\s",
+        ));
+        assert_eq!(out, "AFTER4|cmr10");
+        assert_eq!(tr.matches("! Missing control sequence inserted.").count(), 1, "tr={tr}");
+        assert!(!tr.contains("<to be read again>"), "tr={tr}");
+        assert_eq!(tr.matches("! ").count(), 1, "unexpected extra error: {tr}");
+
+        // 5) \expandafter\futurelet\s XY 与 \countdef\s 10
+        let (out, tr, _) = run(concat!(
+            r"\font\f=cmr10 \f \edef\s{\the\font}",
+            r"\expandafter\futurelet\s XY",
+            r"\expandafter\countdef\s 10 ",
+            r"|AFTER5|\expandafter\fontname\s",
+        ));
+        assert_eq!(out, "XY|AFTER5|cmr10");
+        assert_eq!(tr.matches("! Missing control sequence inserted.").count(), 2, "tr={tr}");
+        assert!(!tr.contains("<to be read again>"), "tr={tr}");
+        assert_eq!(tr.matches("! ").count(), 2, "unexpected extra error: {tr}");
+
+        // 6) \read / \readline 对冻结 cs 同样消费丢弃（借助 MemVfs；通过宏把展开后的冻结选择器直接送到 to 后）
+        {
+            let mut vfs = ntex_io::MemVfs::new();
+            vfs.insert("r5in.txt", b"line1\nline2\n".to_vec());
+            let mut e = Expander::new();
+            e.set_vfs(Box::new(vfs));
+            e.set_font_loader(Box::new(MultiFontLoader::default()));
+            e.run_source(concat!(
+                r"\font\f=cmr10 \f \edef\s{\the\font}",
+                r"\def\doread#1{\read 0 to #1}",
+                r"\def\doreadline#1{\readline 0 to #1}",
+                r"\openin0=r5in.txt\relax",
+                r"\expandafter\doread\s",
+                r"\expandafter\doreadline\s",
+                r"\closein0 ",
+                r"AFTER6|\expandafter\fontname\s",
+            ))
+            .unwrap();
+            let out: String = e
+                .output()
+                .iter()
+                .filter_map(|t| t.charcode().and_then(char::from_u32))
+                .collect();
+            let tr = e.transcript().to_string();
+            assert_eq!(out, "AFTER6|cmr10");
+            assert_eq!(tr.matches("! Missing control sequence inserted.").count(), 2, "tr={tr}");
+            assert!(!tr.contains("<to be read again>"), "tr={tr}");
+        }
+
+        // --- 负向边界（非 cs 仍须回推 + <to be read again> 可见） ---
+
+        // 7) \def 123{X}END 与 \def{X}END：被拒非 cs 回推，完成 \inaccessible 定义
+        let (out, tr, _) = run(r"\def 123{X}END");
+        assert_eq!(out, "END");
+        assert_eq!(tr.matches("! Missing control sequence inserted.").count(), 1, "tr={tr}");
+        assert!(tr.contains("<to be read again> \n                   1\n"), "tr={tr}");
+
+        let (out, tr, _) = run(r"\def{X}END");
+        assert_eq!(out, "END");
+        assert_eq!(tr.matches("! Missing control sequence inserted.").count(), 1, "tr={tr}");
+        assert!(tr.contains("<to be read again> \n                   {\n"), "tr={tr}");
+
+        // 8) \let a=xZ：a 回推成为右值，=xZ 留在流里被后续排版
+        let (out, tr, _) = run(r"\let a=xZ");
+        assert_eq!(out, "=xZ");
+        assert_eq!(tr.matches("! Missing control sequence inserted.").count(), 1, "tr={tr}");
+        assert!(tr.contains("<to be read again> \n                   a\n"), "tr={tr}");
+
+        // 9) \chardef 1=65Z：1 回推成为 charcode，=65Z 留在流里被后续排版（GT probe_noncs）
+        let (out, tr, _) = run(r"\chardef 1=65Z");
+        assert_eq!(out, "=65Z");
+        assert_eq!(tr.matches("! Missing control sequence inserted.").count(), 1, "tr={tr}");
+        assert!(tr.contains("<to be read again> \n                   1\n"), "tr={tr}");
+
+        // 10) \font 1=cmr7 Z：1 回推并入字体名 1=cmr7（非 cmr7；GT probe_noncs）
+        let (out, tr, _) = run(r"\font 1=cmr7 Z");
+        assert_eq!(out, "Z");
+        assert_eq!(tr.matches("! Missing control sequence inserted.").count(), 1, "tr={tr}");
+        assert!(tr.contains("<to be read again> \n                   1\n"), "tr={tr}");
+        assert!(tr.contains("Font 1=cmr7 not loadable"), "tr={tr}");
+    }
+
+    /// r5 阻塞项 2 回归锁：内部槽身份隔离（`InternTable::intern_internal`）。
+    /// 普通用户经 `\catcode0=12 \csname ^^@F<id>\endcsname` 构造的同名 cs 绝不被误判为冻结槽、
+    /// 不与已创建的内部字体选择器别名化、不经 `resolve_cs_name` 改写为字体名或 `FONT`；
+    /// 并且 `.fmt` v27 `export_state`/`import_state` 往返后二者身份均完整保持。
+    #[test]
+    fn frozen_font_internal_slot_isolation_and_fmt_compat_r5() {
+        #[derive(Debug, Default)]
+        struct MultiFontLoader {
+            fonts: Vec<String>,
+        }
+        impl FontLoader for MultiFontLoader {
+            fn load(&mut self, name: &str, _at: Option<i64>, _scaled: Option<i64>) -> Result<u32> {
+                if let Some(pos) = self.fonts.iter().position(|n| n == name) {
+                    return Ok((pos + 1) as u32);
+                }
+                self.fonts.push(name.to_owned());
+                Ok(self.fonts.len() as u32)
+            }
+        }
+
+        // 1) 构造与不存在的 FontId 123 以及已存在的 FontId 1 / FontId 0 同前缀的用户 cs
+        let mut e = Expander::new();
+        e.set_font_loader(Box::new(MultiFontLoader::default()));
+        e.run_source(concat!(
+            r"\font\f=cmr10 \f \edef\s{\the\font}",
+            r"\catcode0=12 ",
+            r"\expandafter\def\csname ^^@F123\endcsname{OK}",
+            r"\expandafter\def\csname ^^@F1\endcsname{USER1}",
+            r"\expandafter\def\csname ^^@F0\endcsname{USER0}",
+            r"M123:\expandafter\meaning\csname ^^@F123\endcsname|",
+            r"U123:\csname ^^@F123\endcsname|",
+            r"M1:\expandafter\meaning\csname ^^@F1\endcsname|",
+            r"U1:\csname ^^@F1\endcsname|",
+            r"M0:\expandafter\meaning\csname ^^@F0\endcsname|",
+            r"U0:\csname ^^@F0\endcsname|",
+            r"MS:\meaning\s|",
+            r"FS:\expandafter\fontname\s|",
+            r"THE:\edef\sb{\the\font}\ifx\s\sb SAME\else DIFF\fi",
+        ))
+        .unwrap();
+        let out: String = e
+            .output()
+            .iter()
+            .filter_map(|t| t.charcode().and_then(char::from_u32))
+            .collect();
+        let tr = e.transcript().to_string();
+        assert_eq!(
+            out,
+            r"M123:macro:->OK|U123:OK|M1:macro:->USER1|U1:USER1|M0:macro:->USER0|U0:USER0|MS:macro:->\f |FS:cmr10|THE:SAME"
+        );
+        assert!(tr.is_empty(), "expected zero errors for user ^^@F cs, got: {tr}");
+
+        // 2) 未加载任何字体时（cur_font=0 nullfont），\the\font 与用户 ^^@F0 互不干扰
+        let mut e0 = Expander::new();
+        e0.run_source(concat!(
+            r"\catcode0=12 ",
+            r"\expandafter\def\csname ^^@F0\endcsname{Z0}",
+            r"\edef\nf{\the\font}",
+            r"\meaning\nf|\csname ^^@F0\endcsname",
+        ))
+        .unwrap();
+        let out0: String = e0
+            .output()
+            .iter()
+            .filter_map(|t| t.charcode().and_then(char::from_u32))
+            .collect();
+        assert_eq!(out0, r"macro:->\nullfont |Z0");
+        assert!(e0.transcript().is_empty(), "tr={}", e0.transcript());
+
+        // 3) v27 export_state -> import_state 往返：冻结槽仍冻结、用户同名槽仍为普通宏
+        let state = e.export_state();
+        let mut e2 = Expander::new();
+        e2.set_font_loader(Box::new(MultiFontLoader::default()));
+        e2.import_state(state);
+        e2.run_source(concat!(
+            r"\catcode0=12 ",
+            r"\expandafter\def\s{FAIL}",
+            r"AFTER|\meaning\s|\expandafter\fontname\s|",
+            r"\csname ^^@F123\endcsname|\csname ^^@F1\endcsname|",
+            r"\expandafter\def\csname ^^@F1\endcsname{REDEF}\csname ^^@F1\endcsname",
+        ))
+        .unwrap();
+        let out2: String = e2
+            .output()
+            .iter()
+            .filter_map(|t| t.charcode().and_then(char::from_u32))
+            .collect();
+        let tr2 = e2.transcript().to_string();
+        assert_eq!(out2, r"AFTER|macro:->\f |cmr10|OK|USER1|REDEF");
+        assert_eq!(
+            tr2.matches("! Missing control sequence inserted.").count(),
+            1,
+            "frozen selector must remain frozen after fmt import, tr={tr2}"
+        );
+    }
+
+    /// r5 阻塞项 3 回归锁：所有用户可见诊断/错误上下文/errhelp/tracingcommands 均经
+    /// `resolve_cs_name`，绝不把内部槽名 `\0F<id>` 泄入转录或输出。
+    #[test]
+    fn frozen_font_diagnostics_no_nul_leak_r5() {
+        #[derive(Debug, Default)]
+        struct SimpleFontLoader;
+        impl FontLoader for SimpleFontLoader {
+            fn load(&mut self, _name: &str, _at: Option<i64>, _scaled: Option<i64>) -> Result<u32> {
+                Ok(1)
+            }
+        }
+
+        // 1) \expandafter\csname\the\font\endcsname -> Missing endcsname inserted 显示 \f
+        let mut e = Expander::new();
+        e.set_font_loader(Box::new(SimpleFontLoader));
+        e.run_source(concat!(
+            r"\font\f=cmr10 \f ",
+            r"\expandafter\csname\the\font\endcsname",
+        ))
+        .unwrap();
+        let tr = e.transcript().to_string();
+        assert!(
+            tr.contains("! Missing endcsname inserted.\n<to be read again>\n \\f\n"),
+            "expected \\f in Missing endcsname context, got: {tr:?}"
+        );
+        assert!(!tr.contains('\0') && !tr.contains("\0F"), "NUL leaked: {tr:?}");
+
+        // 2) \errhelp 含冻结字体选择器（errorstopmode 打出 `? \f `）
+        let mut e = Expander::new();
+        e.set_font_loader(Box::new(SimpleFontLoader));
+        e.set_misc_int(crate::param::MISC_INTERACTION_MODE, 3);
+        e.run_source(concat!(
+            r"\font\f=cmr10 \f ",
+            r"\errhelp=\expandafter{\the\font}",
+            r"\errmessage{BOOM}",
+        ))
+        .unwrap();
+        let tr = e.transcript().to_string();
+        assert!(tr.contains("! BOOM."), "missing BOOM error: {tr:?}");
+        assert!(tr.contains("? \\f \n\n"), "expected \\f in errhelp, got: {tr:?}");
+        assert!(!tr.contains('\0') && !tr.contains("\0F"), "NUL leaked: {tr:?}");
+
+        // 3) 通用错误上下文 trace_tok_simple（\count0=\the\font -> Missing number <to be read again> \f）
+        let mut e = Expander::new();
+        e.set_font_loader(Box::new(SimpleFontLoader));
+        e.run_source(concat!(
+            r"\font\f=cmr10 \f ",
+            r"\count0=\the\font ",
+        ))
+        .unwrap();
+        let tr = e.transcript().to_string();
+        assert!(tr.contains("! Missing number, treated as zero."), "tr={tr:?}");
+        assert!(
+            tr.contains("<to be read again> \n                   \\f\n"),
+            "expected \\f in trace_tok_simple read-again, got: {tr:?}"
+        );
+        assert!(!tr.contains('\0') && !tr.contains("\0F"), "NUL leaked: {tr:?}");
+
+        // 4) 条件关系符报错（cond.rs）+ \tracingcommands（mod.rs）均显示 \f、无 NUL
+        let mut e = Expander::new();
+        e.set_font_loader(Box::new(SimpleFontLoader));
+        e.run_source(concat!(
+            r"\font\f=cmr10 \f ",
+            r"\ifnum 1 \the\font 2 \fi",
+            r"\tracingcommands=1 \the\font \tracingcommands=0",
+        ))
+        .unwrap();
+        let tr = e.transcript().to_string();
+        assert!(tr.contains("! Missing = inserted for \\ifnum."), "tr={tr:?}");
+        assert!(tr.contains("{\\f}") || tr.contains(": \\f}"), "expected \\f in tracingcommands: {tr:?}");
+        assert!(!tr.contains('\0') && !tr.contains("\0F"), "NUL leaked: {tr:?}");
     }
 
     // ── 按域拆分的测试子模块（R2 纯移动，helper 留主文件走 super::* 链） ──

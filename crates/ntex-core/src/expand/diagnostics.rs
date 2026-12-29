@@ -219,7 +219,7 @@ impl Expander {
                         s.push(ch);
                     } else if let Some(csid) = t.csid() {
                         s.push_str(&self.escape_char_str());
-                        let name = self.intern.name(csid);
+                        let name = self.resolve_cs_name(csid);
                         s.push_str(name);
                         if name.bytes().next().is_some_and(|c| c.is_ascii_alphabetic()) {
                             s.push(' ');
@@ -254,8 +254,10 @@ impl Expander {
 
     /// 错误上下文 token 的简单显示（TeX show_token_list：字符直接显示、cs 显示 `\名`）。
     fn trace_tok_simple(&self, tok: Token) -> String {
-        if let Some(csid) = tok.csid() {
-            format!("\\{}", self.intern.name(csid))
+        if let Some(ch) = tok.active_charcode(&self.intern) {
+            ch.to_string()
+        } else if let Some(csid) = tok.csid() {
+            format!("\\{}", self.resolve_cs_name(csid))
         } else if let Some(ch) = tok.charcode() {
             char::from_u32(ch).unwrap_or('?').to_string()
         } else {
@@ -303,6 +305,22 @@ impl Expander {
              up above has ended a previous alignment prematurely,\n\
              you're probably due for more error messages, and you\n\
              might try typing `S' now just to see what is salvageable.\n",
+        );
+    }
+
+    /// `get_r_token`（tex.web L22793-22804）统一报错：`! Missing control sequence inserted.`
+    /// 与 `<inserted text> \inaccessible`；仅当被拒 token 为非 cs（`read_again = true`，已回推）时
+    /// 附带 `<to be read again>` 段，冻结 cs（`read_again = false`，已消费丢弃）不显示 read-again。
+    pub(super) fn report_missing_control_sequence(&mut self, read_again: bool) {
+        self.write_error_impl_ins(
+            "Missing control sequence inserted.",
+            read_again,
+            Some("                \\inaccessible \n"),
+            Some(
+                "Please don't say `\\def cs{...}', say `\\def\\cs{...}'.\n\
+                 I've inserted an inaccessible control sequence so that your\n\
+                 definition will be completed without mixing me up too badly.\n",
+            ),
         );
     }
 

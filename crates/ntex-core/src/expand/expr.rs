@@ -969,7 +969,7 @@ impl Expander {
                 if matches!(self.eqtb.slot(csid), EqSlot::Undefined) {
                     let _ = self.sink.write16(format!(
                         "! Undefined control sequence.\n\\{}\n",
-                        self.intern.name(csid)
+                        self.resolve_cs_name(csid)
                     ));
                     continue;
                 }
@@ -1690,7 +1690,7 @@ impl Expander {
                 }
                 if matches!(self.eqtb.slot(csid), EqSlot::Undefined) {
                     {
-                        let csname = self.intern.name(csid);
+                        let csname = self.resolve_cs_name(csid);
                         let _ = self
                             .sink
                             .write16(format!("! Undefined control sequence.\n\\{csname}\n"));
@@ -1733,7 +1733,7 @@ impl Expander {
                     // TeX `scan_csname`（tex.web L19368-19379）：不可展开控制序列 →
                     // 报 "Missing endcsname inserted"，放回该 cs，插入 `\endcsname`
                     // 结束名字扫描（可恢复，不中断引擎；TRIP L428 `\csname^^Mendcsname=\^^@`）。
-                    let csname = self.intern.name(csid);
+                    let csname = self.resolve_cs_name(csid);
                     let _ = self.sink.write16(format!(
                         "! Missing endcsname inserted.\n<to be read again>\n \\{csname}\n"
                     ));

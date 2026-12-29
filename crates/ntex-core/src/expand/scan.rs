@@ -163,7 +163,7 @@ impl Expander {
                 if matches!(self.eqtb.slot(csid), EqSlot::Undefined) {
                     let _ = self.sink.write16(format!(
                         "! Undefined control sequence.\n\\{}\n",
-                        self.intern.name(csid)
+                        self.resolve_cs_name(csid)
                     ));
                     continue;
                 }
@@ -1241,29 +1241,35 @@ impl Expander {
         Ok(())
     }
 
-    /// 扫描被定义的 csname（`\chardef\cs=...` 等），返回 csid。
-    fn scan_cs_ident(&mut self) -> Result<u32> {
+    /// TeX `get_r_token`（tex.web L22789-22805）：扫描赋值目标控制序列，返回 `(csid, is_active)`。
+    ///
+    /// - 普通 cs / active char → 直接返回 `(csid, tok.is_active())`。
+    /// - 非 cs（`cur_cs == 0`）→ 回推被拒 token（`if cur_cs=0 then back_input`），
+    ///   报 `! Missing control sequence inserted.` + `<inserted text> \inaccessible` +
+    ///   `<to be read again>`，返回内部 `\inaccessible` 槽继续完成赋值。
+    /// - 冻结 cs（`cur_cs > frozen_control_sequence`，如 `\the\font` 冻结字体选择器）→
+    ///   **消费丢弃**被拒 token（不调用 `unread`），报 `! Missing control sequence inserted.` +
+    ///   `<inserted text> \inaccessible`（无 `<to be read again>`），返回内部 `\inaccessible` 槽。
+    fn scan_assign_target(&mut self, eof_msg: &str) -> Result<(u32, bool)> {
         let tok = self
             .fetch()?
-            .ok_or_else(|| Error::invalid_input("缺少控制序列"))?
+            .ok_or_else(|| Error::invalid_input(eof_msg))?
             .0;
         if let Some(csid) = tok.csid() {
             if !self.is_frozen_cs(csid) {
-                return Ok(csid);
+                return Ok((csid, tok.is_active()));
             }
+            self.report_missing_control_sequence(false);
+            return Ok((self.inaccessible_cs(), false));
         }
-        // TeX `get_r_token`（tex.web L22793）：非 cs 或冻结 cs →
-        // "! Missing control sequence inserted." 恢复（插入 \inaccessible 完成定义；
-        // TRIP L298）。**被拒 token 放回输入**（TeX back_input：`<to be read again> {`）。
-        let _ = self.sink.write16(
-            "! Missing control sequence inserted.\n\
-             Please don't say `\\def cs{...}', say `\\def\\cs{...}'.\n\
-             I've inserted an inaccessible control sequence so that your\n\
-             definition will be completed without mixing me up too badly.\n"
-                .to_string(),
-        );
         self.unread(tok);
-        Ok(self.intern.intern("\u{0}inaccessible"))
+        self.report_missing_control_sequence(true);
+        Ok((self.inaccessible_cs(), false))
+    }
+
+    /// 扫描被定义的 csname（`\chardef\cs=...` / `\let` / `\futurelet` 等），返回 csid。
+    fn scan_cs_ident(&mut self) -> Result<u32> {
+        Ok(self.scan_assign_target("缺少控制序列")?.0)
     }
 
     /// 注册 M1 内建原语。
@@ -2019,7 +2025,7 @@ impl Expander {
                 if matches!(self.eqtb.slot(csid), EqSlot::Undefined) {
                     let _ = self.sink.write16(format!(
                         "! Undefined control sequence.\n\\{}\n",
-                        self.intern.name(csid)
+                        self.resolve_cs_name(csid)
                     ));
                     continue;
                 }
