@@ -258,8 +258,7 @@ impl Expander {
                     if !toks.is_empty() {
                         self.xetex_prev_char_class = XETEX_BOUNDARY_CLASS;
                         self.push_frame(InputFrame::InterCharDone { tok });
-                        let items: Vec<(Token, bool)> =
-                            toks.iter().map(|t| (*t, false)).collect();
+                        let items: Vec<(Token, bool)> = toks.iter().map(|t| (*t, false)).collect();
                         self.push_frame(InputFrame::TokenList {
                             items: Arc::from(items),
                             pos: 0,

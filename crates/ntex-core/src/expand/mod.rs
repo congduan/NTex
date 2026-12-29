@@ -1559,10 +1559,12 @@ impl Expander {
         // XeTeX 格式刻意不定义 \Uchar（避免 initex 遍历全量 UnicodeData.txt），
         // expl3 因此把 \c_max_char_int 落到 "FF；在 XeTeX 格式恢复后将其校准为
         // 0x10FFFF，使 \char_generate:nn 经 \Ucharcat 可生成非 ASCII Unicode 字符。
-        let is_xetex = self
-            .intern
-            .lookup("XeTeXversion")
-            .is_some_and(|id| matches!(self.eqtb.slot(id), EqSlot::Primitive(Primitive::XeTeXVersion)));
+        let is_xetex = self.intern.lookup("XeTeXversion").is_some_and(|id| {
+            matches!(
+                self.eqtb.slot(id),
+                EqSlot::Primitive(Primitive::XeTeXVersion)
+            )
+        });
         if is_xetex {
             if let Some(id) = self.intern.lookup("c_max_char_int") {
                 match self.eqtb.slot(id).clone() {
@@ -1573,9 +1575,7 @@ impl Expander {
                             char_given: true,
                         };
                     }
-                    EqSlot::Register(RegKind::Count, idx)
-                        if self.registers.count(idx) == 255 =>
-                    {
+                    EqSlot::Register(RegKind::Count, idx) if self.registers.count(idx) == 255 => {
                         self.registers
                             .set_count(idx, i64::from(crate::font::UNICODE_MAX_CHARCODE));
                     }

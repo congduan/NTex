@@ -920,7 +920,13 @@ mod tests {
         assert_eq!(slot(&loaded, "zz"), slot(&state, "zz"));
         assert_eq!(slot(&loaded, "yy"), slot(&state, "yy"));
         assert!(
-            matches!(slot(&loaded, "yy"), EqSlot::Char { char_given: false, .. }),
+            matches!(
+                slot(&loaded, "yy"),
+                EqSlot::Char {
+                    char_given: false,
+                    ..
+                }
+            ),
             "往返后字符别名不得退化成 chardef"
         );
     }

@@ -290,9 +290,7 @@ pub fn scan_token(
                                     } else {
                                         let c = char::from_u32(d).unwrap_or('\u{FFFD}');
                                         let mut tmp = [0u8; 4];
-                                        name.extend_from_slice(
-                                            c.encode_utf8(&mut tmp).as_bytes(),
-                                        );
+                                        name.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes());
                                     }
                                     i = dpos;
                                     continue;
