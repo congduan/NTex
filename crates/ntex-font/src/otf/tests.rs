@@ -188,3 +188,54 @@ fn find_otf_resolves_extensionless_name() {
     assert!(p.is_file());
     assert!(p.to_string_lossy().to_ascii_lowercase().ends_with(".otf"));
 }
+
+/// 字形句柄随 `FontMetrics` 携带（review P1-4 回归锁）：同名不同字节的两次
+/// `build_metrics` 不得串字体——旧实现用「名字 → 全局注册表」，后者覆盖前者后
+/// 第一个度量的 glyph 查询会返回第二个字体的字形号。
+#[test]
+fn same_name_different_bytes_keep_distinct_glyph_queries() {
+    let Some(a_path) = find_otf("FandolSong-Regular") else {
+        eprintln!("样本缺失，跳过");
+        return;
+    };
+    let Some(b_path) = find_otf("FandolHei-Regular") else {
+        eprintln!("样本缺失，跳过");
+        return;
+    };
+    let a_bytes = std::fs::read(&a_path).unwrap();
+    let b_bytes = std::fs::read(&b_path).unwrap();
+    let a = build_metrics(a_bytes, "same-name").expect("A 度量");
+    let b = build_metrics(b_bytes, "same-name").expect("B 度量");
+
+    let expect_a = OtfFont::load(&a_path).unwrap();
+    let expect_b = OtfFont::load(&b_path).unwrap();
+    // Fandol 各字重共享同一 CID 字形序（常用字 gid 相同），区分度探针取
+    // FandolSong 有而 FandolHei 缺的 U+2105（℅）：A 返回真实 gid、B 返回 0。
+    let probes = ['A', 'B', '中', '。', '\u{2105}'];
+    let mut distinct = 0;
+    for ch in probes {
+        assert_eq!(
+            a.char_glyph(ch as u32),
+            Some(u32::from(expect_a.glyph_index(ch).unwrap_or(0))),
+            "A 的 `{ch}` 字形查询应来自 A 字体"
+        );
+        assert_eq!(
+            b.char_glyph(ch as u32),
+            Some(u32::from(expect_b.glyph_index(ch).unwrap_or(0))),
+            "B 的 `{ch}` 字形查询应来自 B 字体"
+        );
+        if expect_a.glyph_index(ch) != expect_b.glyph_index(ch) {
+            distinct += 1;
+        }
+    }
+    assert!(distinct > 0, "两款字体探针字形号应有区分度");
+    // 字形边界查询同样随句柄走：'中' 的 x_min Song=144 / Hei=122（upem=1000），
+    // 同名两次加载后 A 的 bbox 不得变成 B 的。
+    let gid = u32::from(expect_a.glyph_index('中').unwrap());
+    let a_bound = a.glyph_bound(1, gid).unwrap();
+    let b_bound = b.glyph_bound(1, gid).unwrap();
+    assert!(
+        a_bound > b_bound,
+        "A 的 x_min 应来自 Song（144 > Hei 122）：a={a_bound} b={b_bound}"
+    );
+}

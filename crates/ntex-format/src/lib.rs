@@ -58,7 +58,11 @@ const MAGIC: &[u8; 8] = b"NTEXFMT1";
 ///      不序列化 → LaTeX 作业启动时 `\__kernel_sys_everyjob:` 不执行，
 ///      `\c_sys_shell_escape_int`/`\c_sys_jobname_str`/`\c_sys_year_int` 等
 ///      expl3 sys 常量族全缺——minted 首错 Missing number 的根因链）。
-pub const FORMAT_VERSION: u8 = 26;
+/// v26：`\skewchar` 覆盖表（数学重音 skew）。
+/// v27：`EqSlot::Char` 新增 `char_given` 字节——区分 `\chardef` 绑定与
+///      `\let` 到字符的别名（v26 及以前按 catcode==Other 猜测会把 expl3
+///      `\cs_new_eq:NN \c_catcode_other_token 1` 误读为 chardef）。
+pub const FORMAT_VERSION: u8 = 27;
 
 /// 当前引擎版本号：随 crate 版本进入 `.fmt` 文件头。
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -866,6 +870,59 @@ mod tests {
         let empty = sample_state();
         assert_eq!(empty.catcodes.unicode_overrides().count(), 0);
         assert_eq!(roundtrip(&empty).catcodes, empty.catcodes);
+    }
+
+    /// v27：`EqSlot::Char` 的 `char_given` 随快照往返（review P1-1 回归锁）。
+    ///
+    /// `\chardef` 绑定（`char_given=true`）与 `\let` 到字符的别名
+    /// （`char_given=false`）必须保持可区分——v26 及以前按「catcode==Other」
+    /// 猜测，会把 expl3 `\cs_new_eq:NN \c_catcode_other_token 1` 误读为
+    /// chardef，加载发行 fmt 后 token 分类即被污染。
+    #[test]
+    fn fmt_roundtrip_preserves_char_given_flag() {
+        use ntex_core::eqtb::EqSlot;
+        let mut e = Expander::new();
+        e.run_source(r"\chardef\zz=49 \let\yy=1").unwrap();
+        let state = e.export_state();
+        let slot = |s: &FmtState, name: &str| -> EqSlot {
+            let id = s
+                .intern_names
+                .iter()
+                .position(|n| n == name)
+                .unwrap_or_else(|| panic!("`{name}` 应在驻留表"));
+            s.eqtb[id].clone()
+        };
+        assert!(
+            matches!(
+                slot(&state, "zz"),
+                EqSlot::Char {
+                    catcode: ntex_core::catcode::Catcode::Other,
+                    charcode: 49,
+                    char_given: true,
+                }
+            ),
+            "\\chardef 绑定应为 char_given=true：{:?}",
+            slot(&state, "zz")
+        );
+        assert!(
+            matches!(
+                slot(&state, "yy"),
+                EqSlot::Char {
+                    catcode: ntex_core::catcode::Catcode::Other,
+                    charcode: 49,
+                    char_given: false,
+                }
+            ),
+            "\\let 到字符的别名应为 char_given=false：{:?}",
+            slot(&state, "yy")
+        );
+        let loaded = roundtrip(&state);
+        assert_eq!(slot(&loaded, "zz"), slot(&state, "zz"));
+        assert_eq!(slot(&loaded, "yy"), slot(&state, "yy"));
+        assert!(
+            matches!(slot(&loaded, "yy"), EqSlot::Char { char_given: false, .. }),
+            "往返后字符别名不得退化成 chardef"
+        );
     }
 
     #[test]

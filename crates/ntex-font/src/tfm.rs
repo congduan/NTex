@@ -174,6 +174,9 @@ pub struct FontMetrics {
     /// Unicode 码位 → `(width, height, depth)`（sp，已按当前缩放换算）。
     /// 仅 `unicode_native` 字体非空；**按码位升序**（二分查询）。
     pub unicode_chars: Vec<(u32, (i64, i64, i64))>,
+    /// 原生 OTF/TTF 字体句柄（XeTeX `\XeTeXcharglyph`/`\XeTeXglyphbounds`
+    /// 字形查询；TFM 为 None）。随度量携带，见 `otf::OtfHandle`。
+    pub otf_handle: Option<crate::otf::OtfHandle>,
 }
 
 impl FontMetrics {
@@ -214,21 +217,15 @@ impl FontMetrics {
     /// XeTeX `\XeTeXcharglyph`：原生 OTF 字体返回字符字形号（缺失为 0）；
     /// 非原生字体（TFM）返回 `None`。
     pub fn char_glyph(&self, charcode: u32) -> Option<u32> {
-        if !self.unicode_native {
-            return None;
-        }
         let ch = char::from_u32(charcode)?;
-        let otf = crate::otf::registered_otf_font(&self.name)?;
+        let otf = self.otf_handle.as_ref()?;
         Some(u32::from(otf.glyph_index(ch).unwrap_or(0)))
     }
 
     /// XeTeX `\XeTeXglyphbounds <edge 1..=4> <gid>`：原生 OTF 字体按当前缩放
     /// 字号换算字形边界（sp）；非原生字体返回 `None`。
     pub fn glyph_bound(&self, edge: u8, gid: u32) -> Option<i64> {
-        if !self.unicode_native {
-            return None;
-        }
-        let otf = crate::otf::registered_otf_font(&self.name)?;
+        let otf = self.otf_handle.as_ref()?;
         let Ok(gid16) = u16::try_from(gid) else {
             return Some(0);
         };
@@ -351,6 +348,7 @@ impl FontMetrics {
                 .iter()
                 .map(|&(cp, (w, h, d))| (cp, (scale(w), scale(h), scale(d))))
                 .collect(),
+            otf_handle: self.otf_handle.clone(),
         }
     }
 }
@@ -520,6 +518,7 @@ pub fn parse_tfm(bytes: &[u8]) -> Result<FontMetrics> {
         // TFM 是 8-bit 编码向量字体：永远走 `chars` 槽表（0..=255）
         unicode_native: false,
         unicode_chars: Vec::new(),
+        otf_handle: None,
     })
 }
 
@@ -932,6 +931,7 @@ mod tests {
             hyphenchar: 45,
             unicode_native: false,
             unicode_chars: Vec::new(),
+            otf_handle: None,
         };
         assert_eq!(
             fm.apply_lig_kern(b'a', b'b'),

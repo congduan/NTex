@@ -63,6 +63,7 @@ pub(super) fn load_font_into_table(
                 hyphenchar: 45,
                 unicode_native: false,
                 unicode_chars: Vec::new(),
+                otf_handle: None,
             });
         }
         // 同名字+同缩放复用 id（tex.web：\font\cs=name 同参重复定义不新加载）。

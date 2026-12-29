@@ -65,11 +65,17 @@ fn write_slot(w: &mut impl Write, slot: &EqSlot) -> io::Result<()> {
             w.write_all(&target.to_le_bytes())
         }
         EqSlot::Char {
-            catcode, charcode, ..
+            catcode,
+            charcode,
+            char_given,
         } => {
             w.write_all(&[4])?;
             w.write_all(&[catcode.as_u8()])?;
-            w.write_all(&charcode.to_le_bytes())
+            w.write_all(&charcode.to_le_bytes())?;
+            // v27：`\chardef` 绑定 vs `\let` 到字符的区分必须随快照携带
+            //（此前靠 catcode==Other 猜测会把 expl3 `\cs_new_eq:NN
+            // \c_catcode_other_token 1` 这类字符别名当成 chardef）。
+            w.write_all(&[u8::from(*char_given)])
         }
         EqSlot::Font(font) => {
             w.write_all(&[5])?;
@@ -130,10 +136,12 @@ fn read_slot(r: &mut impl Read) -> io::Result<EqSlot> {
         3 => Ok(EqSlot::Alias(read_u32(r)?)),
         4 => {
             let cat = Catcode::from_u8(read_u8(r)?).ok_or_else(|| invalid("未知 catcode"))?;
+            let charcode = read_u32(r)?;
+            let char_given = read_u8(r)? != 0;
             Ok(EqSlot::Char {
                 catcode: cat,
-                charcode: read_u32(r)?,
-                char_given: cat == Catcode::Other,
+                charcode,
+                char_given,
             })
         }
         5 => Ok(EqSlot::Font(read_u32(r)?)),

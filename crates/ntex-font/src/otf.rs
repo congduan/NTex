@@ -17,25 +17,41 @@
 //! 是正常态，不是错误）——任何畸形输入（空文件/截断/非字体）返回
 //! `Err`，不 panic（引擎契约：任意畸形输入不 panic）。
 
-use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::Arc;
 
 use ttf_parser::{Face, OutlineBuilder};
 
 use crate::tfm::FontMetrics;
 
-/// 进程级 OTF 字体缓存：按加载名保留 `Arc<OtfFont>`，供 `\XeTeXcharglyph` 与
-/// `\XeTeXglyphbounds` 按需查询真实字形索引与包围盒，不改变 `FontMetrics` 布局。
-fn otf_font_registry() -> &'static RwLock<HashMap<String, Arc<OtfFont>>> {
-    static REG: OnceLock<RwLock<HashMap<String, Arc<OtfFont>>>> = OnceLock::new();
-    REG.get_or_init(|| RwLock::new(HashMap::new()))
+/// 原生 OpenType 字体句柄，随 [`FontMetrics`] 携带，供 `\XeTeXcharglyph` 与
+/// `\XeTeXglyphbounds` 查询真实字形索引与包围盒。
+///
+/// 旧实现用「名字 → 全局注册表」旁路：同名不同字节的两次加载会串字体（度量来自
+/// A、字形查询来自 B），且字体字节被静态强引用永不释放。改为句柄直挂度量：
+/// 身份随字体实例走，度量析构即释放。相等性按身份（`Arc::ptr_eq`）。
+#[derive(Debug, Clone)]
+pub struct OtfHandle(Arc<OtfFont>);
+
+impl PartialEq for OtfHandle {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
-/// 查询已构建的 OTF 字体句柄（键为传给 `build_metrics` 的名字）。
-pub(crate) fn registered_otf_font(name: &str) -> Option<Arc<OtfFont>> {
-    otf_font_registry().read().ok()?.get(name).cloned()
+impl Eq for OtfHandle {}
+
+impl OtfHandle {
+    /// 字符 → 字形索引（cmap 缺失返回 None）。
+    pub fn glyph_index(&self, ch: char) -> Option<u16> {
+        self.0.glyph_index(ch)
+    }
+
+    /// 字形边界（edge 1..=4，设计单位与 upem）。
+    pub fn glyph_bound_units(&self, edge: u8, gid: u16) -> Option<(i64, u16)> {
+        self.0.glyph_bound_units(edge, gid)
+    }
 }
 
 /// OTF/TTF 解析错误（操作意图上下文内嵌于消息）。
@@ -370,9 +386,7 @@ impl OtfFont {
 pub fn build_metrics(data: Vec<u8>, name: &str) -> Result<FontMetrics> {
     let font = OtfFont::from_data(data)?;
     let snap = font.metrics_snapshot()?;
-    if let Ok(mut reg) = otf_font_registry().write() {
-        reg.insert(name.to_owned(), Arc::new(font));
-    }
+    let handle = OtfHandle(Arc::new(font));
     let design = DEFAULT_DESIGN_SP;
     let upem = i128::from(snap.units_per_em);
     let ascender = i64::from(snap.ascender);
@@ -457,6 +471,7 @@ pub fn build_metrics(data: Vec<u8>, name: &str) -> Result<FontMetrics> {
         hyphenchar,
         unicode_native: true,
         unicode_chars,
+        otf_handle: Some(handle),
     })
 }
 

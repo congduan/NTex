@@ -728,6 +728,7 @@ mod tests {
             hyphenchar: 45,
             unicode_native: false,
             unicode_chars: Vec::new(),
+            otf_handle: None,
             design_size_sp: 10 * 65_536,
             scale: 1 << 20,
             checksum: 0x1234_5678,
