@@ -64,7 +64,9 @@ fn write_slot(w: &mut impl Write, slot: &EqSlot) -> io::Result<()> {
             w.write_all(&[3])?;
             w.write_all(&target.to_le_bytes())
         }
-        EqSlot::Char { catcode, charcode } => {
+        EqSlot::Char {
+            catcode, charcode, ..
+        } => {
             w.write_all(&[4])?;
             w.write_all(&[catcode.as_u8()])?;
             w.write_all(&charcode.to_le_bytes())
@@ -131,6 +133,7 @@ fn read_slot(r: &mut impl Read) -> io::Result<EqSlot> {
             Ok(EqSlot::Char {
                 catcode: cat,
                 charcode: read_u32(r)?,
+                char_given: cat == Catcode::Other,
             })
         }
         5 => Ok(EqSlot::Font(read_u32(r)?)),

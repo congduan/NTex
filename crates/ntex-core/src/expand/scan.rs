@@ -505,6 +505,21 @@ impl Expander {
                     let v = i64::from(*self.mathcodes.get(&byte).unwrap_or(&0x8000));
                     return Ok(if neg { -v } else { v });
                 }
+                EqSlot::Primitive(Primitive::XeTeXCharClass) => {
+                    self.fetch()?;
+                    let v = self.query_xetex_charclass()?;
+                    return Ok(if neg { -v } else { v });
+                }
+                EqSlot::Primitive(Primitive::XeTeXCharGlyph) => {
+                    self.fetch()?;
+                    let v = self.query_xetex_charglyph()?;
+                    return Ok(if neg { -v } else { v });
+                }
+                EqSlot::Primitive(Primitive::XeTeXGlyphBounds) => {
+                    self.fetch()?;
+                    let v = self.query_xetex_glyphbounds()?;
+                    return Ok(if neg { -v } else { v });
+                }
                 // 内部整数：\fontdimen<num><font> → 该字体参数值（sp）
                 // tex.web scan_int 的 scan_something_internal 臂——expl3
                 // intarray（\__intarray_entry:w = \tex_fontdimen:D）在 \ifnum/
@@ -653,10 +668,17 @@ impl Expander {
                 // ETRIP 冲刺：\lccode<char>：字符的小写码（数字上下文读取）
                 EqSlot::Primitive(Primitive::LcCode) => {
                     self.fetch()?; // 消费 \lccode
-                    let byte = self.scan_char_code()?;
-                    let byte = u8::try_from(byte)
-                        .map_err(|_| Error::invalid_input("\\lccode 字符码越界"))?;
-                    let v = self.lccodes[byte as usize];
+                    let code = self.scan_char_code()?;
+                    let utf8 = self.params.misc[crate::param::MISC_UTF_INPUT_MODE] == 1;
+                    let max_code = if utf8 {
+                        crate::font::UNICODE_MAX_CHARCODE as i64
+                    } else {
+                        255
+                    };
+                    if !(0..=max_code).contains(&code) {
+                        return Err(Error::invalid_input("\\lccode 字符码越界"));
+                    }
+                    let v = self.get_lccode(code as u32);
                     return Ok(if neg { -v } else { v });
                 }
                 // 内部整数：\sfcode<char> → 该字符的空距因子（初值 1000，
@@ -840,6 +862,18 @@ impl Expander {
                     } else {
                         g.shrink_order as i64
                     });
+                }
+                // e-TeX：\gluestretch/\glueshrink<胶水>（内部 dimen 在整数上下文取 sp 值，
+                // expl3 l3tl-analysis `\if_case:w \tex_gluestretch:D \tex_skip:D #1` 依赖）
+                EqSlot::Primitive(Primitive::GlueStretch) => {
+                    self.fetch()?;
+                    let g = self.scan_glue()?;
+                    return Ok(if neg { -g.stretch } else { g.stretch });
+                }
+                EqSlot::Primitive(Primitive::GlueShrink) => {
+                    self.fetch()?;
+                    let g = self.scan_glue()?;
+                    return Ok(if neg { -g.shrink } else { g.shrink });
                 }
                 // ETRIP 第二波：\lastpenalty → 当前列表尾 penalty 值（整数上下文）
                 EqSlot::Primitive(Primitive::LastPenalty) => {
@@ -1300,6 +1334,12 @@ impl Expander {
             if matches!(self.eqtb.slot(csid), EqSlot::Primitive(Primitive::Output)) {
                 return Ok(self.output_toks.clone().unwrap_or_default());
             }
+            if matches!(
+                self.eqtb.slot(csid),
+                EqSlot::Primitive(Primitive::XeTeXInterCharToks)
+            ) {
+                return self.query_xetex_interchartoks();
+            }
         }
         // toks 寄存器内容复制
         if let Some(idx) = self.toks_rhs_index(tok)? {
@@ -1549,7 +1589,10 @@ impl Expander {
         let Some(csid) = tok.csid() else {
             return tok;
         };
-        if let EqSlot::Char { catcode, charcode } = self.eqtb.slot(csid) {
+        if let EqSlot::Char {
+            catcode, charcode, ..
+        } = self.eqtb.slot(csid)
+        {
             if matches!(catcode, Catcode::BeginGroup | Catcode::EndGroup) {
                 return Token::char(*catcode, *charcode);
             }
@@ -1620,6 +1663,7 @@ impl Expander {
                 EqSlot::Char {
                     catcode: Catcode::BeginGroup,
                     charcode,
+                    ..
                 } => {
                     self.unread(Token::char(Catcode::BeginGroup, charcode));
                     break;
@@ -2154,6 +2198,15 @@ impl Expander {
                     2 => m.map(|x| x.2).unwrap_or(0),
                     _ => 0,
                 };
+                return Ok((if neg { -v } else { v }, 0));
+            }
+            // XeTeX `\XeTeXglyphbounds <edge> <gid>`（尺寸上下文）
+            if matches!(
+                self.eqtb.slot(csid),
+                EqSlot::Primitive(Primitive::XeTeXGlyphBounds)
+            ) {
+                self.fetch()?;
+                let v = self.query_xetex_glyphbounds()?;
                 return Ok((if neg { -v } else { v }, 0));
             }
             // ETRIP 冲刺：\parshapelength/indent/dimen<n> → 段落形状分量（尺寸上下文）

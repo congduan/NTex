@@ -33,10 +33,14 @@ impl Expander {
                 let v = self.scan_number()?;
                 let v = u32::try_from(v)
                     .map_err(|_| Error::invalid_input("\\chardef 字符码越界"))?;
-                self.set_slot_scoped(csid, EqSlot::Char {
-                    catcode: Catcode::Other,
-                    charcode: v,
-                });
+                self.set_slot_scoped(
+                    csid,
+                    EqSlot::Char {
+                        catcode: Catcode::Other,
+                        charcode: v,
+                        char_given: true,
+                    },
+                );
                 Ok(())
             }
             // ETRIP 冲刺：\countdef/\dimendef/\skipdef/\muskipdef/\toksdef\cs=<num>（cs 绑定寄存器）

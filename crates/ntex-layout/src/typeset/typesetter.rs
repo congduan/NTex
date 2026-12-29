@@ -107,6 +107,16 @@ impl FontLoader for TfmLoader {
         }
     }
 
+    fn char_glyph(&mut self, font: u32, ch: u32) -> Option<u32> {
+        let table = self.table.borrow();
+        table.get(font as usize)?.char_glyph(ch)
+    }
+
+    fn glyph_bound(&mut self, font: u32, edge: u8, gid: u32) -> Option<i64> {
+        let table = self.table.borrow();
+        table.get(font as usize)?.glyph_bound(edge, gid)
+    }
+
     /// 字体参数查询（em/ex 内部单位：param 5=x_height、6=quad）：
     /// `font_params[param-1]`（已按 scaled 缩放）；nullfont/越界 → None。
     fn font_param(&mut self, font: u32, param: usize) -> Option<i64> {

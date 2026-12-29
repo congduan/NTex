@@ -792,6 +792,174 @@ impl Expander {
         Ok(())
     }
 
+    /// XeTeX `\XeTeXcharclass <char> [=] <class>`：Unicode 字符类赋值（0..=4095，组作用域）。
+    fn exec_xetex_charclass(&mut self) -> Result<()> {
+        let ch = self.scan_char_code()?;
+        let ch_ok = (0..=crate::font::UNICODE_MAX_CHARCODE as i64).contains(&ch);
+        if !ch_ok {
+            self.report_error(&format!("Bad character code ({ch})."));
+        }
+        self.expect_equals()?;
+        let class = self.scan_number()?;
+        let class_ok = (0..=4095).contains(&class);
+        if !class_ok {
+            self.report_error(&format!("Bad character class ({class})."));
+        }
+        let global = self.is_global();
+        if ch_ok && class_ok {
+            let code = ch as u32;
+            let class = class as u16;
+            let prev = self.xetex_charclasses.get(&code).copied().unwrap_or(0);
+            if global {
+                if self.group_level > 0 {
+                    self.invalidate_saved_xetex_charclass(code);
+                }
+            } else if self.group_level > 0 && prev != class {
+                self.save_stack.push((
+                    self.group_level,
+                    SavedValue::XeTeXCharClass {
+                        code,
+                        prev,
+                        retained: false,
+                    },
+                ));
+            }
+            if class == 0 {
+                self.xetex_charclasses.remove(&code);
+            } else {
+                self.xetex_charclasses.insert(code, class);
+            }
+        }
+        self.finish_assignment();
+        Ok(())
+    }
+
+    /// 读取 `\XeTeXcharclass <char>`（整数上下文与 `\the` 共用）。
+    fn query_xetex_charclass(&mut self) -> Result<i64> {
+        let ch = self.scan_char_code()?;
+        if !(0..=crate::font::UNICODE_MAX_CHARCODE as i64).contains(&ch) {
+            self.report_error(&format!("Bad character code ({ch})."));
+            return Ok(0);
+        }
+        Ok(i64::from(
+            self.xetex_charclasses.get(&(ch as u32)).copied().unwrap_or(0),
+        ))
+    }
+
+    /// XeTeX `\XeTeXinterchartoks <c1> <c2> [=] <toks>`：类对间 token 列表赋值（组作用域）。
+    fn exec_xetex_interchartoks(&mut self) -> Result<()> {
+        let c1 = self.scan_number()?;
+        let c2 = self.scan_number()?;
+        self.expect_equals()?;
+        let val = self.scan_toks_rhs()?;
+        let global = self.is_global();
+        if !(0..=4095).contains(&c1) {
+            self.report_error(&format!("Bad character class ({c1})."));
+            self.finish_assignment();
+            return Ok(());
+        }
+        if !(0..=4095).contains(&c2) {
+            self.report_error(&format!("Bad character class ({c2})."));
+            self.finish_assignment();
+            return Ok(());
+        }
+        let pair = (c1 as u16, c2 as u16);
+        let prev = self.xetex_interchartoks.get(&pair).cloned();
+        if global {
+            if self.group_level > 0 {
+                self.invalidate_saved_xetex_interchartoks(pair);
+            }
+        } else if self.group_level > 0 {
+            self.save_stack.push((
+                self.group_level,
+                SavedValue::XeTeXInterCharToks {
+                    pair,
+                    prev,
+                    retained: false,
+                },
+            ));
+        }
+        if val.is_empty() {
+            self.xetex_interchartoks.remove(&pair);
+        } else {
+            self.xetex_interchartoks.insert(pair, val);
+        }
+        self.finish_assignment();
+        Ok(())
+    }
+
+    /// 读取 `\XeTeXinterchartoks <c1> <c2>`（`\the` 与 toks RHS 共用）。
+    fn query_xetex_interchartoks(&mut self) -> Result<TokenArray> {
+        let c1 = self.scan_number()?;
+        if !(0..=4095).contains(&c1) {
+            self.report_error(&format!("Bad character class ({c1})."));
+            return Ok(Arc::from(Vec::<Token>::new()));
+        }
+        let c2 = self.scan_number()?;
+        if !(0..=4095).contains(&c2) {
+            self.report_error(&format!("Bad character class ({c2})."));
+            return Ok(Arc::from(Vec::<Token>::new()));
+        }
+        Ok(self
+            .xetex_interchartoks
+            .get(&(c1 as u16, c2 as u16))
+            .cloned()
+            .unwrap_or_else(|| Arc::from(Vec::<Token>::new())))
+    }
+
+    /// XeTeX `\XeTeXcharglyph <char>`：查询当前原生字体中字符的字形索引（0 表示缺失）。
+    fn query_xetex_charglyph(&mut self) -> Result<i64> {
+        let ch = self.scan_char_code()?;
+        if !(0..=crate::font::UNICODE_MAX_CHARCODE as i64).contains(&ch) {
+            self.report_error(&format!("Bad character code ({ch})."));
+            return Ok(0);
+        }
+        match self.font_loader.char_glyph(self.cur_font, ch as u32) {
+            Some(gid) => Ok(i64::from(gid)),
+            None => {
+                let name = self.cur_font_external_name();
+                self.report_error(&format!(
+                    "Cannot use \\XeTeXcharglyph with {name}; not a native platform font."
+                ));
+                Ok(0)
+            }
+        }
+    }
+
+    /// XeTeX `\XeTeXglyphbounds <edge 1..=4> <gid>`：查询当前原生字体字形边界（sp）。
+    fn query_xetex_glyphbounds(&mut self) -> Result<i64> {
+        let edge = self.scan_number()?;
+        if !(1..=4).contains(&edge) {
+            self.report_error("\\XeTeXglyphbounds requires an edge index from 1 to 4;");
+            return Ok(0);
+        }
+        let gid = self.scan_number()?;
+        let Ok(gid) = u32::try_from(gid) else {
+            return Ok(0);
+        };
+        match self.font_loader.glyph_bound(self.cur_font, edge as u8, gid) {
+            Some(sp) => Ok(sp),
+            None => {
+                let name = self.cur_font_external_name();
+                self.report_error(&format!(
+                    "Cannot use \\XeTeXglyphbounds with {name}; not a native platform font."
+                ));
+                Ok(0)
+            }
+        }
+    }
+
+    /// 当前字体外部名（用于 `\XeTeXcharglyph`/`\XeTeXglyphbounds` 非原生字体报错）。
+    fn cur_font_external_name(&self) -> String {
+        if self.cur_font == 0 {
+            return "nullfont".to_owned();
+        }
+        self.font_names
+            .get(self.cur_font as usize)
+            .and_then(|s| s.clone())
+            .unwrap_or_else(|| self.font_id_text(self.cur_font).to_owned())
+    }
+
     /// tex.web `find_font_dimen(writing)`（L11251-11268）：扫描 `<num><font>`
     /// 并做参数号判定。`Some((font, num))` = 合法；`None` = 越界（已报错）。
     ///

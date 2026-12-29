@@ -2784,6 +2784,212 @@ I changed this one to zero.
         assert_eq!(calls[1].0, "lmroman10-bold");
     }
 
+    #[test]
+    fn xetex_cjk_primitives_identity_gated() {
+        let probe = concat!(
+            r"\ifdefined\XeTeXcharclass T\else F\fi",
+            r"\ifdefined\XeTeXinterchartokenstate T\else F\fi",
+            r"\ifdefined\XeTeXinterchartoks T\else F\fi",
+            r"\ifdefined\XeTeXcharglyph T\else F\fi",
+            r"\ifdefined\XeTeXglyphbounds T\else F\fi",
+            r"\ifdefined\Uchar T\else F\fi",
+        );
+        assert_eq!(expand(probe).unwrap(), "FFFFFF");
+        assert_eq!(expand_xetex(probe).unwrap(), "TTTTTF");
+    }
+
+    #[test]
+    fn xetex_charclass_write_read_scope_and_bounds() {
+        // 默认 0，组内局部赋值出组恢复，\global 穿透并使组内旧存档失效（retaining），支持无 `=` 与数字语境
+        assert_eq!(
+            expand_xetex(concat!(
+                r"\the\XeTeXcharclass`A|",
+                r#"\XeTeXcharclass"4E00 = 1 \the\XeTeXcharclass"4E00|"#,
+                r#"{\XeTeXcharclass"4E00 = 2 \the\numexpr\XeTeXcharclass"4E00+10\relax}|"#,
+                r#"\the\XeTeXcharclass"4E00|"#,
+                r"{\XeTeXcharclass`A 5 \global\XeTeXcharclass`A=7 \the\XeTeXcharclass`A}|",
+                r"\the\XeTeXcharclass`A",
+            ))
+            .unwrap(),
+            "0|1|12|1|7|7"
+        );
+        // 越界字符码与越界类号报错恢复，不改变原值
+        let mut e = Expander::with_identity(EngineIdentity::XeTeX);
+        e.run_source(r"\XeTeXcharclass`A=3 \XeTeXcharclass-1=1 \XeTeXcharclass`A=4096 \the\XeTeXcharclass`A")
+            .unwrap();
+        let out: String = e
+            .output()
+            .iter()
+            .map(|t| t.charcode().and_then(char::from_u32).unwrap_or('\u{FFFD}'))
+            .collect();
+        let mut sink = e.take_sink();
+        let sink = sink.as_any_mut().downcast_mut::<VecSink>().unwrap();
+        assert_eq!(out, "3");
+        assert!(sink.transcript.contains("Bad character code (-1)"));
+        assert!(sink.transcript.contains("Bad character class (4096)"));
+    }
+
+    #[test]
+    fn xetex_interchartoks_read_write_scope_and_firing() {
+        // 读写、\toks 复制、\XeTeXinterchartoks 互相复制、组作用域与 \global retaining
+        assert_eq!(
+            expand_xetex(concat!(
+                r"[\the\XeTeXinterchartoks 0 1]|",
+                r"{\XeTeXinterchartoks 0 1={ab}\the\XeTeXinterchartoks 0 1}|",
+                r"[\the\XeTeXinterchartoks 0 1]|",
+                r"{\XeTeXinterchartoks 1 2={lo}\global\XeTeXinterchartoks 1 2={hi}}",
+                r"\XeTeXinterchartoks 1 3=\XeTeXinterchartoks 1 2 ",
+                r"\the\XeTeXinterchartoks 1 3|",
+                r"{\XeTeXinterchartokenstate=1 \the\XeTeXinterchartokenstate}|",
+                r"\the\XeTeXinterchartokenstate",
+            ))
+            .unwrap(),
+            "[]|ab|[]|hi|1|0"
+        );
+
+        // 水平模式字符类转移触发（含 Boundary=4095、类间转移、宏抓取字符重入、\char 连续性）
+        #[derive(Debug, Default)]
+        struct HModeSink {
+            inner: VecSink,
+        }
+        impl crate::sink::CoreSink for HModeSink {
+            fn token(&mut self, tok: Token) -> Result<()> {
+                self.inner.token(tok)
+            }
+            fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+                self
+            }
+            fn as_any_ref(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn mode_code(&self) -> i64 {
+                2
+            }
+        }
+        impl crate::sink::FontSink for HModeSink {}
+        impl crate::sink::MathSink for HModeSink {}
+        impl crate::sink::BoxSink for HModeSink {}
+        impl crate::sink::AlignSink for HModeSink {}
+        impl crate::sink::PageSink for HModeSink {}
+        impl crate::sink::IoSink for HModeSink {
+            fn write16(&mut self, msg: String) -> Result<()> {
+                self.inner.write16(msg)
+            }
+        }
+        impl TokenSink for HModeSink {}
+        let mut e = Expander::with_identity(EngineIdentity::XeTeX);
+        e.set_sink(Box::new(HModeSink::default()));
+        e.run_source(concat!(
+            r"\XeTeXcharclass`A=1 \XeTeXcharclass`B=2 ",
+            r"\def\wrap#1{\immediate\write16{W:#1}#1}",
+            r"\XeTeXinterchartoks 4095 1={\immediate\write16{B->1}\begingroup\XeTeXinterchartoks 4095 1={\relax}\wrap}",
+            r"\XeTeXinterchartoks 1 2={\immediate\write16{1->2}}",
+            r"\XeTeXinterchartoks 2 4095={\immediate\write16{2->B}\endgroup}",
+            r"\XeTeXinterchartoks 1 4095={\immediate\write16{1->B}\endgroup}",
+            r"\XeTeXinterchartokenstate=1 ",
+            r"A\char`B \relax",
+        ))
+        .unwrap();
+        let mut sink = e.take_sink();
+        let hs = sink.as_any_mut().downcast_mut::<HModeSink>().unwrap();
+        let tr = &hs.inner.transcript;
+        assert!(tr.contains("B->1\nW:A\n1->2\n2->B\n"), "unexpected trace: {tr}");
+    }
+
+    #[test]
+    fn xetex_charglyph_and_glyphbounds_queries_and_errors() {
+        #[derive(Debug)]
+        struct MockNativeLoader;
+        impl FontLoader for MockNativeLoader {
+            fn load(&mut self, name: &str, _at: Option<i64>, _scaled: Option<i64>) -> Result<u32> {
+                Ok(if name.ends_with(".otf") { 1 } else { 2 })
+            }
+            fn char_code_limit(&mut self, font: u32) -> u32 {
+                if font == 1 { 0x10_FFFF } else { 255 }
+            }
+            fn char_glyph(&mut self, font: u32, ch: u32) -> Option<u32> {
+                if font != 1 {
+                    return None;
+                }
+                Some(match ch {
+                    0xFF0C => 273,
+                    65 => 34,
+                    _ => 0,
+                })
+            }
+            fn glyph_bound(&mut self, font: u32, edge: u8, gid: u32) -> Option<i64> {
+                if font != 1 {
+                    return None;
+                }
+                Some(match (edge, gid) {
+                    (1, 273) => 125_829,
+                    (3, 273) => 453_509,
+                    _ => 0,
+                })
+            }
+        }
+        let mut e = Expander::with_identity(EngineIdentity::XeTeX);
+        e.set_font_loader(Box::new(MockNativeLoader));
+        e.run_source(concat!(
+            r"\font\f=mock.otf \f ",
+            r#"\the\XeTeXcharglyph"FF0C|\the\XeTeXcharglyph"10FFFE|"#,
+            r#"\the\XeTeXglyphbounds 1 \XeTeXcharglyph"FF0C|"#,
+            r#"\the\XeTeXglyphbounds 3 \XeTeXcharglyph"FF0C|"#,
+            r"\the\XeTeXglyphbounds 0 273|",
+            r"\font\t=cmr10 \t \the\XeTeXcharglyph`A",
+        ))
+        .unwrap();
+        let out: String = e
+            .output()
+            .iter()
+            .map(|t| t.charcode().and_then(char::from_u32).unwrap_or('\u{FFFD}'))
+            .collect();
+        let mut sink = e.take_sink();
+        let sink = sink.as_any_mut().downcast_mut::<VecSink>().unwrap();
+        assert_eq!(out, "273|0|1.92pt|6.92pt|0.0pt273|0");
+        assert!(sink.transcript.contains("requires an edge index from 1 to 4"));
+        assert!(sink.transcript.contains("not a native platform font"));
+    }
+
+    #[test]
+    fn xecjk_supporting_fixes_caret_the_font_meaning_and_gluestretch() {
+        // 1) \utfinputmode=1 下 ^^^^xxxx / ^^^^^xxxxx 解码为 Unicode 码位
+        assert_eq!(
+            expand_xetex(r"\utfinputmode=1 \number`^^^^ac00|\number`^^^^^20000").unwrap(),
+            "44032|131072"
+        );
+        // 2) \meaning 遵守 \escapechar，且区分 \chardef 与 \let-to-other
+        assert_eq!(
+            expand(concat!(
+                r"\protected\def\p{}",
+                r"{\escapechar=`/ \meaning\p}|",
+                r"\chardef\cd=125\expandafter\let\expandafter\lo\string}",
+                r"\let\eg=}",
+                r"\if\eg\lo T\else F\fi|",
+                r"\if\eg\cd T\else F\fi|",
+                r"\meaning\cd|\meaning\lo",
+            ))
+            .unwrap(),
+            "/protected macro:->|T|F|\\char\"7D|the character }"
+        );
+        // 3) \gluestretch / \glueshrink 在整数上下文按 sp 读回
+        assert_eq!(
+            expand(r"\skip0=1pt plus 2sp minus 3sp \number\gluestretch\skip0|\number\glueshrink\skip0")
+                .unwrap(),
+            "2|3"
+        );
+        // 4) \advance 目标扫描位就地步进条件原语
+        assert_eq!(
+            expand(r"\count0=10 \iftrue\advance\fi\count0 5 \the\count0").unwrap(),
+            "15"
+        );
+        // 5) \the\font 返回当前字体选择器 cs（nullfont / 已加载字体）
+        assert_eq!(
+            expand(r"\expandafter\ifx\the\font\nullfont N\else Y\fi").unwrap(),
+            "N"
+        );
+    }
+
     // ── 按域拆分的测试子模块（R2 纯移动，helper 留主文件走 super::* 链） ──
     mod tests_macro { include!("tests_macro.rs"); }
     // 刀L：halign preamble 展开臂 + 参数文本/定义体 outer 恢复（TRIP l.363 链）。

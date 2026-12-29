@@ -125,11 +125,35 @@ impl Expander {
         Ok(())
     }
 
+    /// 查询字符的小写码（0..=255 查数组，>255 查稀疏表）。
+    fn get_lccode(&self, cp: u32) -> i64 {
+        if cp <= 0xff {
+            self.lccodes[cp as usize]
+        } else {
+            self.unicode_lccodes.get(&cp).copied().unwrap_or(0)
+        }
+    }
+
+    /// 查询字符的大写码（0..=255 查数组，>255 查稀疏表）。
+    fn get_uccode(&self, cp: u32) -> i64 {
+        if cp <= 0xff {
+            self.uccodes[cp as usize]
+        } else {
+            self.unicode_uccodes.get(&cp).copied().unwrap_or(0)
+        }
+    }
+
     /// `\lccode<char>=<num>`：设置字符的小写码（TeX assign_int；etrip 断字用）。
     /// 字符码接受反引号或寄存器值（如 `\lccode\count20=0`，TeX scan_char_num）。
     fn exec_lccode(&mut self) -> Result<()> {
-        let mut byte = self.scan_char_code()?;
-        if !(0..=255).contains(&byte) {
+        let mut code = self.scan_char_code()?;
+        let utf8 = self.params.misc[crate::param::MISC_UTF_INPUT_MODE] == 1;
+        let max_code = if utf8 {
+            crate::font::UNICODE_MAX_CHARCODE as i64
+        } else {
+            255
+        };
+        if !(0..=max_code).contains(&code) {
             // TeX scan_char_num：越界报 "Improper \lccode" 并钳制为 0（恢复继续，
             // trip.tex L26 `\lccode256-0`——TRIP 冲刺卡点）。
             let mut msg = "! Improper \\lccode.\n".to_string();
@@ -137,22 +161,36 @@ impl Expander {
                 msg.push_str(&format!("l.{n} {line}\n"));
             }
             let _ = self.sink.write16(msg);
-            byte = 0;
+            code = 0;
         }
-        let byte = byte as u8;
         self.expect_equals()?;
         let value = self.scan_number()?;
         let global = self.is_global();
-        if !global && self.group_level > 0 {
-            self.save_stack.push((
-                self.group_level,
-                SavedValue::LcCode {
-                    byte,
-                    prev: self.lccodes[byte as usize],
-                },
-            ));
+        if code <= 255 {
+            let byte = code as u8;
+            if !global && self.group_level > 0 {
+                self.save_stack.push((
+                    self.group_level,
+                    SavedValue::LcCode {
+                        byte,
+                        prev: self.lccodes[byte as usize],
+                    },
+                ));
+            }
+            self.lccodes[byte as usize] = value;
+        } else {
+            let cp = code as u32;
+            let prev = self.unicode_lccodes.get(&cp).copied().unwrap_or(0);
+            if !global && self.group_level > 0 {
+                self.save_stack
+                    .push((self.group_level, SavedValue::UnicodeLcCode { code: cp, prev }));
+            }
+            if value == 0 {
+                self.unicode_lccodes.remove(&cp);
+            } else {
+                self.unicode_lccodes.insert(cp, value);
+            }
         }
-        self.lccodes[byte as usize] = value;
         self.finish_assignment();
         Ok(())
     }
@@ -252,31 +290,23 @@ impl Expander {
     /// `\uppercase`/`\lowercase` 展开 token 计算（exec 与 expand_once 共用）。
     fn case_convert_tokens(&mut self, upper: bool) -> Result<Vec<Token>> {
         let toks = self.scan_general_text()?;
-        let table = if upper { &self.uccodes } else { &self.lccodes };
         let mut out = Vec::with_capacity(toks.len());
         for tok in toks {
-            // active 字符 token（本引擎编码为带标志 cs token）：tex.web
-            // shift_case 的判据 `cur_tok<cs_token_flag+single_base` 含 active
-            // char——施表**换字符码、保持 active**。实测 pdftex（2026-09-08
-            // 对拍 /tmp/ntex-r29/probe_a.tex：`\lccode126=35 \lowercase{~}`）
-            // 产物报 `! Undefined control sequence. <recently read> #`——
-            // 即 active char 35（若是 cat 6 字符会报 "You can't use macro
-            // parameter character"）。转换 = 新字符码 intern 为名 + active 标志。
             if tok.is_active() {
                 if let Some(csid) = tok.csid() {
-                    // active 槽名带 `\u{0}A` 前缀（见 input.rs Active 臂）——
-                    // 取前缀后的字符查 lccode/uccode 表；转换目标同样用
-                    // 前缀名 intern，保持 active 槽与同名 cs 槽隔离。
                     let code = self
                         .intern
                         .name(csid)
                         .strip_prefix("\u{0}A")
                         .and_then(|s| s.chars().next())
-                        .map(|c| c as u32)
-                        .filter(|&cp| cp <= 0xff);
+                        .map(|c| c as u32);
                     if let Some(code) = code {
-                        let nv = table[code as usize];
-                        if nv != 0 && nv != code as i64 {
+                        let nv = if upper {
+                            self.get_uccode(code)
+                        } else {
+                            self.get_lccode(code)
+                        };
+                        if nv != 0 && nv != i64::from(code) {
                             if let Some(nc) = char::from_u32(nv as u32) {
                                 let ncsid = self.intern.intern(&format!("\u{0}A{nc}"));
                                 out.push(Token::active_sequence(ncsid));
@@ -289,20 +319,14 @@ impl Expander {
                 continue;
             }
             if let (Some(ch), Some(cc)) = (tok.charcode(), tok.catcode()) {
-                // tex.web change_case（@1288）：判据是"字符 token"
-                // （`info(p)<cs_token_flag+single_base`，含 active char），
-                // **与 catcode 无关**——Letter/Other 之外，space（cat 10）、
-                // `#`（cat 6）、`$`/`&`/`^`/`_`/`{`/`}` 等一律施 lccode/uccode。
-                // 只认 Letter|Other 曾把 expl3 `\char_generate:nn` 查表
-                // （l.9331-9352 的 `^^@` 全 catcode 臂）改得半残：cat 6 臂
-                // 残留 char 0，l.9386 `\tl_const:Ne \c_catcode_other_space_tl`
-                // 触发 Illegal parameter number。
-                if ch <= 0xff {
-                    let nv = table[ch as usize];
-                    if nv != 0 && nv != ch as i64 {
-                        out.push(Token::char(cc, nv as u32));
-                        continue;
-                    }
+                let nv = if upper {
+                    self.get_uccode(ch)
+                } else {
+                    self.get_lccode(ch)
+                };
+                if nv != 0 && nv != i64::from(ch) {
+                    out.push(Token::char(cc, nv as u32));
+                    continue;
                 }
             }
             out.push(tok);

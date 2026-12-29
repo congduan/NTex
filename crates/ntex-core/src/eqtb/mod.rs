@@ -23,8 +23,12 @@ pub enum EqSlot {
     Primitive(Primitive),
     /// `\let` 别名（cs → cs）。
     Alias(u32),
-    /// `\let` 到字符（cs 等价于某字符 token，保留其 catcode）。
-    Char { catcode: Catcode, charcode: u32 },
+    /// `\let` 到字符（`char_given: false`）或 `\chardef` 绑定（`char_given: true`）。
+    Char {
+        catcode: Catcode,
+        charcode: u32,
+        char_given: bool,
+    },
     /// 字体选择器（M3-4）：`\font\cs=cmr10` 定义；执行时设置当前字体。
     Font(u32),
     /// 寄存器引用（M3 收尾）：`\newcount\cs` 等把 cs 绑定到某寄存器槽。
@@ -137,7 +141,11 @@ impl Eqtb {
 
     /// `\let\cs=x`：cs 等价于字符 token。
     pub fn char_alias(&mut self, csid: u32, catcode: Catcode, charcode: u32) {
-        *self.slot_mut(csid) = EqSlot::Char { catcode, charcode };
+        *self.slot_mut(csid) = EqSlot::Char {
+            catcode,
+            charcode,
+            char_given: false,
+        };
     }
 
     /// `\font\cs=<名字>`：cs 定义为字体选择器。
@@ -268,7 +276,8 @@ mod tests {
             e.slot(4),
             &EqSlot::Char {
                 catcode: Catcode::Other,
-                charcode: b'x' as u32
+                charcode: b'x' as u32,
+                char_given: false,
             }
         );
     }

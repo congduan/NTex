@@ -23,6 +23,21 @@ impl Expander {
         let missing = || Error::invalid_input(format!("{prim_name} 后缺少寄存器"));
         let mut tok = self.fetch()?.ok_or_else(missing)?.0;
         loop {
+            // tex.web get_x_token：条件原语（如 expl3 l3tl-analysis 的
+            // `\else: \tex_advance:D \fi: \l__tl_analysis_normal_int`）在目标扫描位
+            // 就地步进，跳过分支内的非条件 token 一并丢弃。
+            if self.is_skipping() {
+                if let Some(op) = self.cond_op(tok) {
+                    self.step_conditional(op, tok)?;
+                }
+                tok = self.fetch()?.ok_or_else(missing)?.0;
+                continue;
+            }
+            if let Some(op) = self.cond_op(tok) {
+                self.step_conditional(op, tok)?;
+                tok = self.fetch()?.ok_or_else(missing)?.0;
+                continue;
+            }
             let Some(csid) = tok.csid() else {
                 return Err(Error::invalid_input(format!(
                     "{prim_name} 后必须是寄存器"

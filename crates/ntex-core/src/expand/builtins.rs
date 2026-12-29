@@ -6,7 +6,7 @@
 /// Step B 补 PDF 变换栈 \pdfsave/\pdfsetmatrix/\pdfrestore 3 项；
 /// ctex 第二墙补 catcode table 三原语），
 /// 供 `register_builtins` 注册与 `tests.rs` 的一致性测试共用。
-pub(crate) const BUILTINS: [(&str, Primitive); 474] = [
+pub(crate) const BUILTINS: [(&str, Primitive); 478] = [
     ("def", Primitive::Def),
     ("edef", Primitive::Edef),
     ("gdef", Primitive::Gdef),
@@ -533,6 +533,10 @@ pub(crate) const BUILTINS: [(&str, Primitive); 474] = [
     ("XeTeXselectorname", Primitive::XeTeXSelectorName),
     ("XeTeXisexclusivefeature", Primitive::XeTeXIsExclusiveFeature),
     ("Umathcode", Primitive::Umathcode),
+    ("XeTeXcharclass", Primitive::XeTeXCharClass),
+    ("XeTeXinterchartoks", Primitive::XeTeXInterCharToks),
+    ("XeTeXcharglyph", Primitive::XeTeXCharGlyph),
+    ("XeTeXglyphbounds", Primitive::XeTeXGlyphBounds),
     ("pdftexversion", Primitive::PdfTeXVersion),
     ("pdftexrevision", Primitive::PdfTeXRevision),
     ("pdftexbanner", Primitive::PdfTeXBanner),
@@ -674,6 +678,7 @@ impl Expander {
                 ("XeTeXuseglyphmetrics", 32767),
                 ("XeTeXdashbreakstate", 32766),
                 ("suppressfontnotfounderror", SUPPRESS_FONT_NOT_FOUND_REG),
+                ("XeTeXinterchartokenstate", XETEX_INTERCHAR_TOKEN_STATE_REG),
             ] {
                 let csid = self.intern.intern(name);
                 self.eqtb.set_register(csid, crate::register::RegKind::Count, idx);

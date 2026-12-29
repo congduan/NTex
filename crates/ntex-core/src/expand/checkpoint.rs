@@ -92,6 +92,10 @@ pub(crate) struct ValueExtras {
     pub(crate) pdf_last_obj: i64,
     pub(crate) pdf_last_xform: i64,
     pub(crate) pdf_page_resources: Vec<Token>,
+    pub(crate) xetex_charclasses: HashMap<u32, u16>,
+    pub(crate) xetex_interchartoks: HashMap<(u16, u16), TokenArray>,
+    pub(crate) unicode_lccodes: HashMap<u32, i64>,
+    pub(crate) unicode_uccodes: HashMap<u32, i64>,
     /// 字体表（加载记录/外部名/cs 名；`\font` 副作用）。
     pub(crate) font_loads: Vec<Option<FontLoad>>,
     pub(crate) font_names: Vec<Option<String>>,
@@ -151,6 +155,7 @@ pub(crate) struct ControlState {
     pub(crate) error_anchor: Option<usize>,
     pub(crate) section_label: String,
     pub(crate) debug_expand_caller: &'static str,
+    pub(crate) xetex_prev_char_class: u16,
 }
 
 impl ControlState {
@@ -241,6 +246,10 @@ impl Expander {
                 pdf_last_obj: self.pdf_last_obj,
                 pdf_last_xform: self.pdf_last_xform,
                 pdf_page_resources: self.pdf_page_resources.clone(),
+                xetex_charclasses: self.xetex_charclasses.clone(),
+                xetex_interchartoks: self.xetex_interchartoks.clone(),
+                unicode_lccodes: self.unicode_lccodes.clone(),
+                unicode_uccodes: self.unicode_uccodes.clone(),
                 font_loads: self.font_loads.clone(),
                 font_names: self.font_names.clone(),
                 font_cs_names: self.font_cs_names.clone(),
@@ -288,6 +297,7 @@ impl Expander {
                 error_anchor: self.error_anchor,
                 section_label: self.section_label.clone(),
                 debug_expand_caller: self.debug_expand_caller,
+                xetex_prev_char_class: self.xetex_prev_char_class,
             },
         }
     }
@@ -328,6 +338,10 @@ impl Expander {
         self.pdf_last_obj = x.pdf_last_obj;
         self.pdf_last_xform = x.pdf_last_xform;
         self.pdf_page_resources = x.pdf_page_resources.clone();
+        self.xetex_charclasses = x.xetex_charclasses.clone();
+        self.xetex_interchartoks = x.xetex_interchartoks.clone();
+        self.unicode_lccodes = x.unicode_lccodes.clone();
+        self.unicode_uccodes = x.unicode_uccodes.clone();
         self.font_loads = x.font_loads.clone();
         self.font_names = x.font_names.clone();
         self.font_cs_names = x.font_cs_names.clone();
@@ -374,6 +388,7 @@ impl Expander {
         self.error_anchor = c.error_anchor;
         self.section_label = c.section_label.clone();
         self.debug_expand_caller = c.debug_expand_caller;
+        self.xetex_prev_char_class = c.xetex_prev_char_class;
     }
 
     /// 派生一个**独立执行器**（M6 段组投机并行的地基）。

@@ -826,4 +826,9 @@ define_primitives! {
     XeTeXSelectorName,
     XeTeXIsExclusiveFeature,
     Umathcode,
+    // xeCJK 所需 XeTeX 字符类与字形度量原语；追加在尾部，保持既有 .fmt 原语编号不重排。
+    XeTeXCharClass,
+    XeTeXInterCharToks,
+    XeTeXCharGlyph,
+    XeTeXGlyphBounds,
 }

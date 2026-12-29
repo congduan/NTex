@@ -2266,12 +2266,11 @@ fn let_equals_absorbs_cat10_token_source_is_next_token() {
         "\\relax"
     );
     // cat10 token 被吸收的直接证据：源错拿紧随其后的字母 `Q`（若按
-    // "spacer 别名"语义则此处应是 blank space）。NTex 的 `\meaning` 对
-    // 字符槽渲染成 chardef 形态 `\char"51`（GT="the character Q"，
-    // KNOWN-SIMPLIFICATIONS §6 已登记的显示面二阶偏差，不追）
+    // "spacer 别名"语义则此处应是 blank space）；区分 \let 与 \chardef 后
+    // 对齐 TeX GT 输出 `"the letter Q"`。
     assert_eq!(
         expand("\\catcode`\\~=10 \\let\\sp~ Q\\meaning\\sp").unwrap(),
-        "\\char\"51"
+        "the letter Q"
     );
     // 吸收律不影响后续数字扫描（对照 char_space_slot 锁：真 spacer 槽才走该臂）
     assert_eq!(

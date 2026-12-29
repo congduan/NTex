@@ -76,6 +76,18 @@ pub trait FontLoader: std::fmt::Debug {
     fn char_code_limit(&mut self, _font: u32) -> u32 {
         255
     }
+
+    /// XeTeX `\XeTeXcharglyph`：原生 OTF 字体返回字符字形号（缺失为 0）；
+    /// 非原生字体（TFM/nullfont）返回 `None`。
+    fn char_glyph(&mut self, _font: u32, _ch: u32) -> Option<u32> {
+        None
+    }
+
+    /// XeTeX `\XeTeXglyphbounds <edge 1..=4> <gid>`：原生 OTF 字体返回按当前
+    /// 缩放字号换算的字形边界（sp）；非原生字体返回 `None`。
+    fn glyph_bound(&mut self, _font: u32, _edge: u8, _gid: u32) -> Option<i64> {
+        None
+    }
 }
 
 /// 默认加载器：未安装时 `\font` 报错（提示安装排版层加载器）。

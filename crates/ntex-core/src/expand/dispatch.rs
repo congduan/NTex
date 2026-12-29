@@ -155,7 +155,9 @@ impl Expander {
                 // ——先开段、注入 `\everypar`、再回放触发 token。不可回放触发
                 // token 的 `\indent`/`\noindent`（`start_par` 臂直接消费）。
                 // 门禁 `\everypar` 非空：plain/TRIP 从不设它 → 行为逐字节不变。
-                if !self.everypar_toks.is_empty() && self.sink.par_begin_imminent() {
+                if (!self.everypar_toks.is_empty() || self.xetex_interchar_active())
+                    && self.sink.par_begin_imminent()
+                {
                     if let Some((indented, back_input)) = self.par_trigger_kind(tok) {
                         self.sink.par_begin(indented)?;
                         if back_input {
@@ -164,14 +166,26 @@ impl Expander {
                         // 后压 = 先展开：`\everypar` 在触发 token 之前落列表
                         // （LaTeX 段落钩子机器 `\box_gset_to_last` 取缩进盒时，
                         // 水平列表里必须只有缩进盒）。
-                        let items: Vec<(Token, bool)> =
-                            self.everypar_toks.iter().map(|t| (*t, false)).collect();
-                        self.push_frame(InputFrame::TokenList {
-                            items: Arc::from(items),
-                            pos: 0,
-                        });
+                        if !self.everypar_toks.is_empty() {
+                            let items: Vec<(Token, bool)> =
+                                self.everypar_toks.iter().map(|t| (*t, false)).collect();
+                            self.push_frame(InputFrame::TokenList {
+                                items: Arc::from(items),
+                                pos: 0,
+                            });
+                        }
                         return Ok(true);
                     }
+                }
+                let interchar_done = self.last_fetched_interchar_done;
+                if !self.expand_only && self.xetex_interchar_active() {
+                    if !matches!(self.sink.mode_code(), 2 | 5) {
+                        self.xetex_prev_char_class = XETEX_BOUNDARY_CLASS;
+                    } else if self.maybe_fire_xetex_interchar(tok, interchar_done)? {
+                        return Ok(true);
+                    }
+                } else {
+                    self.xetex_prev_char_class = XETEX_BOUNDARY_CLASS;
                 }
                 self.process_token(tok)?;
                 // 非组盒子原语（\copy 等）作为 \moveleft 参数：执行完恢复追踪
@@ -180,6 +194,108 @@ impl Expander {
                     self.trace_suppress_defer = false;
                 }
                 Ok(true)
+            }
+        }
+    }
+
+    /// XeTeX `\XeTeXinterchartoks` 当前是否处于激活态（快速门控：PdfTeX 与未设表零开销）。
+    fn xetex_interchar_active(&self) -> bool {
+        self.registers.count(XETEX_INTERCHAR_TOKEN_STATE_REG) > 0
+            && !self.xetex_interchartoks.is_empty()
+    }
+
+    /// XeTeX 水平模式字符类转移拦截（对齐 `xetex.web` inter-char token 注入语义）。
+    ///
+    /// 返回 `Ok(true)` 表示已注入对应类对的 token 列表并将原 token 标记回推，
+    /// 主循环应先执行注入内容；返回 `Ok(false)` 表示直接执行当前 token。
+    fn maybe_fire_xetex_interchar(&mut self, tok: Token, interchar_done: bool) -> Result<bool> {
+        enum InterCharKind {
+            Expandable,
+            Char(u32),
+            Boundary,
+        }
+        let kind = match tok.kind() {
+            TokenKind::Char => match tok.catcode() {
+                Some(Catcode::Letter | Catcode::Other) => {
+                    InterCharKind::Char(tok.charcode().unwrap_or(0))
+                }
+                _ => InterCharKind::Boundary,
+            },
+            TokenKind::ControlSeq => {
+                let mut id = tok.csid().expect("ControlSeq 必有 csid");
+                let mut hops = 0u8;
+                loop {
+                    match self.eqtb.slot(id) {
+                        EqSlot::Alias(t) if hops < 64 => {
+                            id = *t;
+                            hops += 1;
+                        }
+                        EqSlot::Macro(_) => break InterCharKind::Expandable,
+                        EqSlot::Primitive(p) if p.is_expandable() => {
+                            break InterCharKind::Expandable;
+                        }
+                        EqSlot::Char {
+                            catcode: Catcode::Letter | Catcode::Other,
+                            charcode,
+                            ..
+                        } => break InterCharKind::Char(*charcode),
+                        _ => break InterCharKind::Boundary,
+                    }
+                }
+            }
+            _ => InterCharKind::Boundary,
+        };
+        match kind {
+            InterCharKind::Expandable => Ok(false),
+            InterCharKind::Char(ch) => {
+                let c2 = self.xetex_charclasses.get(&ch).copied().unwrap_or(0);
+                if interchar_done {
+                    self.xetex_prev_char_class = c2;
+                    return Ok(false);
+                }
+                let c1 = self.xetex_prev_char_class;
+                if let Some(toks) = self.xetex_interchartoks.get(&(c1, c2)).cloned() {
+                    if !toks.is_empty() {
+                        self.xetex_prev_char_class = XETEX_BOUNDARY_CLASS;
+                        self.push_frame(InputFrame::InterCharDone { tok });
+                        let items: Vec<(Token, bool)> =
+                            toks.iter().map(|t| (*t, false)).collect();
+                        self.push_frame(InputFrame::TokenList {
+                            items: Arc::from(items),
+                            pos: 0,
+                        });
+                        return Ok(true);
+                    }
+                }
+                self.xetex_prev_char_class = c2;
+                Ok(false)
+            }
+            InterCharKind::Boundary => {
+                if interchar_done {
+                    self.xetex_prev_char_class = XETEX_BOUNDARY_CLASS;
+                    return Ok(false);
+                }
+                let c1 = self.xetex_prev_char_class;
+                self.xetex_prev_char_class = XETEX_BOUNDARY_CLASS;
+                if c1 != XETEX_BOUNDARY_CLASS {
+                    if let Some(toks) = self
+                        .xetex_interchartoks
+                        .get(&(c1, XETEX_BOUNDARY_CLASS))
+                        .cloned()
+                    {
+                        if !toks.is_empty() {
+                            self.push_frame(InputFrame::InterCharDone { tok });
+                            let items: Vec<(Token, bool)> =
+                                toks.iter().map(|t| (*t, false)).collect();
+                            self.push_frame(InputFrame::TokenList {
+                                items: Arc::from(items),
+                                pos: 0,
+                            });
+                            return Ok(true);
+                        }
+                    }
+                }
+                Ok(false)
             }
         }
     }
@@ -239,7 +355,9 @@ impl Expander {
                     // "l.N …" 留 M1-13 后续细化）。
                     EqSlot::Undefined => SlotAction::Undefined(self.intern.name(csid).to_owned()),
                     EqSlot::Alias(target) => SlotAction::Alias(*target),
-                    EqSlot::Char { catcode, charcode } => SlotAction::Char {
+                    EqSlot::Char {
+                        catcode, charcode, ..
+                    } => SlotAction::Char {
                         catcode: *catcode,
                         charcode: *charcode,
                     },

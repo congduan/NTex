@@ -1055,7 +1055,10 @@ impl Expander {
     /// （L9342/L9402）→ 字符别名 cs 只有 mac_param 语义生效。
     fn resolve_let_param_char_alias(&self, tok: Token) -> Token {
         if let Some(csid) = tok.csid() {
-            if let EqSlot::Char { catcode, charcode } = self.eqtb.slot(csid) {
+            if let EqSlot::Char {
+                catcode, charcode, ..
+            } = self.eqtb.slot(csid)
+            {
                 if *catcode == Catcode::Parameter {
                     return Token::char(*catcode, *charcode);
                 }

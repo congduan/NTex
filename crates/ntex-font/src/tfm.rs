@@ -211,6 +211,41 @@ impl FontMetrics {
         self.char_metrics_opt(charcode).is_some()
     }
 
+    /// XeTeX `\XeTeXcharglyph`：原生 OTF 字体返回字符字形号（缺失为 0）；
+    /// 非原生字体（TFM）返回 `None`。
+    pub fn char_glyph(&self, charcode: u32) -> Option<u32> {
+        if !self.unicode_native {
+            return None;
+        }
+        let ch = char::from_u32(charcode)?;
+        let otf = crate::otf::registered_otf_font(&self.name)?;
+        Some(u32::from(otf.glyph_index(ch).unwrap_or(0)))
+    }
+
+    /// XeTeX `\XeTeXglyphbounds <edge 1..=4> <gid>`：原生 OTF 字体按当前缩放
+    /// 字号换算字形边界（sp）；非原生字体返回 `None`。
+    pub fn glyph_bound(&self, edge: u8, gid: u32) -> Option<i64> {
+        if !self.unicode_native {
+            return None;
+        }
+        let otf = crate::otf::registered_otf_font(&self.name)?;
+        let Ok(gid16) = u16::try_from(gid) else {
+            return Some(0);
+        };
+        let Some((val, upem)) = otf.glyph_bound_units(edge, gid16) else {
+            return Some(0);
+        };
+        let eff_sp = (i128::from(self.design_size_sp) * i128::from(self.scale) + (1 << 19)) >> 20;
+        let upem = i128::from(upem);
+        let n = i128::from(val) * eff_sp;
+        let sp = if n >= 0 {
+            ((n + upem / 2) / upem) as i64
+        } else {
+            -(((-n) + upem / 2) / upem) as i64
+        };
+        Some(sp)
+    }
+
     /// 词间空白胶水（space / space_stretch / space_shrink）。
     pub fn space_glue(&self) -> Glue {
         Glue::new(self.space, self.space_stretch, self.space_shrink)

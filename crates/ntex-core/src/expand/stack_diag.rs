@@ -159,6 +159,7 @@ impl Expander {
             InputFrame::TokenList { .. } => "TokenList",
             InputFrame::MacroArg { .. } => "MacroArg",
             InputFrame::One { .. } => "One",
+            InputFrame::InterCharDone { .. } => "InterCharDone",
             InputFrame::OutputRoutine { .. } => "OutputRoutine",
             InputFrame::AlignU { .. } => "AlignU",
             InputFrame::AlignV { .. } => "AlignV",
@@ -175,6 +176,7 @@ impl Expander {
             InputFrame::TokenList { items, .. } => ("TokenList", self.render_pairs_head(items, 8)),
             InputFrame::MacroArg { items, .. } => ("MacroArg", self.render_pairs_head(items, 8)),
             InputFrame::One { tok, .. } => ("One", self.render_token(*tok)),
+            InputFrame::InterCharDone { tok } => ("InterCharDone", self.render_token(*tok)),
             InputFrame::OutputRoutine { items, .. } => {
                 ("OutputRoutine", self.render_pairs_head(items, 8))
             }
@@ -214,6 +216,9 @@ impl Expander {
             }
             InputFrame::MacroArg { items, pos } => self.render_pair_frame("MacroArg", items, *pos),
             InputFrame::One { tok, .. } => format!("One[{}]", self.render_token(*tok)),
+            InputFrame::InterCharDone { tok } => {
+                format!("InterCharDone[{}]", self.render_token(*tok))
+            }
             InputFrame::OutputRoutine { items, pos } => {
                 self.render_pair_frame("OutputRoutine", items, *pos)
             }

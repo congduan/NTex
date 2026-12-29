@@ -134,6 +134,38 @@ impl Expander {
         }
     }
 
+    /// 全局 `\XeTeXcharclass` 赋值使同码位旧保存项失效（tex.web retaining）。
+    fn invalidate_saved_xetex_charclass(&mut self, code: u32) {
+        for (_, saved) in &mut self.save_stack {
+            if let SavedValue::XeTeXCharClass {
+                code: old,
+                retained,
+                ..
+            } = saved
+            {
+                if *old == code {
+                    *retained = true;
+                }
+            }
+        }
+    }
+
+    /// 全局 `\XeTeXinterchartoks` 赋值使同类对旧保存项失效（tex.web retaining）。
+    fn invalidate_saved_xetex_interchartoks(&mut self, pair: (u16, u16)) {
+        for (_, saved) in &mut self.save_stack {
+            if let SavedValue::XeTeXInterCharToks {
+                pair: old,
+                retained,
+                ..
+            } = saved
+            {
+                if *old == pair {
+                    *retained = true;
+                }
+            }
+        }
+    }
+
     /// 寄存器赋值压栈（tex.web eq_word_define 同构）：组内局部 → 保存旧值；
     /// 全局 → 先使同槽旧条目失效（retaining）。
     fn save_register_for_assign(&mut self, kind: RegKind, idx: usize, global: bool) {
@@ -734,25 +766,38 @@ impl Expander {
                         self.mathcodes.get(&u32::from(byte)).copied().unwrap_or(0x8000),
                     )))
                 }
+                Primitive::XeTeXCharClass => Ok(emit_count(self.query_xetex_charclass()?)),
+                Primitive::XeTeXInterCharToks => {
+                    Ok(self.query_xetex_interchartoks()?.to_vec())
+                }
+                Primitive::XeTeXCharGlyph => Ok(emit_count(self.query_xetex_charglyph()?)),
+                Primitive::XeTeXGlyphBounds => Ok(emit_dimen(self.query_xetex_glyphbounds()?)),
                 // \the\lccode<char>：字符的小写码
                 Primitive::LcCode => {
-                    let byte = self.scan_char_code()?;
-                    let byte =
-                        u8::try_from(byte).map_err(|_| Error::invalid_input("\\lccode 字符码越界"))?;
-                    Ok(emit_count(self.lccodes[byte as usize]))
+                    let code = self.scan_char_code()?;
+                    let utf8 = self.params.misc[crate::param::MISC_UTF_INPUT_MODE] == 1;
+                    let max_code = if utf8 {
+                        crate::font::UNICODE_MAX_CHARCODE as i64
+                    } else {
+                        255
+                    };
+                    if !(0..=max_code).contains(&code) {
+                        return Err(Error::invalid_input("\\lccode 字符码越界"));
+                    }
+                    Ok(emit_count(self.get_lccode(code as u32)))
                 }
-                // 第二十刀（utf8.def l.148-154 `\uccode`\noexpand\~=\the\uccode`\~`）：
-                // `\the` 补 uc/sf code 读臂——tex.web scan_something_internal 的
-                // uc_code/sf_code 分支都是合法 `\the` 内部量（cat_code 臂已在
-                // 上方 ETRIP 冲刺批次）。此前缺臂使 utf8.def 预载的
-                // `\edef\reserved@a{…\the\uccode`\~…}` 落 `_ =>` 兜底错误，
-                // 格式引导止步 l.22586（latex.ltx utf8 区，残留 \reserved@a
-                // 半载 edef 现场）。
                 Primitive::Uccode => {
-                    let byte = self.scan_char_code()?;
-                    let byte =
-                        u8::try_from(byte).map_err(|_| Error::invalid_input("\\uccode 字符码越界"))?;
-                    Ok(emit_count(self.uccodes[byte as usize]))
+                    let code = self.scan_char_code()?;
+                    let utf8 = self.params.misc[crate::param::MISC_UTF_INPUT_MODE] == 1;
+                    let max_code = if utf8 {
+                        crate::font::UNICODE_MAX_CHARCODE as i64
+                    } else {
+                        255
+                    };
+                    if !(0..=max_code).contains(&code) {
+                        return Err(Error::invalid_input("\\uccode 字符码越界"));
+                    }
+                    Ok(emit_count(self.get_uccode(code as u32)))
                 }
                 Primitive::SfCode => {
                     let byte = self.scan_char_code()?;
@@ -760,9 +805,32 @@ impl Expander {
                         u8::try_from(byte).map_err(|_| Error::invalid_input("\\sfcode 字符码越界"))?;
                     Ok(emit_count(i64::from(self.sfcodes[byte as usize])))
                 }
-                // \the\font：当前字体选择器（expander 侧无排版状态——NTex 简化返回
-                // 空；trip.tex L30 `\showthe\font`，trip.log 参考为 preload 场景跳过）
-                Primitive::Font => Ok(Vec::new()),
+                // \the\font：当前字体选择器 cs token（tex.web `the_toks` cur_font 臂）。
+                // xeCJK `\xeCJK_font_gset_to_current:N` 以 `\expandafter\aux\the\font#1`
+                // 捕获当前字体；此前返回空导致 `#2` 错抓 `\group_end:` 并全局覆写。
+                Primitive::Font => {
+                    let csid = if self.cur_font == 0 {
+                        self.intern.intern("nullfont")
+                    } else if let Some(name) = self
+                        .font_cs_names
+                        .get(self.cur_font as usize)
+                        .and_then(|s| s.clone())
+                    {
+                        let id = self.intern.intern(&name);
+                        if matches!(self.eqtb.slot(id), EqSlot::Font(f) if *f == self.cur_font) {
+                            id
+                        } else {
+                            let fid = self.intern.intern(&format!("\u{0}F{}", self.cur_font));
+                            self.eqtb.set_font(fid, self.cur_font);
+                            fid
+                        }
+                    } else {
+                        let fid = self.intern.intern(&format!("\u{0}F{}", self.cur_font));
+                        self.eqtb.set_font(fid, self.cur_font);
+                        fid
+                    };
+                    Ok(vec![Token::control_sequence(csid)])
+                }
                 // \\the\\output：输出例程 token 列表（trip.tex L60 `\\message{\\the\\output...}`）
                 Primitive::Output => Ok(self.output_toks.clone().unwrap_or_default().to_vec()),
                 // \\the\\interlinepenalties<idx> 等：惩罚数组元素（越界 → 0；
@@ -1245,6 +1313,49 @@ impl Expander {
             SavedValue::PenaltyArray { kind, prev } => {
                 if (kind as usize) < self.penalty_arrays.len() {
                     self.penalty_arrays[kind as usize] = prev;
+                }
+            }
+            SavedValue::XeTeXCharClass {
+                code,
+                prev,
+                retained,
+            } => {
+                if !retained {
+                    if prev == 0 {
+                        self.xetex_charclasses.remove(&code);
+                    } else {
+                        self.xetex_charclasses.insert(code, prev);
+                    }
+                }
+            }
+            SavedValue::XeTeXInterCharToks {
+                pair,
+                prev,
+                retained,
+            } => {
+                if !retained {
+                    match prev {
+                        Some(toks) => {
+                            self.xetex_interchartoks.insert(pair, toks);
+                        }
+                        None => {
+                            self.xetex_interchartoks.remove(&pair);
+                        }
+                    }
+                }
+            }
+            SavedValue::UnicodeLcCode { code, prev } => {
+                if prev == 0 {
+                    self.unicode_lccodes.remove(&code);
+                } else {
+                    self.unicode_lccodes.insert(code, prev);
+                }
+            }
+            SavedValue::UnicodeUcCode { code, prev } => {
+                if prev == 0 {
+                    self.unicode_uccodes.remove(&code);
+                } else {
+                    self.unicode_uccodes.insert(code, prev);
                 }
             }
         }

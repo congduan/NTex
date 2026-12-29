@@ -49,32 +49,58 @@ fn decode_utf8_char(bytes: &[u8], pos: usize) -> Option<(u32, usize)> {
     None
 }
 
-/// `^^` 转义解码（TeXbook p.45）：`pos` 指向第一个 `^`（catcode 7）。
+/// `^^` / XeTeX `^^^^`..`^^^^^^` 转义解码（TeXbook p.45 + XeTeX Unicode 扩展）：
+/// `pos` 指向第一个 `^`（catcode 7）。
 ///
-/// 命中 `^^` 时消费字节并返回解码后的字符码：
-/// - 后随两位十六进制数字（`^^5e`）→ 按十六进制取值；
-/// - 否则单字符规则：字符码 <64 加 64，64..=127 减 64（如 `^^A`→1、`^^@`→0、`^^?`→127）。
-///
-/// 十六进制对仅限小写 `a`-`f` 与 `0`-`9`（pdfTeX 实测：`^^Ab`→字符1+'b'、
-/// `^^A0`→字符1+'0'，大写 A-F 不参与配对）；`^^a`（后随非 hex）→ 97-64=33。
+/// - `utf8_input == true` 时优先匹配 XeTeX 6/5/4 个 `^` + 等量小写十六进制数
+///   （`^^^^^^xxxxxx` ≤ 0x10FFFF、`^^^^^xxxxx`、`^^^^xxxx`），用于 `xeCJK` 等
+///   Unicode 宏包（如 `^^^^ac00`、`^^^^^20000`）；
+/// - 其余情形按经典 TeX82 `^^xx`（两位小写 hex）或单字符规则解码。
 ///
 /// 非 `^^` 情形返回 `None` 且不消费任何字节。
-fn decode_circumflex(bytes: &[u8], pos: &mut usize, catcodes: &CatcodeTable) -> Option<u8> {
-    // 第一个 `^` 必须 catcode 7（superscript），第二个仅按字符码 94 匹配（tex.web 同规则）
+fn decode_circumflex(
+    bytes: &[u8],
+    pos: &mut usize,
+    catcodes: &CatcodeTable,
+    utf8_input: bool,
+) -> Option<u32> {
+    // 第一个 `^` 必须 catcode 7（superscript），其余按字符码 94 匹配（tex.web 同规则）
     if catcodes.get(*bytes.get(*pos)?) != Catcode::Superscript {
         return None;
     }
     if *bytes.get(*pos + 1)? != b'^' {
         return None;
     }
-    let x = *bytes.get(*pos + 2)?;
-    let hex = |b: u8| -> Option<u8> {
+    let hex = |b: u8| -> Option<u32> {
         match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'0'..=b'9' => Some(u32::from(b - b'0')),
+            b'a'..=b'f' => Some(u32::from(b - b'a' + 10)),
             _ => None,
         }
     };
+    if utf8_input {
+        for n in [6usize, 5, 4] {
+            if let Some(slice) = bytes.get(*pos..*pos + 2 * n) {
+                if slice[..n].iter().all(|&b| b == b'^') {
+                    let mut val = 0u32;
+                    let mut ok = true;
+                    for &d in &slice[n..] {
+                        if let Some(h) = hex(d) {
+                            val = (val << 4) | h;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok && val <= 0x10_FFFF {
+                        *pos += 2 * n;
+                        return Some(val);
+                    }
+                }
+            }
+        }
+    }
+    let x = *bytes.get(*pos + 2)?;
     // 十六进制对：^^5e → 0x5E
     if let (Some(hi), Some(&lo)) = (hex(x), bytes.get(*pos + 3)) {
         if let Some(lo) = hex(lo) {
@@ -84,13 +110,13 @@ fn decode_circumflex(bytes: &[u8], pos: &mut usize, catcodes: &CatcodeTable) -> 
     }
     // 单字符规则
     *pos += 3;
-    Some(if x < 64 {
+    Some(u32::from(if x < 64 {
         x + 64
     } else if x < 128 {
         x - 64
     } else {
         x
-    })
+    }))
 }
 
 /// 预建行起始偏移表（第 k 项 = 第 k+1 行的字节偏移；恒含 0）。
@@ -216,8 +242,8 @@ pub fn scan_token(
                     && catcodes.get(c0) == Catcode::Superscript
                     && bytes.get(*pos + 1) == Some(&b'^')
                 {
-                    if let Some(d) = decode_circumflex(bytes, pos, catcodes) {
-                        first_cp = d as u32;
+                    if let Some(d) = decode_circumflex(bytes, pos, catcodes, utf8_input) {
+                        first_cp = d;
                         first_len = 0; // decode_circumflex 已消费字节
                     }
                 } else if utf8_input && c0 >= 0x80 {
@@ -255,9 +281,19 @@ pub fn scan_token(
                         {
                             // ^^ 转义：解码后若 cat 11（letter）则并入控制词名
                             let mut dpos = i;
-                            if let Some(d) = decode_circumflex(bytes, &mut dpos, catcodes) {
-                                if catcodes.get(d).is_letter() {
-                                    name.push(d);
+                            if let Some(d) =
+                                decode_circumflex(bytes, &mut dpos, catcodes, utf8_input)
+                            {
+                                if catcodes.get_codepoint(d).is_letter() {
+                                    if let Ok(b_u8) = u8::try_from(d) {
+                                        name.push(b_u8);
+                                    } else {
+                                        let c = char::from_u32(d).unwrap_or('\u{FFFD}');
+                                        let mut tmp = [0u8; 4];
+                                        name.extend_from_slice(
+                                            c.encode_utf8(&mut tmp).as_bytes(),
+                                        );
+                                    }
                                     i = dpos;
                                     continue;
                                 }
@@ -350,7 +386,7 @@ pub fn scan_token(
                     && b == b'^'
                     && bytes.get(*pos + 1) == Some(&b'^')
                 {
-                    if let Some(d) = decode_circumflex(bytes, pos, catcodes) {
+                    if let Some(d) = decode_circumflex(bytes, pos, catcodes, utf8_input) {
                         // tex.web ^^ 置换后 `goto reswitch`：按**新字符**的 catcode
                         // 完整重新分派。此前只重取 catcode 落进下方内层 match，而内层
                         // 没有 Comment/Ignored/Invalid 三个「不产 token」臂——^^ 产物
@@ -362,7 +398,7 @@ pub fn scan_token(
                         // （^^ 产物为 Escape 的全重入不在本臂——`\` 只能经不可打印
                         // 字符产生，现实文件不可达，见 control-word 续读循环的自然
                         // reswitch。）
-                        match catcodes.get(d) {
+                        match catcodes.get_codepoint(d) {
                             // `^^` 的结果也可能是 escape（TRIP：先把 DEL 改成
                             // escape，再以 `^^?trip` 选择字体）。tex.web 的
                             // `reswitch` 会从这个新 escape 重新扫描控制序列；不能
@@ -388,7 +424,7 @@ pub fn scan_token(
                                 }
                                 // 控制符号沿下方普通字符路径处理；这里不消费
                                 // 后继字符，避免改变 active/行尾的既有分派。
-                                ch = d as u32;
+                                ch = d;
                                 cat = Catcode::Escape;
                             }
                             // 注释：吞到物理行尾（含行尾字节，LF 字节身份终止），
@@ -408,10 +444,10 @@ pub fn scan_token(
                             Catcode::Ignored => continue,
                             // 无效字符：消费并回报（外层 Invalid 臂同语义，可恢复）。
                             Catcode::Invalid => {
-                                return Err(Error::invalid_character(d));
+                                return Err(Error::invalid_character(d as u8));
                             }
                             ncat => {
-                                ch = d as u32;
+                                ch = d;
                                 cat = ncat;
                             }
                         }

@@ -3,6 +3,7 @@ use super::*;
 impl Expander {
     /// 取下一个 token；返回 `(token, noexpand)`。输入耗尽或越过读取下限返回 None。
     pub(super) fn fetch(&mut self) -> Result<Option<(Token, bool)>> {
+        self.last_fetched_interchar_done = false;
         let guard_limit = bytecode_guard_limit();
         let mut dispatches = 0u64;
         loop {
@@ -261,6 +262,12 @@ impl Expander {
                     self.stack.pop();
                     return Ok(Some((t, ne)));
                 }
+                InputFrame::InterCharDone { tok } => {
+                    let t = *tok;
+                    self.stack.pop();
+                    self.last_fetched_interchar_done = true;
+                    return Ok(Some((t, false)));
+                }
                 InputFrame::OutputRoutine { items, pos } => {
                     if *pos >= items.len() {
                         // 例程帧耗尽：关隐式组（恢复例程内赋值），复位输出例程
@@ -340,6 +347,7 @@ impl Expander {
             //   钩子（tex.web 只排除 v_template，此处从保守侧一并对齐排除）。
             InputFrame::Source { .. }
             | InputFrame::One { .. }
+            | InputFrame::InterCharDone { .. }
             | InputFrame::OutputRoutine { .. }
             | InputFrame::AlignU { .. }
             | InputFrame::AlignV { .. } => false,
@@ -439,6 +447,7 @@ impl Expander {
                             format!("Macro({},{}tok)", name, body.len())
                         }
                         InputFrame::One { .. } => "One".to_string(),
+                        InputFrame::InterCharDone { .. } => "InterCharDone".to_string(),
                         InputFrame::OutputRoutine { items, .. } => {
                             format!("OutputRoutine({}tok)", items.len())
                         }

@@ -877,6 +877,7 @@ impl Expander {
             TokenKind::Char => MeaningKey::Char {
                 catcode: tok.catcode().expect("字符 token 必有 catcode"),
                 charcode: tok.charcode().expect("字符 token 必有 charcode"),
+                char_given: false,
             },
             TokenKind::ControlSeq => self.ifx_meaning(tok, noexpand),
             _ => MeaningKey::Undefined,
@@ -924,7 +925,15 @@ impl Expander {
                 outer: m.value.outer,
             },
             EqSlot::Primitive(p) => MeaningKey::Primitive(p),
-            EqSlot::Char { catcode, charcode } => MeaningKey::Char { catcode, charcode },
+            EqSlot::Char {
+                catcode,
+                charcode,
+                char_given,
+            } => MeaningKey::Char {
+                catcode,
+                charcode,
+                char_given,
+            },
             EqSlot::Alias(t) => MeaningKey::Alias(t),
             EqSlot::Font(font) => MeaningKey::Font(font),
             EqSlot::Register(k, n) => MeaningKey::Register(k, n),
@@ -1021,7 +1030,12 @@ impl Expander {
                     // \c_space_token) still supplies that character to \if
                     // and \ifcat. Treating it as the relax/256 sentinel makes
                     // \if\noexpand\c_space_token\noexpand\some_macro true.
-                    if let Some(EqSlot::Char { catcode, charcode }) = self.resolve_slot(csid) {
+                    if let Some(EqSlot::Char {
+                        catcode,
+                        charcode,
+                        char_given: false,
+                    }) = self.resolve_slot(csid)
+                    {
                         return Ok((Some(charcode), Some(catcode)));
                     }
                     return Ok((None, None));
@@ -1148,10 +1162,13 @@ impl Expander {
                 // 判假（pdfTeX GT th8 探针 2026-09-15 钉死，chardef_texweb_
                 // semantics 测试锁）。`\let\cs=.`（let-to-other）暂时同待遇，
                 // 与 chardef 在槽内不可分（第二十七轮遗留）。
-                if let Some(EqSlot::Char { catcode, charcode }) = self.resolve_slot(csid) {
-                    if catcode != Catcode::Other {
-                        return Ok((Some(charcode), Some(catcode)));
-                    }
+                if let Some(EqSlot::Char {
+                    catcode,
+                    charcode,
+                    char_given: false,
+                }) = self.resolve_slot(csid)
+                {
+                    return Ok((Some(charcode), Some(catcode)));
                 }
                 return Ok((None, None));
             }

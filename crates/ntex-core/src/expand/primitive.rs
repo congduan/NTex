@@ -228,6 +228,10 @@ impl Expander {
             Primitive::DelCode => self.exec_delcode(),
             Primitive::MathCode => self.exec_mathcode(),
             Primitive::Umathcode => self.exec_umathcode(),
+            Primitive::XeTeXCharClass => self.exec_xetex_charclass(),
+            Primitive::XeTeXInterCharToks => self.exec_xetex_interchartoks(),
+            Primitive::XeTeXCharGlyph => self.exec_xetex_readonly_query("XeTeXcharglyph"),
+            Primitive::XeTeXGlyphBounds => self.exec_xetex_readonly_query("XeTeXglyphbounds"),
             Primitive::SkewChar => self.exec_skewchar(),
             Primitive::FontName => self.exec_fontname(),
             Primitive::TextFont | Primitive::ScriptFont | Primitive::ScriptScriptFont => {
@@ -494,29 +498,49 @@ impl Expander {
     /// TRIP：`\uccode<char>=<num>`：设置字符的大写码（tex.web assign_int；
     /// trip.tex l.211 `\uccode`m=`A`）。语义与 `\lccode` 一致。
     fn exec_uccode(&mut self) -> Result<()> {
-        let mut byte = self.scan_char_code()?;
-        if !(0..=255).contains(&byte) {
+        let mut code = self.scan_char_code()?;
+        let utf8 = self.params.misc[crate::param::MISC_UTF_INPUT_MODE] == 1;
+        let max_code = if utf8 {
+            crate::font::UNICODE_MAX_CHARCODE as i64
+        } else {
+            255
+        };
+        if !(0..=max_code).contains(&code) {
             let mut msg = "! Improper \\uccode.\n".to_string();
             if let Some((n, line)) = self.error_context() {
                 msg.push_str(&format!("l.{n} {line}\n"));
             }
             let _ = self.sink.write16(msg);
-            byte = 0;
+            code = 0;
         }
-        let byte = byte as u8;
         self.expect_equals()?;
         let value = self.scan_number()?;
         let global = self.is_global();
-        if !global && self.group_level > 0 {
-            self.save_stack.push((
-                self.group_level,
-                SavedValue::UcCode {
-                    byte,
-                    prev: self.uccodes[byte as usize],
-                },
-            ));
+        if code <= 255 {
+            let byte = code as u8;
+            if !global && self.group_level > 0 {
+                self.save_stack.push((
+                    self.group_level,
+                    SavedValue::UcCode {
+                        byte,
+                        prev: self.uccodes[byte as usize],
+                    },
+                ));
+            }
+            self.uccodes[byte as usize] = value;
+        } else {
+            let cp = code as u32;
+            let prev = self.unicode_uccodes.get(&cp).copied().unwrap_or(0);
+            if !global && self.group_level > 0 {
+                self.save_stack
+                    .push((self.group_level, SavedValue::UnicodeUcCode { code: cp, prev }));
+            }
+            if value == 0 {
+                self.unicode_uccodes.remove(&cp);
+            } else {
+                self.unicode_uccodes.insert(cp, value);
+            }
         }
-        self.uccodes[byte as usize] = value;
         self.finish_assignment();
         Ok(())
     }
@@ -543,66 +567,51 @@ impl Expander {
             TokenKind::Char => meaning(tok, &self.intern),
             TokenKind::ControlSeq => {
                 let csid = tok.csid().expect("ControlSeq 必有 csid");
+                let esc = self.escape_char_str();
                 match self.eqtb.slot(csid).clone() {
                     EqSlot::Undefined => "undefined".to_owned(),
                     // tex.web print_cmd_chr：原语槽打印规范名（`\meaning\a`，
                     // `\let\a\else` → `\else`，非 `\a`——见 primitive_name 注释）
-                    EqSlot::Primitive(p) => format!("\\{}", primitive_name(p)),
+                    EqSlot::Primitive(p) => format!("{esc}{}", primitive_name(p)),
                     EqSlot::Macro(m) => {
-                        // tex.web print_cmd_chr `call` 臂（L23707 `print("macro")`）
-                        // + print_meaning（L6324-6327）：`macro:` 后接
-                        // **token_show(参数文本)** 再接 `->` + 宏体。参数文本含
-                        // 定界符与 `#n`（`\gdef\if@12{}` 的 `if`、`\def\a#1#2`
-                        // 的 `#1#2`）——此前只渲染 `#n`，定界符丢失：
-                        // `\uppercase{\gdef\if@12{}}` 的 `\meaning\if@` 误报
-                        // `macro:->`（pdfTeX 为 `macro:if->`）。
                         let params = detok_tokens(&m.value.params.text, &self.intern, &self.catcodes);
                         let body = detok_tokens(&m.value.body, &self.intern, &self.catcodes);
-                        // tex.web print_meaning：前缀按 protected、long、outer 排列。
-                        // expl3 `\cs_generate_variant`
-                        // 的变体构造器选型（`\__cs_generate_variant:N`：
-                        // meaning 前缀含 "pr" → `\cs_new_protected:Npe`，否则
-                        // `\cs_new:Npe`）读的正是此前缀——缺它则全部变体
-                        // 降级为非保护宏：`\tl_const:Ne` 在 `\expanded` 内被
-                        // 展开，`\char_generate:nn` 查表守卫 `\exp_not:N \or:`
-                        // 残留进 `\c__char_*_tl`，latex.ltx l.9386 触发
-                        // Illegal parameter number。
-                        let head = format!(
-                            "{}{}{}{}macro:",
-                            if m.value.protected { "\\protected" } else { "" },
-                            if m.value.params.long { "\\long" } else { "" },
-                            if m.value.outer { "\\outer" } else { "" },
-                            if m.value.protected || m.value.params.long || m.value.outer { " " } else { "" },
-                        );
+                        let mut head = String::new();
+                        if m.value.protected {
+                            head.push_str(&esc);
+                            head.push_str("protected");
+                        }
+                        if m.value.params.long {
+                            head.push_str(&esc);
+                            head.push_str("long");
+                        }
+                        if m.value.outer {
+                            head.push_str(&esc);
+                            head.push_str("outer");
+                        }
+                        if !head.is_empty() {
+                            head.push(' ');
+                        }
+                        head.push_str("macro:");
                         format!("{head}{params}->{body}")
                     }
-                    EqSlot::Char { charcode, .. } => {
-                        // tex.web print_cmd_chr char_given 臂（print_hex 带 `"`
-                        // 前缀）：\chardef 绑定显示 \char"<十六进制>，不按字符
-                        // catcode 描述——pdfTeX GT ia4 探针 2026-09-15：
-                        // \chardef\y=123 \meaning\y → `\char"7B`（旧实现印
-                        // "the character {"）。
-                        format!("\\char\"{charcode:X}")
+                    EqSlot::Char {
+                        catcode,
+                        charcode,
+                        char_given,
+                    } => {
+                        if char_given {
+                            format!("{esc}char\"{charcode:X}")
+                        } else {
+                            meaning(Token::char(catcode, charcode), &self.intern)
+                        }
                     }
-                    // tex.web print_cmd_chr set_font 臂（L23421-23428）：
-                    // `select font <font_name>`，size≠dsize 再接
-                    // ` at <size>pt`。font_names 在 \font 装载时已按该形态
-                    // 登记（primitive_font.rs：外部名 + at 规格）；nullfont
-                    // （槽 0）按 print_font_identifier 打 `nullfont`。
-                    // 残差：`scaled` 装载 tex.web 同样补 ` at <size>pt`
-                    // （size≠dsize），font_names 未含——FontLoader 无 size
-                    // 访问器，本刀不扩面。
-                    // 此前打 cs 名——expl3 \__cctab_chk_if_valid_aux 靠
-                    // meaning 含 `select font cmr10 at ` 子串判定 intarray
-                    // （intarray 的 pdfTeX 模拟 = at 规格小字号字体），
-                    // cs 名永不含该子串 → \cctab_select 判一切表非法 →
-                    // latex.ltx l.23381 \cctab_const:Nn 全簇崩。
                     EqSlot::Font(f) => {
                         format!("select font {}", self.font_meaning_name(f))
                     }
-                    EqSlot::Register(k, n) => format!("\\{}{}", reg_kind_name(k), n),
+                    EqSlot::Register(k, n) => format!("{esc}{}{n}", reg_kind_name(k)),
                     EqSlot::Stream(_, n) => format!("write{n}"),
-                    EqSlot::MathChar(code) => format!("\\mathchar\"{code:X}"),
+                    EqSlot::MathChar(code) => format!("{esc}mathchar\"{code:X}"),
                     EqSlot::Alias(_) => {
                         // \let 别名：沿链解析（防环）后显示目标槽含义
                         let mut id = csid;
@@ -708,6 +717,16 @@ impl Expander {
              I'll just pretend that you didn't ask for it.\n\
              If you're in the wrong mode, you might be able to\n\
              return to the right one by typing `I}' or `I$' or `I\\par'.\n",
+        );
+        Ok(())
+    }
+
+    /// `\XeTeXcharglyph`/`\XeTeXglyphbounds` 只读查询原语裸用报错恢复。
+    fn exec_xetex_readonly_query(&mut self, name: &str) -> Result<()> {
+        self.write_error_help_no_read_again(
+            &format!("You can't use `\\{name}' in {}.", self.sink.mode_name()),
+            "Sorry, but I'm not programmed to handle this case;\n\
+             I'll just pretend that you didn't ask for it.\n",
         );
         Ok(())
     }

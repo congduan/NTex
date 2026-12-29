@@ -17,12 +17,26 @@
 //! 是正常态，不是错误）——任何畸形输入（空文件/截断/非字体）返回
 //! `Err`，不 panic（引擎契约：任意畸形输入不 panic）。
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use ttf_parser::{Face, OutlineBuilder};
 
 use crate::tfm::FontMetrics;
+
+/// 进程级 OTF 字体缓存：按加载名保留 `Arc<OtfFont>`，供 `\XeTeXcharglyph` 与
+/// `\XeTeXglyphbounds` 按需查询真实字形索引与包围盒，不改变 `FontMetrics` 布局。
+fn otf_font_registry() -> &'static RwLock<HashMap<String, Arc<OtfFont>>> {
+    static REG: OnceLock<RwLock<HashMap<String, Arc<OtfFont>>>> = OnceLock::new();
+    REG.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// 查询已构建的 OTF 字体句柄（键为传给 `build_metrics` 的名字）。
+pub(crate) fn registered_otf_font(name: &str) -> Option<Arc<OtfFont>> {
+    otf_font_registry().read().ok()?.get(name).cloned()
+}
 
 /// OTF/TTF 解析错误（操作意图上下文内嵌于消息）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,6 +250,42 @@ impl OtfFont {
         })
     }
 
+    /// XeTeX `\XeTeXglyphbounds <edge 1..=4> <gid>` 的设计单位值与 `units_per_em`。
+    ///
+    /// 对齐真实 XeTeX 口径：1=左（`x_min`）、2=上（`y_max`）、
+    /// 3=右（`advance_width - x_max`）、4=下（`-y_min`）。无轮廓的空字形
+    /// （如空格）bbox 视作全零（右缘退化为前进宽度，其余为 0）。
+    pub fn glyph_bound_units(&self, edge: u8, gid: u16) -> Option<(i64, u16)> {
+        let face = self.face().ok()?;
+        let upem = face.units_per_em();
+        if upem == 0 {
+            return None;
+        }
+        let adv = face
+            .tables()
+            .hmtx
+            .and_then(|h| h.advance(ttf_parser::GlyphId(gid)))
+            .map(i64::from)
+            .unwrap_or(0);
+        let bbox = face
+            .outline_glyph(ttf_parser::GlyphId(gid), &mut OutlineAcc::default())
+            .map(from_ttf_rect)
+            .unwrap_or(Rect {
+                x_min: 0,
+                y_min: 0,
+                x_max: 0,
+                y_max: 0,
+            });
+        let val = match edge {
+            1 => i64::from(bbox.x_min),
+            2 => i64::from(bbox.y_max),
+            3 => adv - i64::from(bbox.x_max),
+            4 => -i64::from(bbox.y_min),
+            _ => return None,
+        };
+        Some((val, upem))
+    }
+
     /// 字形轮廓点集（二次贝塞尔；设计单位，坐标 f32）。
     pub fn glyph_outline(&self, gid: u16) -> Option<Outline> {
         let face = self.face().ok()?;
@@ -320,6 +370,9 @@ impl OtfFont {
 pub fn build_metrics(data: Vec<u8>, name: &str) -> Result<FontMetrics> {
     let font = OtfFont::from_data(data)?;
     let snap = font.metrics_snapshot()?;
+    if let Ok(mut reg) = otf_font_registry().write() {
+        reg.insert(name.to_owned(), Arc::new(font));
+    }
     let design = DEFAULT_DESIGN_SP;
     let upem = i128::from(snap.units_per_em);
     let ascender = i64::from(snap.ascender);

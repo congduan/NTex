@@ -134,6 +134,8 @@ pub(crate) enum InputFrame {
     MacroArg { items: ArgArray, pos: usize },
     /// 单 token 回推槽（B1：`unread`/`$$` 探测/`\noexpand` 回推用，免 Arc 包装）。
     One { tok: Token, noexpand: bool },
+    /// XeTeX `\XeTeXinterchartoks` 插入后回推的原 token（一次性免二次触发）。
+    InterCharDone { tok: Token },
     /// 输出例程帧（M3-5-3）：同 TokenList，但耗尽时复位输出例程激活标志。
     OutputRoutine {
         items: Arc<[(Token, bool)]>,
@@ -379,6 +381,28 @@ pub(crate) enum SavedValue {
         kind: u8,
         prev: Vec<i64>,
     },
+    /// XeTeX `\XeTeXcharclass`：字符类表项（组内局部保存，`\global` 走 retaining）。
+    XeTeXCharClass {
+        code: u32,
+        prev: u16,
+        retained: bool,
+    },
+    /// XeTeX `\XeTeXinterchartoks`：类对间 token 列表（组内局部保存，`\global` 走 retaining）。
+    XeTeXInterCharToks {
+        pair: (u16, u16),
+        prev: Option<TokenArray>,
+        retained: bool,
+    },
+    /// `\utfinputmode=1` 下 `>255` 码位的 `\lccode` 覆盖项。
+    UnicodeLcCode {
+        code: u32,
+        prev: i64,
+    },
+    /// `\utfinputmode=1` 下 `>255` 码位的 `\uccode` 覆盖项。
+    UnicodeUcCode {
+        code: u32,
+        prev: i64,
+    },
 }
 
 /// `\ifx` 语义键：解析别名后比较含义（TeX：同含义即相等）。
@@ -404,6 +428,7 @@ enum MeaningKey {
     Char {
         catcode: Catcode,
         charcode: u32,
+        char_given: bool,
     },
     Alias(u32),
     Font(u32),
@@ -1194,10 +1219,25 @@ pub struct Expander {
     pdf_last_obj: i64,
     pdf_last_xform: i64,
     pdf_page_resources: Vec<Token>,
+    /// XeTeX `\XeTeXcharclass` 字符类表（仅存非零类，未登记默认 0；不入 `.fmt`）。
+    xetex_charclasses: HashMap<u32, u16>,
+    /// XeTeX `\XeTeXinterchartoks` 类对间 token 列表（不入 `.fmt`）。
+    xetex_interchartoks: HashMap<(u16, u16), TokenArray>,
+    /// `\utfinputmode=1` 下 `>255` 码位的 `\lccode`/`\uccode` 稀疏覆盖表（不入 `.fmt`）。
+    unicode_lccodes: HashMap<u32, i64>,
+    unicode_uccodes: HashMap<u32, i64>,
+    /// XeTeX 水平模式下前一个已排版字符的类号（`4095` 表示边界）。
+    xetex_prev_char_class: u16,
+    /// 最近一次 `fetch()` 是否弹出了 `InputFrame::InterCharDone`。
+    last_fetched_interchar_done: bool,
 }
 
 /// XeTeX `\suppressfontnotfounderror` 借用的尾部 count 寄存器槽。
 const SUPPRESS_FONT_NOT_FOUND_REG: usize = 32765;
+/// XeTeX `\XeTeXinterchartokenstate` 借用的尾部 count 寄存器槽。
+const XETEX_INTERCHAR_TOKEN_STATE_REG: usize = 32764;
+/// XeTeX 字符类边界号（v0.99994+ 为 4095）。
+const XETEX_BOUNDARY_CLASS: u16 = 4095;
 
 /// 格式构建时的引擎身份；载入 fmt 后以快照中的原语定义为准。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1358,6 +1398,12 @@ impl Expander {
             pdf_last_obj: 0,
             pdf_last_xform: 0,
             pdf_page_resources: Vec::new(),
+            xetex_charclasses: HashMap::new(),
+            xetex_interchartoks: HashMap::new(),
+            unicode_lccodes: HashMap::new(),
+            unicode_uccodes: HashMap::new(),
+            xetex_prev_char_class: XETEX_BOUNDARY_CLASS,
+            last_fetched_interchar_done: false,
         };
         e.register_builtins(identity);
         e
@@ -1510,6 +1556,33 @@ impl Expander {
         }
         self.seed_latex_catcode_tables_if_missing();
         self.registers = Registers::import(state.registers);
+        // XeTeX 格式刻意不定义 \Uchar（避免 initex 遍历全量 UnicodeData.txt），
+        // expl3 因此把 \c_max_char_int 落到 "FF；在 XeTeX 格式恢复后将其校准为
+        // 0x10FFFF，使 \char_generate:nn 经 \Ucharcat 可生成非 ASCII Unicode 字符。
+        let is_xetex = self
+            .intern
+            .lookup("XeTeXversion")
+            .is_some_and(|id| matches!(self.eqtb.slot(id), EqSlot::Primitive(Primitive::XeTeXVersion)));
+        if is_xetex {
+            if let Some(id) = self.intern.lookup("c_max_char_int") {
+                match self.eqtb.slot(id).clone() {
+                    EqSlot::Char { charcode: 255, .. } | EqSlot::MathChar(255) => {
+                        *self.eqtb.slot_mut(id) = EqSlot::Char {
+                            catcode: Catcode::Other,
+                            charcode: crate::font::UNICODE_MAX_CHARCODE,
+                            char_given: true,
+                        };
+                    }
+                    EqSlot::Register(RegKind::Count, idx)
+                        if self.registers.count(idx) == 255 =>
+                    {
+                        self.registers
+                            .set_count(idx, i64::from(crate::font::UNICODE_MAX_CHARCODE));
+                    }
+                    _ => {}
+                }
+            }
+        }
         // pdfTeX 内部 dimen 初表兜底（pdftexconfig.tex 1 true in）：fmt 快照可能
         // 早于原语注册（陈旧快照），初值随引擎入口补种。`\global` 赋值照常覆盖。
         // 补偿 shim 模式先例：数学入口补注入 \check@mathfonts（3d4865e）。
@@ -1560,6 +1633,12 @@ impl Expander {
         // 加载新 fmt = 新文档起点，同实例已有的 \rpcode/\lpcode 不得泄漏过界
         // （fontdimens 侧既有 clear+重建对齐；review 4e111af 需修项）。
         self.protrusions.clear();
+        self.xetex_charclasses.clear();
+        self.xetex_interchartoks.clear();
+        self.unicode_lccodes.clear();
+        self.unicode_uccodes.clear();
+        self.xetex_prev_char_class = XETEX_BOUNDARY_CLASS;
+        self.last_fetched_interchar_done = false;
         self.hyphenchars = state.hyphenchars.iter().copied().collect();
         // v26：`\\skewchar` 覆盖表随快照恢复（数学重音 skew 定位；fmt 生成期
         // plain.tex/fontmath.ltx 的赋值不经 pass2 事件重放）。
@@ -1992,6 +2071,7 @@ impl Expander {
                     format!("MacroArg({}tok,pos={},head={})", items.len(), pos, head)
                 }
                 InputFrame::One { tok, .. } => format!("One({tok:?})"),
+                InputFrame::InterCharDone { tok } => format!("InterCharDone({tok:?})"),
                 InputFrame::OutputRoutine { items, pos } => {
                     format!("OutputRoutine({}tok,pos={})", items.len(), pos)
                 }
