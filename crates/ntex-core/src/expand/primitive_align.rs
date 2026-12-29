@@ -193,6 +193,7 @@ impl Expander {
                         &self.intern,
                         self.params.misc[34],
                         &self.catcodes,
+                        &self.font_cs_names,
                         &mut shown,
                     );
                 }

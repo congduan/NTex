@@ -380,6 +380,29 @@ pub(crate) fn pdf_file_moddate_tokens(epoch_secs: u64) -> Vec<Token> {
     ))
 }
 
+/// 控制序列面向 TeX 文本/显示层的名字：普通 cs 返回 intern 原名；
+/// 冻结字体选择器（`\u{0}F<id>`，tex.web `font_id_base + f`）返回
+/// `font_cs_names[id]`（`id == 0` 为 `"nullfont"`），绝不泄漏内部前缀。
+fn resolve_cs_name<'a>(
+    csid: u32,
+    intern: &'a InternTable,
+    font_cs_names: &'a [Option<String>],
+) -> &'a str {
+    let raw = intern.name(csid);
+    if let Some(f) = crate::token::parse_frozen_font_slot(raw) {
+        if f == 0 {
+            "nullfont"
+        } else {
+            font_cs_names
+                .get(f as usize)
+                .and_then(|s| s.as_deref())
+                .unwrap_or("FONT")
+        }
+    } else {
+        raw
+    }
+}
+
 /// `\pdfstrcmp`：两 token 串的字符串比较（detokenize 同规则转字节）→ -1/0/1。
 fn pdf_strcmp_value(
     a: &[Token],
@@ -387,9 +410,10 @@ fn pdf_strcmp_value(
     intern: &InternTable,
     esc: i64,
     catcodes: &CatcodeTable,
+    font_cs_names: &[Option<String>],
 ) -> i64 {
-    let sa = pdf_detokenize_bytes(a, intern, esc, catcodes);
-    let sb = pdf_detokenize_bytes(b, intern, esc, catcodes);
+    let sa = pdf_detokenize_bytes(a, intern, esc, catcodes, font_cs_names);
+    let sb = pdf_detokenize_bytes(b, intern, esc, catcodes, font_cs_names);
     match sa.cmp(&sb) {
         std::cmp::Ordering::Less => -1,
         std::cmp::Ordering::Equal => 0,
@@ -403,10 +427,11 @@ fn pdf_detokenize_bytes(
     intern: &InternTable,
     esc: i64,
     catcodes: &CatcodeTable,
+    font_cs_names: &[Option<String>],
 ) -> Vec<u8> {
     let mut text = Vec::new();
     for t in toks {
-        detokenize_token(*t, intern, esc, catcodes, &mut text);
+        detokenize_token(*t, intern, esc, catcodes, font_cs_names, &mut text);
     }
     text.iter()
         .filter_map(|t| t.charcode().and_then(|c| u8::try_from(c).ok()))
@@ -469,7 +494,12 @@ fn cs_trailing_space(name: &str, catcodes: &CatcodeTable) -> bool {
 
 /// token 列表 → 文本（`\show` 宏体/`\showthe` 值显示用）：
 /// 字符取字符、控制序列 → `\名字`、宏参数 → `#n`。
-fn detok_tokens(toks: &[Token], intern: &InternTable, catcodes: &CatcodeTable) -> String {
+fn detok_tokens(
+    toks: &[Token],
+    intern: &InternTable,
+    catcodes: &CatcodeTable,
+    font_cs_names: &[Option<String>],
+) -> String {
     let mut s = String::new();
     for t in toks.iter() {
         // active 字符 token：tex.web show_token_list → print_cs →
@@ -500,7 +530,11 @@ fn detok_tokens(toks: &[Token], intern: &InternTable, catcodes: &CatcodeTable) -
             }
             TokenKind::ControlSeq => {
                 s.push('\\');
-                let name = intern.name(t.csid().expect("ControlSeq 必有 csid"));
+                let name = resolve_cs_name(
+                    t.csid().expect("ControlSeq 必有 csid"),
+                    intern,
+                    font_cs_names,
+                );
                 s.push_str(name);
                 // print_cs 尾空格律（tex.web L5598，见 cs_trailing_space）：
                 // 控制词恒补（`macro:->\relax ` 尾空格同源）——缺它则
@@ -559,6 +593,7 @@ fn detokenize_token(
     intern: &InternTable,
     esc: i64,
     catcodes: &CatcodeTable,
+    font_cs_names: &[Option<String>],
     out: &mut Vec<Token>,
 ) {
     // active 字符：e-TeX detokenize 逐 token 走 conv_toks → sprint_cs →
@@ -595,7 +630,11 @@ fn detokenize_token(
             }
         }
         TokenKind::ControlSeq => {
-            let name = intern.name(tok.csid().expect("ControlSeq 必有 csid"));
+            let name = resolve_cs_name(
+                tok.csid().expect("ControlSeq 必有 csid"),
+                intern,
+                font_cs_names,
+            );
             if (0..=255).contains(&esc) {
                 out.push(Token::char(Catcode::Other, esc as u32));
             }
@@ -630,7 +669,13 @@ fn detokenize_token(
 /// 后续 `\cs_if_exist:NTF` 全部 Undefined control sequence。
 ///
 /// 转义字符同 [`detokenize_token`]：`esc`（`\escapechar`）仅在 `0..=255` 内打印。
-fn string_token(tok: Token, intern: &InternTable, esc: i64, out: &mut Vec<Token>) {
+fn string_token(
+    tok: Token,
+    intern: &InternTable,
+    esc: i64,
+    font_cs_names: &[Option<String>],
+    out: &mut Vec<Token>,
+) {
     match tok.kind() {
         TokenKind::Char => {
             let ch = tok.charcode().expect("Char 必有 charcode");
@@ -643,7 +688,7 @@ fn string_token(tok: Token, intern: &InternTable, esc: i64, out: &mut Vec<Token>
         }
         TokenKind::ControlSeq => {
             let csid = tok.csid().expect("ControlSeq 必有 csid");
-            let name = intern.name(csid);
+            let name = resolve_cs_name(csid, intern, font_cs_names);
             // tex.web `\string`（conv_toks，L9280-9281）：
             //   `string_code: if cur_cs<>0 then sprint_cs(cur_cs) else print_char(cur_chr)`
             // —— 判据是 **cur_cs≠0**。tex.web 里 active char 的 cur_cs=0（走

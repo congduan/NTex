@@ -805,31 +805,12 @@ impl Expander {
                         u8::try_from(byte).map_err(|_| Error::invalid_input("\\sfcode 字符码越界"))?;
                     Ok(emit_count(i64::from(self.sfcodes[byte as usize])))
                 }
-                // \the\font：当前字体选择器 cs token（tex.web `the_toks` cur_font 臂）。
-                // xeCJK `\xeCJK_font_gset_to_current:N` 以 `\expandafter\aux\the\font#1`
-                // 捕获当前字体；此前返回空导致 `#2` 错抓 `\group_end:` 并全局覆写。
+                // \the\font：当前字体对应的冻结字体选择器 cs token（tex.web `font_id_base + cur_font`）。
+                // 永远指向该 font id、不可被普通赋值覆写、跨组持久；显示/字符串化按 `font_cs_names`
+                // 还原字体标识符名（font 0 为 `nullfont`）。
                 Primitive::Font => {
-                    let csid = if self.cur_font == 0 {
-                        self.intern.intern("nullfont")
-                    } else if let Some(name) = self
-                        .font_cs_names
-                        .get(self.cur_font as usize)
-                        .and_then(|s| s.clone())
-                    {
-                        let id = self.intern.intern(&name);
-                        if matches!(self.eqtb.slot(id), EqSlot::Font(f) if *f == self.cur_font) {
-                            id
-                        } else {
-                            let fid = self.intern.intern(&format!("\u{0}F{}", self.cur_font));
-                            self.eqtb.set_font(fid, self.cur_font);
-                            fid
-                        }
-                    } else {
-                        let fid = self.intern.intern(&format!("\u{0}F{}", self.cur_font));
-                        self.eqtb.set_font(fid, self.cur_font);
-                        fid
-                    };
-                    Ok(vec![Token::control_sequence(csid)])
+                    let fid = self.frozen_font_cs(self.cur_font);
+                    Ok(vec![Token::control_sequence(fid)])
                 }
                 // \\the\\output：输出例程 token 列表（trip.tex L60 `\\message{\\the\\output...}`）
                 Primitive::Output => Ok(self.output_toks.clone().unwrap_or_default().to_vec()),
@@ -951,6 +932,12 @@ impl Expander {
                 RegKind::Muskip => emit_mu_glue(self.registers.muskip(*idx)),
                 RegKind::Toks => self.registers.toks(*idx).to_vec(),
             }),
+            // 字体选择器 cs（\font\f=... 或冻结字体选择器）：\the\f → 冻结字体选择器
+            EqSlot::Font(f) => {
+                let f = *f;
+                let fid = self.frozen_font_cs(f);
+                Ok(vec![Token::control_sequence(fid)])
+            }
             // \let 别名：沿链解析
             EqSlot::Alias(target) => {
                 let t = Token::control_sequence(*target);
@@ -1381,6 +1368,31 @@ impl Expander {
         format!("{}{}={shown}", self.esc(reg_kind_name(kind)), idx)
     }
 
+    /// 返回 `font` 对应的冻结字体选择器 csid（tex.web `font_id_base + font`）：
+    /// 永驻全局 `EqSlot::Font(font)`（不入 `save_stack`），不可被普通赋值覆写；
+    /// 惰性确保槽位有效，兼顾 `.fmt` v27 加载的旧字体（无需改快照格式）。
+    pub(super) fn frozen_font_cs(&mut self, font: u32) -> u32 {
+        let fid = self
+            .intern
+            .intern(&format!("{}{font}", crate::token::FROZEN_FONT_PREFIX));
+        if !matches!(self.eqtb.slot(fid), EqSlot::Font(f) if *f == font) {
+            self.eqtb.set_font(fid, font);
+            self.eqtb.set_level(fid, 0);
+        }
+        fid
+    }
+
+    /// 是否冻结控制序列（tex.web `cur_cs > frozen_control_sequence`）：不可作为
+    /// `\def`/`\let`/`\font` 等普通赋值目标。
+    pub(super) fn is_frozen_cs(&self, csid: u32) -> bool {
+        crate::token::parse_frozen_font_slot(self.intern.name(csid)).is_some()
+    }
+
+    /// 控制序列面向 TeX 显示/字符串化的名字（冻结字体选择器回查 `font_cs_names`）。
+    pub(super) fn resolve_cs_name(&self, csid: u32) -> &str {
+        resolve_cs_name(csid, &self.intern, &self.font_cs_names)
+    }
+
     // ---------- \tracingrestores 跟踪输出（tex.web restore_trace + show_eqtb） ----------
 
     /// 构造 `{restoring ...}` 的消息体（不含花括号与换行；tex.web `show_eqtb` 分区格式）。
@@ -1392,7 +1404,7 @@ impl Expander {
                 // `{restoring 5select font...}` 缺反斜杠；且 `=` 分隔符缺失。
                 format!(
                     "{}={}",
-                    self.esc(self.intern.name(*csid)),
+                    self.esc(self.resolve_cs_name(*csid)),
                     self.slot_display(*csid, prev)
                 )
             }
@@ -1452,7 +1464,7 @@ impl Expander {
     /// `print_cs` 语义：单字符非字母 cs 直接显示字符（无 escape）；
     /// 其余 escape + 名字（tex.web §5598）。
     fn cs_name_display(&self, csid: u32) -> String {
-        let name = self.intern.name(csid);
+        let name = self.resolve_cs_name(csid);
         let b = name.as_bytes();
         if b.len() == 1 && !b[0].is_ascii_alphabetic() {
             name.to_string()
@@ -1465,7 +1477,7 @@ impl Expander {
     /// （^^@=0、^^A=1…^^_=31、^^?=127、>127 十六进制 `^^XX`）——outer 报错
     /// 消息（`\a^^@^^@a` 等 cat 12 特殊 cs 名）对齐参考。
     fn cs_display_name(&self, csid: u32) -> String {
-        let name = self.intern.name(csid);
+        let name = self.resolve_cs_name(csid);
         let mut body = String::new();
         for &b in name.as_bytes() {
             match b {
@@ -1510,7 +1522,7 @@ impl Expander {
                         // print_cs 尾空格律（tex.web L5598，见 cs_trailing_space）：
                         // 控制词恒补（`macro:->\relax ` 尾空格同源；\detokenize
                         // 同规则）——宏体尾 cs（后面是组结束/结尾）也补
-                        if cs_trailing_space(self.intern.name(csid), &self.catcodes) {
+                        if cs_trailing_space(self.resolve_cs_name(csid), &self.catcodes) {
                             s.push(' ');
                         }
                     }
@@ -1632,7 +1644,7 @@ impl Expander {
     fn trace_assign(&mut self, csid: u32, global: bool, prev: &EqSlot, new: &EqSlot) {
         // e-TeX 用 print_esc 显示 cs（\6 带反斜杠——cs_name_display 对单字符
         // 非字母返回裸字符，不适用）
-        let name = self.esc(self.intern.name(csid));
+        let name = self.esc(self.resolve_cs_name(csid));
         if prev == new {
             let _ = self.sink.write16(format!(
                 "{{reassigning {name}={}}}\n",

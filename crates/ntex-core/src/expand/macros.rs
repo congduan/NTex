@@ -924,21 +924,25 @@ impl Expander {
         // tex.web：`\def` 目标若是 **active char token**，定义写进 `active_base+c`
         // 槽（与同名单字符 cs 槽互不可见）——见 [`MacroDef::active_slot`]。
         let active_slot = name.is_active();
-        let csid = name.csid().map(Ok).unwrap_or_else(|| {
-            // TeX：`\def{...}`（非 cs）→ "! Missing control sequence inserted."
-            // 恢复（插入 \inaccessible；TRIP L347 `\outer\def{}?`）。**offending
-            // token 必须放回输入流**（tex.web back_input：`<to be read again> {`），
-            // 否则参数文本扫描会吞掉它后面的整段文本当作参数文本。
-            let _ = self.sink.write16(
-                "! Missing control sequence inserted.\n\
-                 Please don't say `\\def cs{...}', say `\\def\\cs{...}'.\n\
-                 I've inserted an inaccessible control sequence so that your\n\
-                 definition will be completed without mixing me up too badly.\n"
-                    .to_string(),
-            );
-            self.unread(name);
-            Ok(self.intern.intern("\u{0}inaccessible"))
-        })?;
+        let csid = match name.csid() {
+            Some(id) if !self.is_frozen_cs(id) => id,
+            _ => {
+                // TeX `get_r_token`（tex.web L22793）：`\def{...}`（非 cs）或冻结 cs →
+                // "! Missing control sequence inserted." 恢复（插入 \inaccessible；
+                // TRIP L347 `\outer\def{}?`）。**offending token 必须放回输入流**
+                // （tex.web back_input：`<to be read again> {`），否则参数文本扫描
+                // 会吞掉它后面的整段文本当作参数文本。
+                let _ = self.sink.write16(
+                    "! Missing control sequence inserted.\n\
+                     Please don't say `\\def cs{...}', say `\\def\\cs{...}'.\n\
+                     I've inserted an inaccessible control sequence so that your\n\
+                     definition will be completed without mixing me up too badly.\n"
+                        .to_string(),
+                );
+                self.unread(name);
+                self.intern.intern("\u{0}inaccessible")
+            }
+        };
 
         let (num_params, param_text, hash_brace) = self.scan_parameter_text()?;
         // 取错误消息本体再补定义上下文，避免 "非法输入：非法输入：" 双前缀

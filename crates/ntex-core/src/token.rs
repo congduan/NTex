@@ -24,6 +24,17 @@ pub const MAX_CHARCODE: u32 = (1 << 21) - 1;
 /// active 槽与同名普通 cs 槽隔离）。取回原字符一律经 [`Token::active_charcode`]。
 pub const ACTIVE_SLOT_PREFIX: &str = "\u{0}A";
 
+/// 冻结字体选择器槽名前缀（tex.web `font_id_base + f` 的内部槽隔离表示）：
+/// 永远指向对应 `FontId`，不可被 `\def`/`\let`/`\font` 等普通赋值覆写；
+/// 显示与字符串化时回查 `font_cs_names[f]`（`f == 0` 为 `"nullfont"`），
+/// 绝不把内部前缀 `\u{0}F<id>` 泄入输出。
+pub const FROZEN_FONT_PREFIX: &str = "\u{0}F";
+
+/// 若内部槽名属于冻结字体选择器（`\u{0}F<font_id>`），解析出其 `FontId`。
+pub fn parse_frozen_font_slot(name: &str) -> Option<u32> {
+    name.strip_prefix(FROZEN_FONT_PREFIX)?.parse::<u32>().ok()
+}
+
 const TAG_SHIFT: u32 = 60;
 const CHAR_SHIFT: u32 = 21;
 const CHARCODE_MASK: u64 = MAX_CHARCODE as u64;

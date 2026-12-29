@@ -135,6 +135,7 @@ impl Expander {
                     &self.intern,
                     self.params.misc[34],
                     &self.catcodes,
+                    &self.font_cs_names,
                 );
                 self.emit_tokens(emit_count(v))
             }
@@ -147,8 +148,20 @@ impl Expander {
                 let subj = self.scan_group_contents_xpand(true)?;
                 let esc = self.params.misc[34];
                 let v = pdf_match_value(
-                    &pdf_detokenize_bytes(&pat, &self.intern, esc, &self.catcodes),
-                    &pdf_detokenize_bytes(&subj, &self.intern, esc, &self.catcodes),
+                    &pdf_detokenize_bytes(
+                        &pat,
+                        &self.intern,
+                        esc,
+                        &self.catcodes,
+                        &self.font_cs_names,
+                    ),
+                    &pdf_detokenize_bytes(
+                        &subj,
+                        &self.intern,
+                        esc,
+                        &self.catcodes,
+                        &self.font_cs_names,
+                    ),
                 );
                 self.emit_tokens(emit_count(v))
             }
@@ -198,6 +211,7 @@ impl Expander {
                         &self.intern,
                         self.params.misc[34],
                         &self.catcodes,
+                        &self.font_cs_names,
                     );
                     self.emit_tokens(pdf_text_tokens(&md5_hex_upper(&text)))
                 }
@@ -225,7 +239,13 @@ impl Expander {
                     .ok_or_else(|| Error::invalid_input("\\string 后无 token"))?
                     .0;
                 let mut buf = Vec::new();
-                string_token(t, &self.intern, self.params.misc[34], &mut buf);
+                string_token(
+                    t,
+                    &self.intern,
+                    self.params.misc[34],
+                    &self.font_cs_names,
+                    &mut buf,
+                );
                 self.emit_tokens(buf)
             }
             // \inputlineno 单独出现：no-op（恒 0；数字上下文由 scan_number 处理）

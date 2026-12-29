@@ -134,7 +134,8 @@ pub(crate) enum InputFrame {
     MacroArg { items: ArgArray, pos: usize },
     /// 单 token 回推槽（B1：`unread`/`$$` 探测/`\noexpand` 回推用，免 Arc 包装）。
     One { tok: Token, noexpand: bool },
-    /// XeTeX `\XeTeXinterchartoks` 插入后回推的原 token（一次性免二次触发）。
+    /// XeTeX `\XeTeXinterchartoks` 插入后回推的归一化字符 token
+    /// （对应 `xetex.web` `token_type := backed_up_char`；仅在 `prev_class == Boundary` 时抑制再次触发边界入口）。
     InterCharDone { tok: Token },
     /// 输出例程帧（M3-5-3）：同 TokenList，但耗尽时复位输出例程激活标志。
     OutputRoutine {
@@ -1228,7 +1229,11 @@ pub struct Expander {
     unicode_uccodes: HashMap<u32, i64>,
     /// XeTeX 水平模式下前一个已排版字符的类号（`4095` 表示边界）。
     xetex_prev_char_class: u16,
-    /// 最近一次 `fetch()` 是否弹出了 `InputFrame::InterCharDone`。
+    /// XeTeX 水平模式下紧邻前一个已排版字符是否为 `4096`（`char_class_ignored`）：
+    /// 对应 `xetex.web` `space_class = char_class_ignored`——不更新 `prev_class`，
+    /// 且随后紧接非字符边界时抑制 `check_for_post_char_toks`（GT `probe_a6`/`probe_a8` 实证）。
+    xetex_last_char_ignored: bool,
+    /// 最近一次 `fetch()` 是否弹出了 `InputFrame::InterCharDone`（`backed_up_char`）。
     last_fetched_interchar_done: bool,
 }
 
@@ -1238,6 +1243,8 @@ const SUPPRESS_FONT_NOT_FOUND_REG: usize = 32765;
 const XETEX_INTERCHAR_TOKEN_STATE_REG: usize = 32764;
 /// XeTeX 字符类边界号（v0.99994+ 为 4095）。
 const XETEX_BOUNDARY_CLASS: u16 = 4095;
+/// XeTeX 忽略字符类号（`xetex.web` `char_class_ignored = 4096`，组合附标等不改 `prev_class`）。
+const XETEX_IGNORED_CLASS: u16 = 4096;
 
 /// 格式构建时的引擎身份；载入 fmt 后以快照中的原语定义为准。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1403,6 +1410,7 @@ impl Expander {
             unicode_lccodes: HashMap::new(),
             unicode_uccodes: HashMap::new(),
             xetex_prev_char_class: XETEX_BOUNDARY_CLASS,
+            xetex_last_char_ignored: false,
             last_fetched_interchar_done: false,
         };
         e.register_builtins(identity);
@@ -1638,6 +1646,7 @@ impl Expander {
         self.unicode_lccodes.clear();
         self.unicode_uccodes.clear();
         self.xetex_prev_char_class = XETEX_BOUNDARY_CLASS;
+        self.xetex_last_char_ignored = false;
         self.last_fetched_interchar_done = false;
         self.hyphenchars = state.hyphenchars.iter().copied().collect();
         // v26：`\\skewchar` 覆盖表随快照恢复（数学重音 skew 定位；fmt 生成期

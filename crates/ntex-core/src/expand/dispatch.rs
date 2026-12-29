@@ -181,11 +181,13 @@ impl Expander {
                 if !self.expand_only && self.xetex_interchar_active() {
                     if !matches!(self.sink.mode_code(), 2 | 5) {
                         self.xetex_prev_char_class = XETEX_BOUNDARY_CLASS;
+                        self.xetex_last_char_ignored = false;
                     } else if self.maybe_fire_xetex_interchar(tok, interchar_done)? {
                         return Ok(true);
                     }
                 } else {
                     self.xetex_prev_char_class = XETEX_BOUNDARY_CLASS;
+                    self.xetex_last_char_ignored = false;
                 }
                 self.process_token(tok)?;
                 // 非组盒子原语（\copy 等）作为 \moveleft 参数：执行完恢复追踪
@@ -204,21 +206,27 @@ impl Expander {
             && !self.xetex_interchartoks.is_empty()
     }
 
-    /// XeTeX 水平模式字符类转移拦截（对齐 `xetex.web` inter-char token 注入语义）。
+    /// XeTeX 水平模式字符类转移拦截（对齐 `xetex.web` `check_for_inter_char_toks` 与
+    /// `check_for_post_char_toks`）。
     ///
-    /// 返回 `Ok(true)` 表示已注入对应类对的 token 列表并将原 token 标记回推，
+    /// 返回 `Ok(true)` 表示已注入对应类对的 token 列表并将原/归一化 token 回推，
     /// 主循环应先执行注入内容；返回 `Ok(false)` 表示直接执行当前 token。
     fn maybe_fire_xetex_interchar(&mut self, tok: Token, interchar_done: bool) -> Result<bool> {
         enum InterCharKind {
             Expandable,
-            Char(u32),
+            Char { ch: u32, is_letter: bool },
             Boundary,
         }
         let kind = match tok.kind() {
             TokenKind::Char => match tok.catcode() {
-                Some(Catcode::Letter | Catcode::Other) => {
-                    InterCharKind::Char(tok.charcode().unwrap_or(0))
-                }
+                Some(Catcode::Letter) => InterCharKind::Char {
+                    ch: tok.charcode().unwrap_or(0),
+                    is_letter: true,
+                },
+                Some(Catcode::Other) => InterCharKind::Char {
+                    ch: tok.charcode().unwrap_or(0),
+                    is_letter: false,
+                },
                 _ => InterCharKind::Boundary,
             },
             TokenKind::ControlSeq => {
@@ -235,10 +243,25 @@ impl Expander {
                             break InterCharKind::Expandable;
                         }
                         EqSlot::Char {
+                            catcode: Catcode::Letter,
+                            charcode,
+                            char_given: false,
+                        } => {
+                            break InterCharKind::Char {
+                                ch: *charcode,
+                                is_letter: true,
+                            };
+                        }
+                        EqSlot::Char {
                             catcode: Catcode::Letter | Catcode::Other,
                             charcode,
                             ..
-                        } => break InterCharKind::Char(*charcode),
+                        } => {
+                            break InterCharKind::Char {
+                                ch: *charcode,
+                                is_letter: false,
+                            };
+                        }
                         _ => break InterCharKind::Boundary,
                     }
                 }
@@ -247,43 +270,83 @@ impl Expander {
         };
         match kind {
             InterCharKind::Expandable => Ok(false),
-            InterCharKind::Char(ch) => {
+            InterCharKind::Char { ch, is_letter } => {
                 let c2 = self.xetex_charclasses.get(&ch).copied().unwrap_or(0);
-                if interchar_done {
-                    self.xetex_prev_char_class = c2;
+                // `xetex.web` L24347：`char_class_ignored = 4096` 不触发转移也不更新 `prev_class`，
+                // 仅记录 `space_class = char_class_ignored` 供后续边界检查。
+                if c2 == XETEX_IGNORED_CLASS {
+                    self.xetex_last_char_ignored = true;
                     return Ok(false);
                 }
+                self.xetex_last_char_ignored = false;
+                // `xetex.web` L24352-24353 / L24362-24363：回推归一化字符 token
+                // （`cur_cmd <> letter` 统一归一为 `other_char`，`\let`/`\chardef` 解除原 cs 绑定）。
+                let norm_tok = Token::char(
+                    if is_letter {
+                        Catcode::Letter
+                    } else {
+                        Catcode::Other
+                    },
+                    ch,
+                );
                 let c1 = self.xetex_prev_char_class;
-                if let Some(toks) = self.xetex_interchartoks.get(&(c1, c2)).cloned() {
-                    if !toks.is_empty() {
-                        self.xetex_prev_char_class = XETEX_BOUNDARY_CLASS;
-                        self.push_frame(InputFrame::InterCharDone { tok });
-                        let items: Vec<(Token, bool)> = toks.iter().map(|t| (*t, false)).collect();
-                        self.push_frame(InputFrame::TokenList {
-                            items: Arc::from(items),
-                            pos: 0,
-                        });
-                        return Ok(true);
+                if c1 == XETEX_BOUNDARY_CLASS {
+                    // `xetex.web` L24348-24358：仅前类为 Boundary 时按 `backed_up_char` 抑制边界入口重入。
+                    if !interchar_done {
+                        if let Some(toks) = self
+                            .xetex_interchartoks
+                            .get(&(XETEX_BOUNDARY_CLASS, c2))
+                            .cloned()
+                        {
+                            if !toks.is_empty() {
+                                self.push_frame(InputFrame::InterCharDone { tok: norm_tok });
+                                let items: Vec<(Token, bool)> =
+                                    toks.iter().map(|t| (*t, false)).collect();
+                                self.push_frame(InputFrame::TokenList {
+                                    items: Arc::from(items),
+                                    pos: 0,
+                                });
+                                return Ok(true);
+                            }
+                        }
+                    }
+                } else {
+                    // `xetex.web` L24359-24368：前类非 Boundary 时不检查 `backed_up_char`，
+                    // 注入字符序列后回放的原字符仍触发 `(新 prev_class, c2)` 转移。
+                    if let Some(toks) = self.xetex_interchartoks.get(&(c1, c2)).cloned() {
+                        if !toks.is_empty() {
+                            self.xetex_prev_char_class = XETEX_BOUNDARY_CLASS;
+                            self.push_frame(InputFrame::InterCharDone { tok: norm_tok });
+                            let items: Vec<(Token, bool)> =
+                                toks.iter().map(|t| (*t, false)).collect();
+                            self.push_frame(InputFrame::TokenList {
+                                items: Arc::from(items),
+                                pos: 0,
+                            });
+                            return Ok(true);
+                        }
                     }
                 }
                 self.xetex_prev_char_class = c2;
                 Ok(false)
             }
             InterCharKind::Boundary => {
-                if interchar_done {
-                    self.xetex_prev_char_class = XETEX_BOUNDARY_CLASS;
-                    return Ok(false);
-                }
+                // `xetex.web` `check_for_post_char_toks` L24373-24386：
+                // - 不以 `backed_up_char` 抑制（靠 `prev_class := char_class_boundary` 防自环）；
+                // - 前一字符为 `char_class_ignored` 时跳过；
+                // - 以普通 `back_input` 回推原 token（不归一化、不贴 `backed_up_char` 标记）。
                 let c1 = self.xetex_prev_char_class;
+                let last_ignored = self.xetex_last_char_ignored;
                 self.xetex_prev_char_class = XETEX_BOUNDARY_CLASS;
-                if c1 != XETEX_BOUNDARY_CLASS {
+                self.xetex_last_char_ignored = false;
+                if !last_ignored && c1 != XETEX_BOUNDARY_CLASS {
                     if let Some(toks) = self
                         .xetex_interchartoks
                         .get(&(c1, XETEX_BOUNDARY_CLASS))
                         .cloned()
                     {
                         if !toks.is_empty() {
-                            self.push_frame(InputFrame::InterCharDone { tok });
+                            self.unread(tok);
                             let items: Vec<(Token, bool)> =
                                 toks.iter().map(|t| (*t, false)).collect();
                             self.push_frame(InputFrame::TokenList {

@@ -2813,10 +2813,12 @@ I changed this one to zero.
             .unwrap(),
             "0|1|12|1|7|7"
         );
-        // 越界字符码与越界类号报错恢复，不改变原值
+        // 越界字符码与越界类号报错恢复，不改变原值（0..=4096 合法，4096 = char_class_ignored）
         let mut e = Expander::with_identity(EngineIdentity::XeTeX);
-        e.run_source(r"\XeTeXcharclass`A=3 \XeTeXcharclass-1=1 \XeTeXcharclass`A=4096 \the\XeTeXcharclass`A")
-            .unwrap();
+        e.run_source(
+            r"\XeTeXcharclass`A=3 \XeTeXcharclass-1=1 \XeTeXcharclass`A=4097 \XeTeXcharclass`M=4096 \the\XeTeXcharclass`A|\the\XeTeXcharclass`M",
+        )
+        .unwrap();
         let out: String = e
             .output()
             .iter()
@@ -2824,9 +2826,9 @@ I changed this one to zero.
             .collect();
         let mut sink = e.take_sink();
         let sink = sink.as_any_mut().downcast_mut::<VecSink>().unwrap();
-        assert_eq!(out, "3");
+        assert_eq!(out, "3|4096");
         assert!(sink.transcript.contains("Bad character code (-1)"));
-        assert!(sink.transcript.contains("Bad character class (4096)"));
+        assert!(sink.transcript.contains("Bad character class (4097)"));
     }
 
     #[test]
@@ -2894,6 +2896,152 @@ I changed this one to zero.
         let hs = sink.as_any_mut().downcast_mut::<HModeSink>().unwrap();
         let tr = &hs.inner.transcript;
         assert!(tr.contains("B->1\nW:A\n1->2\n2->B\n"), "unexpected trace: {tr}");
+    }
+
+    /// 回归锁（review P1-2，GT 通道：`~/.local/bin/xelatex` TeX Live 2026，
+    /// 探针 `/tmp/r4b-probe/probe_a1_a2.tex`、`probe_a1_detail.tex`、`probe_a7_b.tex`、`probe_a8.tex`）：
+    /// 1) 仅 `prev_class == Boundary` 按 `backed_up_char` 抑制边界入口重入；
+    ///    `1->2={X}`（X=3）、`3->2={\kern1pt\relax}` 排 `AB` 时，注入 `X` 后回放 `B` 仍触发 `3->2` 且不重入 `B->2`；
+    /// 2) 边界回放同理：`2->B={X}`、`3->B={\kern1pt}` 排 `B\relax` 依次触发 `2->B`、`B->3`、`3->B`；
+    /// 3) 字符转移回推归一化字符 token（`\let\a=A` → letter A，`\let\p=+` / `\chardef\c=`A` / `\char`A` → other），
+    ///    钩子内重定义 `\a` 不影响本次回放（`\a\a` 输出 `AZ`）；
+    /// 4) 边界后置钩子回推原 cs token（`\let\r=\relax` 在 `1->B` 内 `\def\r{Z}` 后 `A\r` 输出 `AZ`）；
+    /// 5) `char_class_ignored = 4096` 不改 `prev_class`，且紧接边界时抑制后置钩子。
+    #[test]
+    fn xetex_interchartoks_p1_2_backed_up_normalization_and_chains() {
+        #[derive(Debug, Default)]
+        struct HModeKernSink {
+            inner: VecSink,
+            kerns: Vec<i64>,
+        }
+        impl crate::sink::CoreSink for HModeKernSink {
+            fn token(&mut self, tok: Token) -> Result<()> {
+                self.inner.token(tok)
+            }
+            fn kern(&mut self, width: i64) -> Result<()> {
+                self.kerns.push(width);
+                Ok(())
+            }
+            fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+                self
+            }
+            fn as_any_ref(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn mode_code(&self) -> i64 {
+                2
+            }
+        }
+        impl crate::sink::FontSink for HModeKernSink {}
+        impl crate::sink::MathSink for HModeKernSink {}
+        impl crate::sink::BoxSink for HModeKernSink {}
+        impl crate::sink::AlignSink for HModeKernSink {}
+        impl crate::sink::PageSink for HModeKernSink {}
+        impl crate::sink::IoSink for HModeKernSink {
+            fn write16(&mut self, msg: String) -> Result<()> {
+                self.inner.write16(msg)
+            }
+        }
+        impl TokenSink for HModeKernSink {}
+
+        fn run_hmode(src: &str) -> (String, String, Vec<i64>) {
+            let mut e = Expander::with_identity(EngineIdentity::XeTeX);
+            e.set_sink(Box::new(HModeKernSink::default()));
+            e.run_source(src).unwrap();
+            let mut sink = e.take_sink();
+            let hs = sink.as_any_mut().downcast_mut::<HModeKernSink>().unwrap();
+            let out: String = hs
+                .inner
+                .tokens
+                .iter()
+                .filter_map(|t| t.charcode().and_then(char::from_u32))
+                .collect();
+            (out, hs.inner.transcript.clone(), hs.kerns.clone())
+        }
+
+        // 1) A1: 1->2={X} (X=3), 3->2={\kern 1pt\relax}, B->2, B->3 on AB
+        let (out, tr, kerns) = run_hmode(concat!(
+            r"\XeTeXcharclass`A=1 \XeTeXcharclass`B=2 \XeTeXcharclass`X=3 ",
+            r"\XeTeXinterchartoks 1 2={\immediate\write16{<1->2>}X}",
+            r"\XeTeXinterchartoks 3 2={\immediate\write16{<3->2>}\kern 1pt\relax}",
+            r"\XeTeXinterchartoks 4095 2={\immediate\write16{<B->2>}}",
+            r"\XeTeXinterchartoks 4095 3={\immediate\write16{<B->3>}}",
+            r"\XeTeXinterchartokenstate=1 ",
+            r"AB",
+        ));
+        assert_eq!(out, "AXB");
+        assert_eq!(tr, "<1->2>\n<B->3>\n<3->2>\n");
+        assert_eq!(kerns, vec![65536]);
+
+        // 2) A2: 2->B={X} (X=3), 3->B={\kern 1pt}, B->3 on B\relax
+        let (out, tr, kerns) = run_hmode(concat!(
+            r"\XeTeXcharclass`B=2 \XeTeXcharclass`X=3 ",
+            r"\XeTeXinterchartoks 2 4095={\immediate\write16{<2->B>}X}",
+            r"\XeTeXinterchartoks 3 4095={\immediate\write16{<3->B>}\kern 1pt}",
+            r"\XeTeXinterchartoks 4095 3={\immediate\write16{<B->3>}}",
+            r"\XeTeXinterchartokenstate=1 ",
+            r"B\relax",
+        ));
+        assert_eq!(out, "BX");
+        assert_eq!(tr, "<2->B>\n<B->3>\n<3->B>\n");
+        assert_eq!(kerns, vec![65536]);
+
+        // 3a) A3 peek: normalization of \let letter / \let other / \chardef / \char
+        let (_, tr, _) = run_hmode(concat!(
+            r"\XeTeXcharclass`A=1 \XeTeXcharclass`+=1 ",
+            r"\def\peek#1{\immediate\write16{<PEEK:\meaning#1>}}",
+            r"\let\a=A \let\p=+ \chardef\c=`A ",
+            r"\XeTeXinterchartoks 4095 1={\immediate\write16{<B->1>}\def\a{Z}\peek}",
+            r"\XeTeXinterchartokenstate=1 ",
+            r"\a\relax\p\relax\c\relax\char`A \relax",
+        ));
+        assert_eq!(
+            tr,
+            "<B->1>\n<PEEK:the letter A>\n<B->1>\n<PEEK:the character +>\n<B->1>\n<PEEK:the character A>\n<B->1>\n<PEEK:the character A>\n"
+        );
+
+        // 3b) A7 redef: hook redefines \a to Z, backed-up first token still typesets A, second expands to Z
+        let (out, tr, _) = run_hmode(concat!(
+            r"\XeTeXcharclass`A=1 \let\a=A",
+            r"\XeTeXinterchartoks 4095 1={\immediate\write16{<B->1>}\def\a{Z}}",
+            r"\XeTeXinterchartokenstate=1 ",
+            r"\a\a",
+        ));
+        assert_eq!(out, "AZ");
+        assert_eq!(tr, "<B->1>\n");
+
+        // 4) A4: B->1={X} (X=3), 3->1={\write} on A — fires B->1 then 3->1, does not loop on B->1
+        let (out, tr, _) = run_hmode(concat!(
+            r"\XeTeXcharclass`A=1 \XeTeXcharclass`X=3 ",
+            r"\XeTeXinterchartoks 4095 1={\immediate\write16{<B->1>}X}",
+            r"\XeTeXinterchartoks 3 1={\immediate\write16{<3->1>}}",
+            r"\XeTeXinterchartokenstate=1 ",
+            r"A",
+        ));
+        assert_eq!(out, "XA");
+        assert_eq!(tr, "<B->1>\n<3->1>\n");
+
+        // 5) A5: post-char boundary backs up original cs token (redef takes effect)
+        let (out, tr, _) = run_hmode(concat!(
+            r"\XeTeXcharclass`A=1 \let\r=\relax ",
+            r"\XeTeXinterchartoks 1 4095={\immediate\write16{<1->B>}\def\r{Z}}",
+            r"\XeTeXinterchartokenstate=1 ",
+            r"A\r",
+        ));
+        assert_eq!(out, "AZ");
+        assert_eq!(tr, "<1->B>\n");
+
+        // 6) A6/A8: char_class_ignored = 4096 preserves prev_class across M, suppresses post-char hook before boundary
+        let (out, tr, _) = run_hmode(concat!(
+            r"\XeTeXcharclass`A=1 \XeTeXcharclass`B=2 \XeTeXcharclass`M=4096 ",
+            r"\XeTeXinterchartoks 1 2={\immediate\write16{<1->2>}}",
+            r"\XeTeXinterchartoks 1 4095={\immediate\write16{<1->B>}}",
+            r"\XeTeXinterchartoks 4095 2={\immediate\write16{<B->2>}}",
+            r"\XeTeXinterchartokenstate=1 ",
+            r"AMB\relax AM\relax B",
+        ));
+        assert_eq!(out, "AMBAMB");
+        assert_eq!(tr, "<1->2>\n<B->2>\n");
     }
 
     #[test]
@@ -2988,6 +3136,103 @@ I changed this one to zero.
             expand(r"\expandafter\ifx\the\font\nullfont N\else Y\fi").unwrap(),
             "N"
         );
+    }
+
+    /// 回归锁（review P1-3，GT 通道：`~/.local/bin/xelatex` TeX Live 2026，
+    /// 探针 `/tmp/r4b-probe/probe_a7_b.tex`、`probe_b2.tex`）：
+    /// `\the\font` / `\the<font>` 返回按 FontId 固定的冻结字体选择器（tex.web `font_id_base+f`）：
+    /// 1) 原名 `\f` 重定义（`\font\f=cmr7` / `\def\f{...}`）不影响已保存的 `\saved`；
+    /// 2) 组内定义字体、`\xdef\gsaved{\the\font}` 出组后仍可选中该字体并支持 `\fontname`/`\fontdimen`；
+    /// 3) 字符串化/显示（`\meaning`/`\string`/`\detokenize`/`\message`/`\escapechar=-1`）
+    ///    一律呈现字体标识符名，绝不泄漏 `\u{0}F<id>` 内部槽前缀；
+    /// 4) 冻结字体选择器不可被 `\def`/`\let`/`\font` 覆写（报 `! Missing control sequence inserted.`）；
+    /// 5) `\nullfont` 被 `\def\nullfont{HACK}` 覆写后，`\the\font` 仍返回固定 `\nullfont` 选择器。
+    #[test]
+    fn the_font_returns_frozen_font_selector_p1_3() {
+        #[derive(Debug, Default)]
+        struct MultiFontLoader {
+            fonts: Vec<String>,
+        }
+        impl FontLoader for MultiFontLoader {
+            fn load(&mut self, name: &str, _at: Option<i64>, _scaled: Option<i64>) -> Result<u32> {
+                if let Some(pos) = self.fonts.iter().position(|n| n == name) {
+                    return Ok((pos + 1) as u32);
+                }
+                self.fonts.push(name.to_owned());
+                Ok(self.fonts.len() as u32)
+            }
+        }
+
+        let run = |src: &str| -> (String, String) {
+            let mut e = Expander::new();
+            e.set_font_loader(Box::new(MultiFontLoader::default()));
+            e.run_source(src).unwrap();
+            let out: String = e
+                .output()
+                .iter()
+                .filter_map(|t| t.charcode().and_then(char::from_u32))
+                .collect();
+            let mut sink = e.take_sink();
+            let vs = sink.as_any_mut().downcast_mut::<VecSink>().unwrap();
+            (out, vs.transcript.clone())
+        };
+
+        // 1) \f 重绑定为 cmr7 后，\saved 仍选中 cmr10，\meaning/\string/\detokenize/\message 均显示 \f
+        let (out, tr) = run(concat!(
+            r"\font\f=cmr10 \f",
+            r"\edef\saved{\the\font}",
+            r"\font\f=cmr7 ",
+            r"\message{MSG:\the\font}",
+            r"M:\meaning\saved|",
+            r"S:\expandafter\string\saved|",
+            r"D:\detokenize\expandafter{\saved}|",
+            r"FN:\expandafter\fontname\saved|",
+            r"NEW:\fontname\f|",
+            r"SAME:\expandafter\ifx\saved\f T\else F\fi|",
+            r"SEL:\saved\fontname\font|",
+            r"THEF:\edef\tf{\the\f}\expandafter\fontname\tf",
+        ));
+        assert_eq!(
+            out,
+            r"M:macro:->\f |S:\f|D:\f |FN:cmr10|NEW:cmr7|SAME:F|SEL:cmr10|THEF:cmr7"
+        );
+        assert!(tr.contains(r"MSG:\f "), "unexpected transcript: {tr}");
+        assert!(!out.contains('\0') && !tr.contains('\0'), "NUL leaked!");
+
+        // 2) 组内定义 \g=cmr12，\xdef\gsaved{\the\font} 出组后依然生效且不泄 \0F
+        let (out, _) = run(concat!(
+            r"{\font\g=cmr12 \g \xdef\gsaved{\the\font}}",
+            r"\meaning\gsaved|",
+            r"\expandafter\fontname\gsaved|",
+            r"\gsaved\fontname\font|",
+            r"{\escapechar=-1 \expandafter\string\gsaved}",
+        ));
+        assert_eq!(out, r"macro:->\g |cmr12|cmr12|g");
+
+        // 3) 冻结选择器不可被 \def / \let / \font 覆写（报 Missing control sequence inserted）
+        let (out, tr) = run(concat!(
+            r"\font\f=cmr10 \f \edef\s{\the\font}",
+            r"\expandafter\def\s{HACK}",
+            r"\expandafter\let\s=\relax",
+            r"\expandafter\font\s=cmr7 ",
+            r"|\expandafter\fontname\s|",
+            r"\s\fontname\font",
+        ));
+        assert!(out.ends_with("|cmr10|cmr10"), "unexpected out: {out}");
+        assert_eq!(
+            tr.matches("! Missing control sequence inserted.").count(),
+            3,
+            "expected 3 Missing control sequence errors, got: {tr}"
+        );
+
+        // 4) \nullfont 被普通 \def 覆写后，\the\font 仍返回固定 nullfont 选择器，且可切换回 nullfont
+        let (out, _) = run(concat!(
+            r"\nullfont\def\nullfont{HACK}",
+            r"\edef\nf{\the\font}",
+            r"\meaning\nf|\expandafter\string\nf|\expandafter\meaning\nf|",
+            r"\font\f=cmr10 \f\nf\expandafter\ifx\the\font\f F\else T\fi",
+        ));
+        assert_eq!(out, r"macro:->\nullfont |\nullfont|select font nullfont|T");
     }
 
     // ── 按域拆分的测试子模块（R2 纯移动，helper 留主文件走 super::* 链） ──

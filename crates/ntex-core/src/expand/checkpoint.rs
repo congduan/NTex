@@ -156,6 +156,7 @@ pub(crate) struct ControlState {
     pub(crate) section_label: String,
     pub(crate) debug_expand_caller: &'static str,
     pub(crate) xetex_prev_char_class: u16,
+    pub(crate) xetex_last_char_ignored: bool,
 }
 
 impl ControlState {
@@ -298,6 +299,7 @@ impl Expander {
                 section_label: self.section_label.clone(),
                 debug_expand_caller: self.debug_expand_caller,
                 xetex_prev_char_class: self.xetex_prev_char_class,
+                xetex_last_char_ignored: self.xetex_last_char_ignored,
             },
         }
     }
@@ -389,6 +391,7 @@ impl Expander {
         self.section_label = c.section_label.clone();
         self.debug_expand_caller = c.debug_expand_caller;
         self.xetex_prev_char_class = c.xetex_prev_char_class;
+        self.xetex_last_char_ignored = c.xetex_last_char_ignored;
     }
 
     /// 派生一个**独立执行器**（M6 段组投机并行的地基）。

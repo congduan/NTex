@@ -337,7 +337,7 @@ impl Expander {
                     } else if t.kind() == TokenKind::ControlSeq {
                         let csid = t.csid().expect("ControlSeq 必有 csid");
                         if self.eqtb.slot(csid) != &EqSlot::Undefined {
-                            let name = self.intern.name(csid);
+                            let name = self.resolve_cs_name(csid);
                             s.push_str(&self.escape_char_str());
                             s.push_str(name);
                             if name.bytes().next().is_some_and(|c| c.is_ascii_alphabetic()) {
@@ -378,9 +378,9 @@ impl Expander {
                 .write16(format!("! You can't use `{what}' after \\the.\n"))?;
             return self.sink.show("> 0.".to_owned());
         };
-        let name = self.intern.name(csid).to_owned();
+        let name = self.resolve_cs_name(csid).to_owned();
         let value_toks = self.the_tokens_after(tok)?;
-        let value = detok_tokens(&value_toks, &self.intern, &self.catcodes);
+        let value = detok_tokens(&value_toks, &self.intern, &self.catcodes, &self.font_cs_names);
         self.sink.show(format!("> \\{name}={value}."))
     }
 
@@ -390,7 +390,7 @@ impl Expander {
             TokenKind::Char => meaning(tok, &self.intern),
             TokenKind::ControlSeq => {
                 let csid = tok.csid().expect("ControlSeq 必有 csid");
-                let name = self.intern.name(csid).to_owned();
+                let name = self.resolve_cs_name(csid).to_owned();
                 match self.eqtb.slot(csid).clone() {
                     EqSlot::Undefined => format!("\\{name}=undefined."),
                     // tex.web show_eqtb：原语槽打印规范名（`\let\a\else` →
@@ -400,7 +400,12 @@ impl Expander {
                         let params: String = (1..=m.value.params.num_params)
                             .map(|n| format!("#{n}"))
                             .collect();
-                        let body = detok_tokens(&m.value.body, &self.intern, &self.catcodes);
+                        let body = detok_tokens(
+                            &m.value.body,
+                            &self.intern,
+                            &self.catcodes,
+                            &self.font_cs_names,
+                        );
                         // 同 meaning_text：protected 前缀（tex.web print_meaning）
                         let head = format!(
                             "{}{}{}{}macro:",
@@ -574,8 +579,18 @@ impl Expander {
                     // `\let\a\else` → `\else`，非 `\a`——见 primitive_name 注释）
                     EqSlot::Primitive(p) => format!("{esc}{}", primitive_name(p)),
                     EqSlot::Macro(m) => {
-                        let params = detok_tokens(&m.value.params.text, &self.intern, &self.catcodes);
-                        let body = detok_tokens(&m.value.body, &self.intern, &self.catcodes);
+                        let params = detok_tokens(
+                            &m.value.params.text,
+                            &self.intern,
+                            &self.catcodes,
+                            &self.font_cs_names,
+                        );
+                        let body = detok_tokens(
+                            &m.value.body,
+                            &self.intern,
+                            &self.catcodes,
+                            &self.font_cs_names,
+                        );
                         let mut head = String::new();
                         if m.value.protected {
                             head.push_str(&esc);
@@ -826,9 +841,21 @@ impl Expander {
             .fetch()?
             .ok_or_else(|| Error::invalid_input("\\readline 后缺少控制序列"))?
             .0;
-        let csid = t
-            .csid()
-            .ok_or_else(|| Error::invalid_input("\\readline to 后必须是控制序列"))?;
+        let csid = match t.csid() {
+            Some(id) if !self.is_frozen_cs(id) => id,
+            Some(_) => {
+                let _ = self.sink.write16(
+                    "! Missing control sequence inserted.\n\
+                     Please don't say `\\def cs{...}', say `\\def\\cs{...}'.\n\
+                     I've inserted an inaccessible control sequence so that your\n\
+                     definition will be completed without mixing me up too badly.\n"
+                        .to_string(),
+                );
+                self.unread(t);
+                self.intern.intern("\u{0}inaccessible")
+            }
+            None => return Err(Error::invalid_input("\\readline to 后必须是控制序列")),
+        };
         let line = {
             let Some(stream) = self.read_streams.get_mut(idx).and_then(|s| s.as_mut()) else {
                 // 未开流（read_open=closed）→ 与 \read 家族同站（tex.web

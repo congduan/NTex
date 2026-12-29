@@ -1247,20 +1247,23 @@ impl Expander {
             .fetch()?
             .ok_or_else(|| Error::invalid_input("缺少控制序列"))?
             .0;
-        tok.csid().map(Ok).unwrap_or_else(|| {
-            // TeX：`\mathchardef A`（非 cs）→ "! Missing control sequence inserted."
-            // 恢复（插入 \inaccessible 完成定义；TRIP L298）。**被拒 token 放回输入**
-            // （TeX back_input：`<to be read again> {`），参数文本扫描从 `{` 重新开始。
-            let _ = self.sink.write16(
-                "! Missing control sequence inserted.\n\
-                 Please don't say `\\def cs{...}', say `\\def\\cs{...}'.\n\
-                 I've inserted an inaccessible control sequence so that your\n\
-                 definition will be completed without mixing me up too badly.\n"
-                    .to_string(),
-            );
-            self.unread(tok);
-            Ok(self.intern.intern("\u{0}inaccessible"))
-        })
+        if let Some(csid) = tok.csid() {
+            if !self.is_frozen_cs(csid) {
+                return Ok(csid);
+            }
+        }
+        // TeX `get_r_token`（tex.web L22793）：非 cs 或冻结 cs →
+        // "! Missing control sequence inserted." 恢复（插入 \inaccessible 完成定义；
+        // TRIP L298）。**被拒 token 放回输入**（TeX back_input：`<to be read again> {`）。
+        let _ = self.sink.write16(
+            "! Missing control sequence inserted.\n\
+             Please don't say `\\def cs{...}', say `\\def\\cs{...}'.\n\
+             I've inserted an inaccessible control sequence so that your\n\
+             definition will be completed without mixing me up too badly.\n"
+                .to_string(),
+        );
+        self.unread(tok);
+        Ok(self.intern.intern("\u{0}inaccessible"))
     }
 
     /// 注册 M1 内建原语。

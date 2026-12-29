@@ -293,9 +293,22 @@ impl Expander {
             .fetch()?
             .ok_or_else(|| Error::invalid_input("\\font 后缺少控制序列"))?
             .0;
-        let csid = name
-            .csid()
-            .ok_or_else(|| Error::invalid_input("\\font 后必须是控制序列"))?;
+        let csid = match name.csid() {
+            Some(id) if !self.is_frozen_cs(id) => id,
+            Some(_) => {
+                // tex.web `get_r_token`（L22793）：冻结字体选择器不可被 `\font` 重绑
+                let _ = self.sink.write16(
+                    "! Missing control sequence inserted.\n\
+                     Please don't say `\\def cs{...}', say `\\def\\cs{...}'.\n\
+                     I've inserted an inaccessible control sequence so that your\n\
+                     definition will be completed without mixing me up too badly.\n"
+                        .to_string(),
+                );
+                self.unread(name);
+                self.intern.intern("\u{0}inaccessible")
+            }
+            None => return Err(Error::invalid_input("\\font 后必须是控制序列")),
+        };
         // 可选赋值符 '='
         self.skip_spaces()?;
         let probe = self
@@ -313,20 +326,31 @@ impl Expander {
             Some("scaled") => (None, Some(self.scan_number()?)),
             _ => (None, None),
         };
-        let font = match self.font_loader.load(&font_name, at, scaled) {
-            Ok(f) => f,
-            Err(_) => {
-                // TeX：字体加载失败 → "! Font not loadable" 报错恢复（绑定字体 0，
-                // 后续使用报更多错但作业继续；TRIP L211 `\font\mumble=mumble`）。
-                // XeTeX `\suppressfontnotfounderror > 0` 时静默绑定 nullfont 供
-                // fontspec `\ifx#1\nullfont` 探测字体存在性。
-                if self.registers.count(SUPPRESS_FONT_NOT_FOUND_REG) == 0 {
-                    let _ = self.sink.write16(format!(
-                        "! Font {font_name} not loadable: Metric (TFM) file not found.\n\
-                         I'm not loading it.\n"
-                    ));
+        let font = if font_name.is_empty() {
+            if self.registers.count(SUPPRESS_FONT_NOT_FOUND_REG) == 0 {
+                let _ = self.sink.write16(
+                    "! Font  not loadable: Metric (TFM) file not found.\n\
+                     I'm not loading it.\n"
+                        .to_string(),
+                );
+            }
+            0
+        } else {
+            match self.font_loader.load(&font_name, at, scaled) {
+                Ok(f) => f,
+                Err(_) => {
+                    // TeX：字体加载失败 → "! Font not loadable" 报错恢复（绑定字体 0，
+                    // 后续使用报更多错但作业继续；TRIP L211 `\font\mumble=mumble`）。
+                    // XeTeX `\suppressfontnotfounderror > 0` 时静默绑定 nullfont 供
+                    // fontspec `\ifx#1\nullfont` 探测字体存在性。
+                    if self.registers.count(SUPPRESS_FONT_NOT_FOUND_REG) == 0 {
+                        let _ = self.sink.write16(format!(
+                            "! Font {font_name} not loadable: Metric (TFM) file not found.\n\
+                             I'm not loading it.\n"
+                        ));
+                    }
+                    0
                 }
-                0
             }
         };
         // `\fontname` 查询登记：FontId → 外部名（失败加载绑定 0 也登记，保留名字）
@@ -383,6 +407,9 @@ impl Expander {
                 self.font_cs_names.resize(font as usize + 1, None);
             }
             self.font_cs_names[font as usize] = Some(cs_name.clone());
+            // tex.web L23372 `eqtb[font_id_base+f]:=eqtb[u]; font_id_text(f):=t`：
+            // 同步冻结字体选择器槽位，确保后续 `\the\font` 永驻该 font id。
+            let _ = self.frozen_font_cs(font);
             self.sink.font_defined(font, &cs_name)?;
         }
         self.finish_assignment();
@@ -464,7 +491,7 @@ impl Expander {
             return Err(Error::invalid_input("字体名仅支持 ASCII（M3-4 范围）"));
         }
         if name.is_empty() {
-            return Err(Error::invalid_input("\\font 后缺少字体名"));
+            return Ok(name);
         }
         // more_name 已去掉引号；仅有 XeTeX 标记时剥去文件包围与特性段。
         if name.trim_start().starts_with('[') || name.contains(':') || name.contains("/OT") {
@@ -792,7 +819,7 @@ impl Expander {
         Ok(())
     }
 
-    /// XeTeX `\XeTeXcharclass <char> [=] <class>`：Unicode 字符类赋值（0..=4095，组作用域）。
+    /// XeTeX `\XeTeXcharclass <char> [=] <class>`：Unicode 字符类赋值（0..=4096，组作用域；4096 为 `char_class_ignored`）。
     fn exec_xetex_charclass(&mut self) -> Result<()> {
         let ch = self.scan_char_code()?;
         let ch_ok = (0..=crate::font::UNICODE_MAX_CHARCODE as i64).contains(&ch);
@@ -801,7 +828,7 @@ impl Expander {
         }
         self.expect_equals()?;
         let class = self.scan_number()?;
-        let class_ok = (0..=4095).contains(&class);
+        let class_ok = (0..=i64::from(XETEX_IGNORED_CLASS)).contains(&class);
         if !class_ok {
             self.report_error(&format!("Bad character class ({class})."));
         }

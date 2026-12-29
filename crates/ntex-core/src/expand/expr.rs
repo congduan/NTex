@@ -531,7 +531,14 @@ impl Expander {
                     let mut detok = Vec::new();
                     let esc = self.params.misc[34];
                     for t in toks {
-                        detokenize_token(t, &self.intern, esc, &self.catcodes, &mut detok);
+                        detokenize_token(
+                            t,
+                            &self.intern,
+                            esc,
+                            &self.catcodes,
+                            &self.font_cs_names,
+                            &mut detok,
+                        );
                     }
                     out.extend(detok.into_iter().map(|t| (t, false)));
                 }
@@ -580,7 +587,13 @@ impl Expander {
                         .ok_or_else(|| Error::invalid_input("\\string 后无 token"))?
                         .0;
                     let mut buf = Vec::new();
-                    string_token(t, &self.intern, self.params.misc[34], &mut buf);
+                    string_token(
+                        t,
+                        &self.intern,
+                        self.params.misc[34],
+                        &self.font_cs_names,
+                        &mut buf,
+                    );
                     out.extend(buf.into_iter().map(|t| (t, false)));
                 }
                 EqSlot::Primitive(Primitive::Meaning) => {
@@ -761,12 +774,13 @@ impl Expander {
                     let a = self.scan_group_contents_xpand(true)?;
                     let b = self.scan_group_contents_xpand(true)?;
                     let v = pdf_strcmp_value(
-                    &a,
-                    &b,
-                    &self.intern,
-                    self.params.misc[34],
-                    &self.catcodes,
-                );
+                        &a,
+                        &b,
+                        &self.intern,
+                        self.params.misc[34],
+                        &self.catcodes,
+                        &self.font_cs_names,
+                    );
                     out.extend(emit_count(v).into_iter().map(|t| (t, false)));
                 }
                 // 刀H：\pdfmatch 在表达式语境同款展开（白名单原语须
@@ -776,8 +790,20 @@ impl Expander {
                     let subj = self.scan_group_contents_xpand(true)?;
                     let esc = self.params.misc[34];
                     let v = pdf_match_value(
-                        &pdf_detokenize_bytes(&pat, &self.intern, esc, &self.catcodes),
-                        &pdf_detokenize_bytes(&subj, &self.intern, esc, &self.catcodes),
+                        &pdf_detokenize_bytes(
+                            &pat,
+                            &self.intern,
+                            esc,
+                            &self.catcodes,
+                            &self.font_cs_names,
+                        ),
+                        &pdf_detokenize_bytes(
+                            &subj,
+                            &self.intern,
+                            esc,
+                            &self.catcodes,
+                            &self.font_cs_names,
+                        ),
                     );
                     out.extend(emit_count(v).into_iter().map(|t| (t, false)));
                 }
@@ -829,6 +855,7 @@ impl Expander {
                             &self.intern,
                             self.params.misc[34],
                             &self.catcodes,
+                            &self.font_cs_names,
                         );
                         let hex = md5_hex_upper(&text);
                         out.extend(pdf_text_tokens(&hex).into_iter().map(|t| (t, false)));
@@ -1422,7 +1449,14 @@ impl Expander {
         let mut out = Vec::new();
         let esc = self.params.misc[34];
         for t in toks {
-            detokenize_token(t, &self.intern, esc, &self.catcodes, &mut out);
+            detokenize_token(
+                t,
+                &self.intern,
+                esc,
+                &self.catcodes,
+                &self.font_cs_names,
+                &mut out,
+            );
         }
         self.emit_tokens(out)
     }
@@ -1481,7 +1515,14 @@ impl Expander {
         let mut text: Vec<Token> = Vec::new();
         let esc = self.params.misc[34];
         for t in toks {
-            detokenize_token(t, &self.intern, esc, &self.catcodes, &mut text);
+            detokenize_token(
+                t,
+                &self.intern,
+                esc,
+                &self.catcodes,
+                &self.font_cs_names,
+                &mut text,
+            );
         }
         let bytes: Vec<u8> = text
             .iter()
