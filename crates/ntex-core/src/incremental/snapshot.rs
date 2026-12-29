@@ -183,7 +183,6 @@ impl ChainDelta {
         // `Expander::control_output_visible_equal`（与 `snapshot_states_equal`
         // 的 `ControlState::output_visible_equal` 同一字段清单）。
         let control_differs = !e.control_output_visible_equal(&reference.cp.control);
-        let t3 = std::time::Instant::now();
         let cur = e.eqtb().slots();
         let snap = reference.eqtb();
         let common = cur.len().min(snap.len());
