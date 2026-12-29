@@ -622,8 +622,13 @@ impl Typesetter {
     /// TFM 字体模式（M3-4）：`\font\cs=cmr10` 加载真实度量，
     /// 字符维度/词间空白来自 TFM；`\font` 定义的 cs 作为字体选择器。
     pub fn with_tfm() -> Self {
+        Self::with_tfm_identity(ntex_core::expand::EngineIdentity::PdfTeX)
+    }
+
+    /// 在格式初始化前选择引擎身份，字体与布局配置保持一致。
+    pub fn with_tfm_identity(identity: ntex_core::expand::EngineIdentity) -> Self {
         Self {
-            expander: Expander::new(),
+            expander: Expander::with_identity(identity),
             fonts: Fonts::Tfm(Rc::new(RefCell::new(Vec::new()))),
             last_transcript: String::new(),
             shipped: Vec::new(),

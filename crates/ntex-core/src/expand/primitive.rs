@@ -227,6 +227,7 @@ impl Expander {
             Primitive::HyphenChar => self.exec_hyphenchar(),
             Primitive::DelCode => self.exec_delcode(),
             Primitive::MathCode => self.exec_mathcode(),
+            Primitive::Umathcode => self.exec_umathcode(),
             Primitive::SkewChar => self.exec_skewchar(),
             Primitive::FontName => self.exec_fontname(),
             Primitive::TextFont | Primitive::ScriptFont | Primitive::ScriptScriptFont => {

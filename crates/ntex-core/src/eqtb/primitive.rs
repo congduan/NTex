@@ -62,6 +62,20 @@ macro_rules! define_primitives {
 define_primitives! {
     /// M1 原语集（随里程碑扩充）。
     EXPANDABLE: [
+        XeTeXVersion,
+        XeTeXRevision,
+        Ucharcat,
+        XeTeXFontType,
+        XeTeXCountVariations,
+        XeTeXOTCountScripts,
+        XeTeXOTCountLanguages,
+        XeTeXOTCountFeatures,
+        XeTeXOTScriptTag,
+        XeTeXOTLanguageTag,
+        XeTeXOTFeatureTag,
+        XeTeXFeatureName,
+        XeTeXSelectorName,
+        XeTeXIsExclusiveFeature,
         Expandafter,
         Noexpand,
         The,
@@ -796,4 +810,20 @@ define_primitives! {
     // PDF-PRIMITIVE-STUB 标记（与 pdfdest/pdfstartlink 同纪律，不收 token
     // 进正文流）。变体追加在尾部，保持既有 .fmt 原语编号不重排。
     PdfOutline,
+    // XeTeX 身份与原生字体查询；追加编号，保持旧 fmt 编码兼容。
+    XeTeXVersion,
+    XeTeXRevision,
+    Ucharcat,
+    XeTeXFontType,
+    XeTeXCountVariations,
+    XeTeXOTCountScripts,
+    XeTeXOTCountLanguages,
+    XeTeXOTCountFeatures,
+    XeTeXOTScriptTag,
+    XeTeXOTLanguageTag,
+    XeTeXOTFeatureTag,
+    XeTeXFeatureName,
+    XeTeXSelectorName,
+    XeTeXIsExclusiveFeature,
+    Umathcode,
 }

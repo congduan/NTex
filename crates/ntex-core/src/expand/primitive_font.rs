@@ -318,10 +318,14 @@ impl Expander {
             Err(_) => {
                 // TeX：字体加载失败 → "! Font not loadable" 报错恢复（绑定字体 0，
                 // 后续使用报更多错但作业继续；TRIP L211 `\font\mumble=mumble`）。
-                let _ = self.sink.write16(format!(
-                    "! Font {font_name} not loadable: Metric (TFM) file not found.\n\
-                     I'm not loading it.\n"
-                ));
+                // XeTeX `\suppressfontnotfounderror > 0` 时静默绑定 nullfont 供
+                // fontspec `\ifx#1\nullfont` 探测字体存在性。
+                if self.registers.count(SUPPRESS_FONT_NOT_FOUND_REG) == 0 {
+                    let _ = self.sink.write16(format!(
+                        "! Font {font_name} not loadable: Metric (TFM) file not found.\n\
+                         I'm not loading it.\n"
+                    ));
+                }
                 0
             }
         };
@@ -418,6 +422,38 @@ impl Expander {
     /// **宏** `\external@font`——真 TeX 在 `\font` 名字扫描内展开它。
     /// 此前只收 cat 11/12 字面字符，遇宏退栈 → 空名 →「\font 后缺少字体名」
     /// 致命，`\DeclarePreloadSizes`（preload.ltx l.47 起）全段卡死。
+    /// XeTeX 查询统一消费参数，三个展开入口共用，避免 edef 与执行位分叉。
+    fn xetex_tokens(&mut self, p: Primitive) -> Result<Vec<Token>> {
+        match p {
+            Primitive::XeTeXVersion => return Ok(emit_count(0)),
+            Primitive::XeTeXRevision => return Ok(".999998".bytes().map(|b| Token::char(Catcode::Other, u32::from(b))).collect()),
+            Primitive::Ucharcat => {
+                let ch = self.scan_number()?;
+                let cat = self.scan_number()?;
+                if !(0..=0x10ffff).contains(&ch) || !(0..=15).contains(&cat) {
+                    return Err(Error::invalid_input("Ucharcat 字符码或类别码越界"));
+                }
+                return Ok(vec![Token::char(Catcode::from_u8(cat as u8).ok_or_else(|| Error::invalid_input("Ucharcat 类别码越界"))?, ch as u32)]);
+            }
+            _ => {}
+        }
+        let font = self.scan_font_ident()?;
+        if p == Primitive::XeTeXFontType {
+            return Ok(emit_count(if self.font_loader.char_code_limit(font) > 255 { 2 } else { 0 }));
+        }
+        // 当前无 OpenType 特性枚举；按 XeTeX 实参形状消费后返回 0。
+        let args = match p {
+            Primitive::XeTeXOTCountLanguages | Primitive::XeTeXOTScriptTag
+                | Primitive::XeTeXFeatureName | Primitive::XeTeXIsExclusiveFeature => 1,
+            Primitive::XeTeXOTCountFeatures | Primitive::XeTeXOTLanguageTag
+                | Primitive::XeTeXSelectorName => 2,
+            Primitive::XeTeXOTFeatureTag => 3,
+            _ => 0,
+        };
+        for _ in 0..args { self.scan_number()?; }
+        Ok(emit_count(0))
+    }
+
     fn scan_font_name(&mut self) -> Result<String> {
         self.skip_name_leading_blanks()?;
         let mut name = String::new();
@@ -429,6 +465,20 @@ impl Expander {
         }
         if name.is_empty() {
             return Err(Error::invalid_input("\\font 后缺少字体名"));
+        }
+        // more_name 已去掉引号；仅有 XeTeX 标记时剥去文件包围与特性段。
+        if name.trim_start().starts_with('[') || name.contains(':') || name.contains("/OT") {
+            let mut base = name.trim();
+            if let Some(inner) = base.strip_prefix('[') {
+                if let Some(end) = inner.find(']') { base = &inner[..end]; }
+            } else {
+                base = base.strip_prefix("kpse:").unwrap_or(base);
+                base = base.split(':').next().unwrap_or(base);
+                for suffix in ["/OT", "/BI", "/B", "/I"] {
+                    if let Some(prefix) = base.trim().strip_suffix(suffix) { base = prefix; }
+                }
+            }
+            name = base.trim().strip_prefix("kpse:").unwrap_or(base.trim()).trim().to_string();
         }
         Ok(name)
     }
@@ -689,10 +739,55 @@ impl Expander {
         if !global && self.group_level > 0 {
             self.save_stack.push((
                 self.group_level,
-                SavedValue::MathCode { byte, prev },
+                SavedValue::MathCode {
+                    code: u32::from(byte),
+                    prev,
+                },
             ));
         }
         self.mathcodes.insert(u32::from(byte), value);
+        self.finish_assignment();
+        Ok(())
+    }
+
+    /// XeTeX `\Umathcode <char> [=] <class> <fam> <slot>`：Unicode 数学码赋值。
+    ///
+    /// 合法范围：char/slot ∈ `0..=0x10FFFF`、class ∈ `0..=7`、fam ∈ `0..=255`。
+    /// 8-bit 兼容域（fam ≤ 15 且 slot ≤ 255）复用 `mathcodes: HashMap<u32, u32>` 的
+    /// 经典位形 `(class << 12) | (fam << 8) | slot`（GT `xetex -ini`：`\Umathcode97=7 2 98`
+    /// 后 `\the\mathcode97` 读回 `29282 = 0x7262`）；超 8-bit 项暂保留原槽以免破坏
+    /// TeX82/TFM 数学路径，且无需改动 `.fmt` schema。
+    fn exec_umathcode(&mut self) -> Result<()> {
+        let ch = self.scan_char_code()?;
+        self.expect_equals()?;
+        let class = self.scan_number()?;
+        let fam = self.scan_number()?;
+        let slot = self.scan_number()?;
+        if !(0..=0x10_FFFF).contains(&ch)
+            || !(0..=7).contains(&class)
+            || !(0..=255).contains(&fam)
+            || !(0..=0x10_FFFF).contains(&slot)
+        {
+            let _ = self.sink.write16(format!(
+                "! Invalid Umathcode ({ch} = {class} {fam} {slot}).\n\
+                 I didn't change it.\n"
+            ));
+            self.finish_assignment();
+            return Ok(());
+        }
+        let ch = ch as u32;
+        let global = self.is_global();
+        if fam <= 15 && slot <= 255 {
+            let value = ((class as u32) << 12) | ((fam as u32) << 8) | (slot as u32);
+            let prev = self.mathcodes.get(&ch).copied();
+            if !global && self.group_level > 0 {
+                self.save_stack.push((
+                    self.group_level,
+                    SavedValue::MathCode { code: ch, prev },
+                ));
+            }
+            self.mathcodes.insert(ch, value);
+        }
         self.finish_assignment();
         Ok(())
     }

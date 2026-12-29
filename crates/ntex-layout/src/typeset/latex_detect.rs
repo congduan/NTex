@@ -166,7 +166,7 @@ fn has_env_marker(line: &str) -> bool {
 
 #[cfg(test)]
 mod latex_detect_tests {
-    use super::{looks_like_latex, wrap_latex_fragment};
+    use super::{looks_like_latex, requires_xetex, wrap_latex_fragment};
 
     #[test]
     fn detects_latex_features() {
@@ -270,4 +270,30 @@ mod latex_detect_tests {
         // 非 LaTeX 源不补（plain 不受影响）
         assert!(wrap_latex_fragment("\\font\\cmr=cmr10 hello\\end").is_none());
     }
+
+    #[test]
+    fn requires_xetex_detects_unicode_packages_and_ignores_comments() {
+        assert!(requires_xetex("\\documentclass{article}\n\\usepackage{fontspec}"));
+        assert!(requires_xetex("\\usepackage[no-math]{fontspec}"));
+        assert!(requires_xetex("\\usepackage{amsmath, xeCJK}"));
+        assert!(requires_xetex("\\usepackage{unicode-math}"));
+        assert!(!requires_xetex("% \\usepackage{fontspec}\n\\documentclass{article}"));
+        assert!(!requires_xetex("\\documentclass{article}\n\\usepackage{amsmath,geometry}"));
+    }
+}
+
+/// 按与 LaTeX 检测相同的注释规则选择 Unicode 引擎格式。
+pub fn requires_xetex(src: &str) -> bool {
+    let source = src.lines().map(strip_line_comment).collect::<Vec<_>>().join("\n");
+    for tail in source.split("\\usepackage").skip(1) {
+        let mut tail = tail.trim_start();
+        if let Some(options) = tail.strip_prefix('[') {
+            let Some(end) = options.find(']') else { continue; };
+            tail = options[end+1..].trim_start();
+        }
+        if let Some(list) = tail.strip_prefix('{').and_then(|s| s.split_once('}').map(|p| p.0)) {
+            if list.split(',').any(|p| matches!(p.trim(), "fontspec" | "xeCJK" | "unicode-math")) { return true; }
+        }
+    }
+    false
 }

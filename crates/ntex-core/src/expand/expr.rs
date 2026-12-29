@@ -720,6 +720,9 @@ impl Expander {
                         out.push((tok, false));
                     }
                 }
+                EqSlot::Primitive(p @ (Primitive::XeTeXVersion | Primitive::XeTeXRevision | Primitive::Ucharcat | Primitive::XeTeXFontType | Primitive::XeTeXCountVariations | Primitive::XeTeXOTCountScripts | Primitive::XeTeXOTCountLanguages | Primitive::XeTeXOTCountFeatures | Primitive::XeTeXOTScriptTag | Primitive::XeTeXOTLanguageTag | Primitive::XeTeXOTFeatureTag | Primitive::XeTeXFeatureName | Primitive::XeTeXSelectorName | Primitive::XeTeXIsExclusiveFeature)) => {
+                    out.extend(self.xetex_tokens(p)?.into_iter().map(|t| (t, false)));
+                }
                 EqSlot::Primitive(Primitive::PdfTeXVersion) => {
                     out.extend(emit_count(140).into_iter().map(|t| (t, false)));
                 }

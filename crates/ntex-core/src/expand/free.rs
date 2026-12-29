@@ -63,6 +63,16 @@ fn default_uccodes() -> [i64; 256] {
     t
 }
 
+/// INITEX 初始 sfcode 表（tex.web `@<Initialize the catcode tables@>`：全 1000，
+/// 大写字母 A–Z 为 999；对齐 `ntex-layout` `init_sfcodes` 与 XeTeX/pdfTeX INITEX）。
+fn default_sfcodes() -> [u32; 256] {
+    let mut t = [1000u32; 256];
+    for c in b'A'..=b'Z' {
+        t[c as usize] = 999;
+    }
+    t
+}
+
 /// 宏体实参替换，保留实参 token 的 `\noexpand` 一次性冻结位。
 fn materialize_pairs(body: &[Token], args: &[ArgArray]) -> Vec<(Token, bool)> {
     let mut out = Vec::with_capacity(body.len());
@@ -837,7 +847,7 @@ fn is_math_prim(p: Primitive) -> bool {
 fn is_expandable_prim(p: Primitive) -> bool {
     matches!(
         p,
-        Primitive::NumExpr
+        Primitive::XeTeXVersion | Primitive::XeTeXRevision | Primitive::Ucharcat | Primitive::XeTeXFontType | Primitive::XeTeXCountVariations | Primitive::XeTeXOTCountScripts | Primitive::XeTeXOTCountLanguages | Primitive::XeTeXOTCountFeatures | Primitive::XeTeXOTScriptTag | Primitive::XeTeXOTLanguageTag | Primitive::XeTeXOTFeatureTag | Primitive::XeTeXFeatureName | Primitive::XeTeXSelectorName | Primitive::XeTeXIsExclusiveFeature | Primitive::NumExpr
             | Primitive::Dimexpr
             | Primitive::Glueexpr
             | Primitive::Muexpr

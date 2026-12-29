@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ntex_io::Vfs;
+use ntex_layout::EngineIdentity;
 use ntex_pkg::resolve::{self, RequireKind};
 use ntex_pkg::source::{LocalTexLiveSource, ResolveOutcome, SourceChain};
 use ntex_pkg::tlpdb::TlPdb;
@@ -63,6 +64,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let mut positional: Vec<&String> = Vec::new();
     let mut input_paths: Vec<String> = Vec::new();
+    let mut identity = EngineIdentity::PdfTeX;
     let mut quiet = false;
     let mut no_plain = false;
     let mut dump_fmt: Option<String> = None;
@@ -111,6 +113,14 @@ fn main() -> ExitCode {
                 Some(p) => dump_fmt = Some(p.clone()),
                 None => {
                     eprintln!("--dump 需要一个 .fmt 输出路径参数");
+                    return ExitCode::from(2);
+                }
+            },
+            "--engine" => match it.next().map(String::as_str) {
+                Some("xetex") => identity = EngineIdentity::XeTeX,
+                Some("pdftex") => identity = EngineIdentity::PdfTeX,
+                _ => {
+                    eprintln!("--engine 需要 pdftex 或 xetex");
                     return ExitCode::from(2);
                 }
             },
@@ -182,6 +192,7 @@ fn main() -> ExitCode {
             generate_fmt.as_deref().unwrap_or_default(),
             &input_paths,
             quiet,
+            identity,
         );
     }
     if positional.is_empty() || positional.len() > 2 {
@@ -214,7 +225,7 @@ fn main() -> ExitCode {
         pkg_root = discover_pkg_root(pkg_tlpdb.as_deref());
     }
 
-    let mut ts = ntex_layout::typeset::Typesetter::with_tfm();
+    let mut ts = ntex_layout::typeset::Typesetter::with_tfm_identity(identity);
     ts.set_strict_eof_stop(true);
     let job_name = PathBuf::from(input)
         .file_stem()
@@ -268,7 +279,11 @@ fn main() -> ExitCode {
         // 显式 `--fmt latex.fmt` 与下面的自动分支同口径：断字表（PatternTrie）
         // 住排版器跨不进 `.fmt` 快照，缺补种则 `\language=0` 无表、全文档不断词。
         // 仅 LaTeX fmt 需要；plain/TRIP 系 fmt 保持零影响。
-        if resolved.file_name().and_then(|n| n.to_str()) == Some("latex.fmt") {
+        if resolved
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| matches!(name, "latex.fmt" | "latex-xetex.fmt"))
+        {
             ts.set_preload_hyphen(true);
         }
     }
@@ -312,7 +327,14 @@ fn main() -> ExitCode {
         // 等价源首行 `\input plain`）。显式 --fmt 始终优先；--no-plain
         // 无特征时保持 plain 语义受控关闭。
         if looks_like_latex(&text) {
-            if let Some(fmt_path) = resolve_format_path("latex.fmt") {
+            let selected = if identity == EngineIdentity::XeTeX
+                || ntex_layout::typeset::requires_xetex(&text)
+            {
+                resolve_format_path("latex-xetex.fmt").or_else(|| resolve_format_path("latex.fmt"))
+            } else {
+                resolve_format_path("latex.fmt")
+            };
+            if let Some(fmt_path) = selected {
                 match fs::read(&fmt_path) {
                     Ok(data) => match ntex_format::load(&mut &data[..]) {
                         Ok(mut state) => {
@@ -876,7 +898,12 @@ fn resolve_format_path(name: &str) -> Option<PathBuf> {
     dirs.into_iter().map(|d| d.join(name)).find(|p| p.exists())
 }
 
-fn generate_latex_fmt(output: &str, input_paths: &[String], quiet: bool) -> ExitCode {
+fn generate_latex_fmt(
+    output: &str,
+    input_paths: &[String],
+    quiet: bool,
+    identity: EngineIdentity,
+) -> ExitCode {
     let Some(init_path) = resolve_format_path("ltxinit.tex") else {
         eprintln!("找不到 ltxinit.tex（已查 cwd、可执行文件同目录和 assets/fmt）");
         return ExitCode::FAILURE;
@@ -888,7 +915,7 @@ fn generate_latex_fmt(output: &str, input_paths: &[String], quiet: bool) -> Exit
             return ExitCode::FAILURE;
         }
     };
-    let mut ts = ntex_layout::typeset::Typesetter::with_tfm().initex();
+    let mut ts = ntex_layout::typeset::Typesetter::with_tfm_identity(identity).initex();
     install_distribution_tfm_source();
     ts.set_vfs(default_vfs(input_paths));
     ts.use_embedded_format();

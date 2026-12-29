@@ -99,6 +99,10 @@ impl Expander {
             }
             // LaTeX 兼容第八刀：pdfTeX 探测原语。只读整数单独出现展开为数字
             // （仿 \eTeXversion；数字上下文另有 scan.rs 直读臂）。
+            p @ (Primitive::XeTeXVersion | Primitive::XeTeXRevision | Primitive::Ucharcat | Primitive::XeTeXFontType | Primitive::XeTeXCountVariations | Primitive::XeTeXOTCountScripts | Primitive::XeTeXOTCountLanguages | Primitive::XeTeXOTCountFeatures | Primitive::XeTeXOTScriptTag | Primitive::XeTeXOTLanguageTag | Primitive::XeTeXOTFeatureTag | Primitive::XeTeXFeatureName | Primitive::XeTeXSelectorName | Primitive::XeTeXIsExclusiveFeature) => {
+                let tokens = self.xetex_tokens(p)?;
+                self.emit_tokens(tokens)
+            }
             Primitive::PdfTeXVersion => self.emit_tokens(emit_count(140)),
             Primitive::PdfTeXRevision => self.emit_tokens(emit_count(25)),
             Primitive::PdfShellEscape => self.emit_tokens(emit_count(0)),

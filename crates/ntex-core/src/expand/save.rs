@@ -610,6 +610,7 @@ impl Expander {
                 Primitive::PdfRandomSeed => {
                     Ok(emit_count(self.params.misc[PDF_RANDOM_SEED_IDX]))
                 }
+                p @ (Primitive::XeTeXVersion | Primitive::XeTeXRevision | Primitive::Ucharcat | Primitive::XeTeXFontType | Primitive::XeTeXCountVariations | Primitive::XeTeXOTCountScripts | Primitive::XeTeXOTCountLanguages | Primitive::XeTeXOTCountFeatures | Primitive::XeTeXOTScriptTag | Primitive::XeTeXOTLanguageTag | Primitive::XeTeXOTFeatureTag | Primitive::XeTeXFeatureName | Primitive::XeTeXSelectorName | Primitive::XeTeXIsExclusiveFeature) => self.xetex_tokens(*p),
                 Primitive::PdfTeXBanner => Ok(pdf_banner_tokens()),
                 Primitive::PdfCreationDate => {
                     let p = |q: Primitive| -> i64 {
@@ -1212,12 +1213,12 @@ impl Expander {
                     self.delcodes.remove(&u32::from(byte));
                 }
             },
-            SavedValue::MathCode { byte, prev } => match prev {
+            SavedValue::MathCode { code, prev } => match prev {
                 Some(v) => {
-                    self.mathcodes.insert(u32::from(byte), v);
+                    self.mathcodes.insert(code, v);
                 }
                 None => {
-                    self.mathcodes.remove(&u32::from(byte));
+                    self.mathcodes.remove(&code);
                 }
             },
             SavedValue::LcCode { byte, prev } => self.lccodes[byte as usize] = prev,
@@ -1307,10 +1308,10 @@ impl Expander {
                 byte,
                 prev.unwrap_or(0)
             ),
-            SavedValue::MathCode { byte, prev } => format!(
+            SavedValue::MathCode { code, prev } => format!(
                 "{}{}={}",
                 self.esc("mathcode"),
-                byte,
+                code,
                 prev.unwrap_or(0)
             ),
             // tex.web 恢复跟踪不覆盖：HyphenChar/SkewChar/PenaltyArray

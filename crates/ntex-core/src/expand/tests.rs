@@ -2680,6 +2680,110 @@ I changed this one to zero.
         assert_eq!(expand(r"\the\pdfoutput|\the\pdftexversion").unwrap(), "0|140");
     }
 
+    fn expand_xetex(src: &str) -> Result<String> {
+        let mut e = Expander::with_identity(EngineIdentity::XeTeX);
+        e.run_source(src)?;
+        Ok(e.output()
+            .iter()
+            .map(|t| t.charcode().and_then(char::from_u32).unwrap_or('\u{FFFD}'))
+            .collect())
+    }
+
+    #[test]
+    fn xetex_identity_gates_primitives_and_keeps_uchar_undefined() {
+        // PdfTeX 默认身份：XeTeX 原语与 \Umathcode/\suppressfontnotfounderror 保持未定义
+        let probe = concat!(
+            r"\ifdefined\XeTeXversion T\else F\fi",
+            r"\ifdefined\XeTeXrevision T\else F\fi",
+            r"\ifdefined\Ucharcat T\else F\fi",
+            r"\ifdefined\Umathcode T\else F\fi",
+            r"\ifdefined\suppressfontnotfounderror T\else F\fi",
+            r"\ifdefined\Uchar T\else F\fi",
+            r"\ifdefined\pdftexversion T\else F\fi",
+        );
+        assert_eq!(expand(probe).unwrap(), "FFFFFFT");
+        // XeTeX 身份：开放 XeTeX 族与 \Umathcode/\suppressfontnotfounderror，
+        // 屏蔽 \pdftexversion 族，且刻意保持 \Uchar 未定义（使 load-unicode-data 早退）。
+        assert_eq!(expand_xetex(probe).unwrap(), "TTTTTFF");
+        assert_eq!(
+            expand_xetex(r"\XeTeXversion\XeTeXrevision|\Ucharcat65 11|\the\suppressfontnotfounderror")
+                .unwrap(),
+            "0.999998|A|0"
+        );
+    }
+
+    #[test]
+    fn umathcode_writes_classic_mathcodes_and_respects_group_scope() {
+        // GT (xetex -ini): \Umathcode97=7 2 98 -> \the\mathcode97 = 29282 (0x7262)
+        assert_eq!(
+            expand_xetex(
+                r"\Umathcode97=7 2 98 \the\mathcode97|\begingroup\Umathcode97=0 0 97 \the\mathcode97\endgroup|\the\mathcode97"
+            )
+            .unwrap(),
+            "29282|97|29282"
+        );
+        // \global\Umathcode 跨组持久；超 8-bit 槽（fam>15 或 slot>255）正常消费参数不破坏经典表
+        assert_eq!(
+            expand_xetex(
+                r"\begingroup\global\Umathcode97=7 2 98 \Umathcode97=7 16 98 \Umathcode97=7 1 300 \endgroup\the\mathcode97"
+            )
+            .unwrap(),
+            "29282"
+        );
+    }
+
+    #[test]
+    fn suppressfontnotfounderror_silences_missing_font_and_binds_nullfont() {
+        // NoFontLoader 恒报错；\suppressfontnotfounderror=1 时静默绑定 \nullfont 且随组恢复
+        let mut e = Expander::with_identity(EngineIdentity::XeTeX);
+        e.run_source(
+            r"\begingroup\suppressfontnotfounderror=1 \font\f=nosuchfont\relax \ifx\f\nullfont N\else Y\fi\endgroup|\the\suppressfontnotfounderror",
+        )
+        .unwrap();
+        let out: String = e
+            .output()
+            .iter()
+            .map(|t| t.charcode().and_then(char::from_u32).unwrap_or('\u{FFFD}'))
+            .collect();
+        let mut sink = e.take_sink();
+        let sink = sink.as_any_mut().downcast_mut::<VecSink>().unwrap();
+        assert_eq!(out, "N|0");
+        assert!(
+            !sink.transcript.contains("! Font"),
+            "suppressfontnotfounderror=1 不得报 Font not loadable：{}",
+            sink.transcript
+        );
+
+        // 恢复 0 后再次加载缺字应照常报错
+        let mut e2 = Expander::with_identity(EngineIdentity::XeTeX);
+        e2.run_source(r"\font\f=nosuchfont ").unwrap();
+        let mut sink2 = e2.take_sink();
+        let sink2 = sink2.as_any_mut().downcast_mut::<VecSink>().unwrap();
+        assert!(
+            sink2.transcript.contains("! Font nosuchfont not loadable"),
+            "suppressfontnotfounderror=0 应报缺字错：{}",
+            sink2.transcript
+        );
+    }
+
+    #[test]
+    fn initex_default_sfcode_uppercase_is_999() {
+        // tex.web @<Initialize the catcode tables@> & GT (pdftex/xetex -ini): A..Z = 999, 其余 = 1000
+        assert_eq!(
+            expand(r"\the\sfcode`A|\the\sfcode`Z|\the\sfcode`a").unwrap(),
+            "999|999|1000"
+        );
+    }
+
+    #[test]
+    fn xetex_font_name_syntax_strips_brackets_and_features() {
+        let (_, _, calls) =
+            font_run(r#"\font\a="[lmroman10-regular.otf]:mapping=tex-text;" \font\b="kpse:lmroman10-bold/OT:+liga" "#)
+                .unwrap();
+        assert_eq!(calls[0].0, "lmroman10-regular.otf");
+        assert_eq!(calls[1].0, "lmroman10-bold");
+    }
+
     // ── 按域拆分的测试子模块（R2 纯移动，helper 留主文件走 super::* 链） ──
     mod tests_macro { include!("tests_macro.rs"); }
     // 刀L：halign preamble 展开臂 + 参数文本/定义体 outer 恢复（TRIP l.363 链）。

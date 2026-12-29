@@ -333,9 +333,9 @@ pub(crate) enum SavedValue {
         byte: u8,
         prev: Option<u32>,
     },
-    /// TRIP 冲刺：`\mathcode`：数学码表项（组内局部保存）。
+    /// TRIP 冲刺：`\mathcode` / `\Umathcode`：数学码表项（组内局部保存）。
     MathCode {
-        byte: u8,
+        code: u32,
         prev: Option<u32>,
     },
     /// `\lccode`：小写码表项（ETRIP 断字；组内局部保存）。
@@ -1196,6 +1196,17 @@ pub struct Expander {
     pdf_page_resources: Vec<Token>,
 }
 
+/// XeTeX `\suppressfontnotfounderror` 借用的尾部 count 寄存器槽。
+const SUPPRESS_FONT_NOT_FOUND_REG: usize = 32765;
+
+/// 格式构建时的引擎身份；载入 fmt 后以快照中的原语定义为准。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EngineIdentity {
+    #[default]
+    PdfTeX,
+    XeTeX,
+}
+
 impl Expander {
     /// 创建引擎（字节码轨道）并注册 M1 内建原语。
     pub fn new() -> Self {
@@ -1217,7 +1228,16 @@ impl Expander {
         self
     }
 
+    /// 在注册原语之前选择身份。
+    pub fn with_identity(identity: EngineIdentity) -> Self {
+        Self::with_bytecode_identity(true, identity)
+    }
+
     fn with_bytecode(use_bytecode: bool) -> Self {
+        Self::with_bytecode_identity(use_bytecode, EngineIdentity::PdfTeX)
+    }
+
+    fn with_bytecode_identity(use_bytecode: bool, identity: EngineIdentity) -> Self {
         let mut e = Self {
             intern: InternTable::new(),
             eqtb: Eqtb::new(),
@@ -1226,7 +1246,7 @@ impl Expander {
             cur_cs: None,
             catcodes: CatcodeTable::new(),
             catcode_tables: Vec::new(),
-            sfcodes: [1000; 256],
+            sfcodes: default_sfcodes(),
             stack: Vec::new(),
             macro_trace: std::env::var("NTEX_CALL_TRACE")
                 .ok()
@@ -1339,7 +1359,7 @@ impl Expander {
             pdf_last_xform: 0,
             pdf_page_resources: Vec::new(),
         };
-        e.register_builtins();
+        e.register_builtins(identity);
         e
     }
 

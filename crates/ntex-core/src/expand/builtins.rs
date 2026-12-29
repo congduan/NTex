@@ -6,7 +6,7 @@
 /// Step B 补 PDF 变换栈 \pdfsave/\pdfsetmatrix/\pdfrestore 3 项；
 /// ctex 第二墙补 catcode table 三原语），
 /// 供 `register_builtins` 注册与 `tests.rs` 的一致性测试共用。
-pub(crate) const BUILTINS: [(&str, Primitive); 459] = [
+pub(crate) const BUILTINS: [(&str, Primitive); 474] = [
     ("def", Primitive::Def),
     ("edef", Primitive::Edef),
     ("gdef", Primitive::Gdef),
@@ -518,6 +518,21 @@ pub(crate) const BUILTINS: [(&str, Primitive); 459] = [
     // eqtb/primitive.rs 该族注释与 docs/archive/latex-feasibility.md §15）。
     // 版本值对齐 pdfTeX 1.40.25（TeX Live 2024–2025 世代；
     // latex.ltx engine-check 只要求 v1.40，l3kernel 仅探测存在性）。
+    ("XeTeXversion", Primitive::XeTeXVersion),
+    ("XeTeXrevision", Primitive::XeTeXRevision),
+    ("Ucharcat", Primitive::Ucharcat),
+    ("XeTeXfonttype", Primitive::XeTeXFontType),
+    ("XeTeXcountvariations", Primitive::XeTeXCountVariations),
+    ("XeTeXOTcountscripts", Primitive::XeTeXOTCountScripts),
+    ("XeTeXOTcountlanguages", Primitive::XeTeXOTCountLanguages),
+    ("XeTeXOTcountfeatures", Primitive::XeTeXOTCountFeatures),
+    ("XeTeXOTscripttag", Primitive::XeTeXOTScriptTag),
+    ("XeTeXOTlanguagetag", Primitive::XeTeXOTLanguageTag),
+    ("XeTeXOTfeaturetag", Primitive::XeTeXOTFeatureTag),
+    ("XeTeXfeaturename", Primitive::XeTeXFeatureName),
+    ("XeTeXselectorname", Primitive::XeTeXSelectorName),
+    ("XeTeXisexclusivefeature", Primitive::XeTeXIsExclusiveFeature),
+    ("Umathcode", Primitive::Umathcode),
     ("pdftexversion", Primitive::PdfTeXVersion),
     ("pdftexrevision", Primitive::PdfTeXRevision),
     ("pdftexbanner", Primitive::PdfTeXBanner),
@@ -642,10 +657,27 @@ pub(crate) fn primitive_name(prim: Primitive) -> &'static str {
 }
 
 impl Expander {
-    fn register_builtins(&mut self) {
+    fn register_builtins(&mut self, identity: EngineIdentity) {
         for (name, prim) in BUILTINS {
+            let xetex = name.starts_with("XeTeX") || matches!(name, "Ucharcat" | "Umathcode");
+            if (xetex && identity != EngineIdentity::XeTeX)
+                || (identity == EngineIdentity::XeTeX
+                    && matches!(prim, Primitive::PdfTeXVersion | Primitive::PdfTeXRevision | Primitive::PdfTeXBanner)) {
+                continue;
+            }
             let csid = self.intern.intern(name);
             self.eqtb.set_primitive(csid, prim);
+        }
+        if identity == EngineIdentity::XeTeX {
+            // 与 pdf 页面参数同款尾槽：组作用域、整数读取与 fmt 快照共用寄存器机制。
+            for (name, idx) in [
+                ("XeTeXuseglyphmetrics", 32767),
+                ("XeTeXdashbreakstate", 32766),
+                ("suppressfontnotfounderror", SUPPRESS_FONT_NOT_FOUND_REG),
+            ] {
+                let csid = self.intern.intern(name);
+                self.eqtb.set_register(csid, crate::register::RegKind::Count, idx);
+            }
         }
         // \nullfont：内建空字体（TeX 的 null font，无字符；固定字体槽 0）
         let nullfont = self.intern.intern("nullfont");
