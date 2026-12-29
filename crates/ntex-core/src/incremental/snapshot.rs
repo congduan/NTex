@@ -84,13 +84,18 @@ pub fn state_matches(value: &ValueState, eqtb: &[EqSlot], snap: &StateSnapshot) 
 /// 不一致。比较面只取对输出可见的字段（见 `ControlState` 文档的排除项），
 /// 逐字段比较无克隆，捕获段时算一次、不进 `edit` 热路径。
 pub fn snapshot_states_equal(a: &StateSnapshot, b: &StateSnapshot) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
     let prof = std::env::var_os("NTEX_CORE_PROF").is_some();
+    #[cfg(not(target_arch = "wasm32"))]
     let t0 = std::time::Instant::now();
     let v = a.value() == b.value();
+    #[cfg(not(target_arch = "wasm32"))]
     let t1 = std::time::Instant::now();
     let s = slots_semantically_equal(a.eqtb(), b.eqtb());
+    #[cfg(not(target_arch = "wasm32"))]
     let t2 = std::time::Instant::now();
     let c = a.cp.control.output_visible_equal(&b.cp.control);
+    #[cfg(not(target_arch = "wasm32"))]
     if prof {
         eprintln!(
             "[coreprof] states_equal value={}us slots={}us ctrl={}us value_eq={}",
@@ -152,12 +157,16 @@ impl ChainDelta {
     /// 槽规模不一致（段间新驻留 cs / 回滚截断）时，超出共同前缀的槽一律视为
     /// 变化——"未驻留"即 `Undefined`，与已有槽不等。
     pub fn capture(e: &Expander, reference: &StateSnapshot) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
         let prof = std::env::var_os("NTEX_CORE_PROF").is_some();
+        #[cfg(not(target_arch = "wasm32"))]
         let t0 = std::time::Instant::now();
         let value = e.value_state();
         let value_differs = non_register_values_differ(&value, reference.value());
+        #[cfg(not(target_arch = "wasm32"))]
         let t1 = std::time::Instant::now();
         let reg_changes = register_changes(&value.registers, &reference.value().registers);
+        #[cfg(not(target_arch = "wasm32"))]
         let t2 = std::time::Instant::now();
         // 参数穷举比较 → 按键分拣：白名单内进 param_changes（可归因），
         // 任一白名单外变化则 param_global=true（全局失效，保持现状行为）。
@@ -186,6 +195,7 @@ impl ChainDelta {
         let cur = e.eqtb().slots();
         let snap = reference.eqtb();
         let common = cur.len().min(snap.len());
+        #[cfg(not(target_arch = "wasm32"))]
         let t4 = std::time::Instant::now();
         let mut slots: HashSet<u32> = HashSet::new();
         for (csid, (a, b)) in cur[..common].iter().zip(&snap[..common]).enumerate() {
@@ -196,6 +206,7 @@ impl ChainDelta {
         for csid in common..cur.len().max(snap.len()) {
             slots.insert(csid as u32);
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if prof {
             eprintln!("[coreprof] delta value={}us regs={}us params+ctrl={}us slotscan={}us changed_slots={} value_differs={}",
                 t1.duration_since(t0).as_micros(), t2.duration_since(t1).as_micros(),
