@@ -1,241 +1,331 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""兼容性记分板：fixtures/compat 语料 → ntex-dvi 0 错率 + 对拍 XeLaTeX（页数 / 像素差）。
+"""兼容性记分板（plan.md §0.5 A4）：原生 NTex 与 XeLaTeX 对拍。
 
-替代战略（plan.md §0.5）的唯一进度尺：
-  - NTex：`ntex-dvi <doc> out.dvi --auto-pkg --utf8 --interaction=nonstopmode`
-    → `ntex-pdf out.dvi out.pdf` → pymupdf 读页数/像素
-  - GT  ：`xelatex -interaction=nonstopmode` 两趟 → pymupdf 读页数/像素
-  - 判定：PASS = NTex 错 0 且页数与 GT 相同且平均像素差 <= PIX_TOL；
-          FAIL = 超时 / 有错 / 无产物 / 页数不等 / 像素差超阈
-
-用法：
-  ~/.venvs/pixtools/bin/python scripts/compat-scoreboard.py [--only a,b]
-       [--timeout 120] [--pix] [--no-report] [--json PATH]
-
-退出码：全部 PASS 为 0，否则 1（可直接进 CI）。
-幂等：work 目录每次清空重建；本地 TL 树取料，无网络依赖。
+默认语料 fixtures/compat；--suite probes 运行尚待收口的跨页语义探针。
+判定同时要求两侧进程成功、零错误、非空 PDF、每页纸张尺寸/页数一致、
+72dpi 灰度平均像素差 <= 8，以及探针规定的非视觉断言。
+每次先构建指定 profile；--skip-build 仅供已显式构建的 CI 等调用。
+每个引擎独立目录保存输出及日志，绝不复用旧产物。
 """
 import argparse
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-CORPUS = REPO / "fixtures" / "compat"
 REPORT = REPO / "docs" / "compat-baseline.md"
-WORK = REPO / "target" / "compat-work"
-NTEX = REPO / "target" / "debug" / "ntex-dvi"
-NTEX_PDF = REPO / "target" / "debug" / "ntex-pdf"
-
-HOME = Path(os.path.expanduser("~"))
+SUITES = {"baseline": REPO / "fixtures" / "compat",
+          "probes": REPO / "fixtures" / "compat-probes"}
+PIX_TOL = 8.0
+HOME = Path.home()
 TLROOT = HOME / ".TinyTeX"
-TLPDB = TLROOT / "tlpkg" / "texlive.tlpdb"
 GT_BIN = HOME / ".local" / "bin" / "xelatex"
-PIX_TOL = 8.0  # 平均绝对像素差阈值（0..255 灰度）
 
 
-def ensure_bins():
-    # ntex-pdf 可能未构建：只构建它（ntex-dvi 同理）。
-    for crate, binary in (("ntex-dvi", NTEX), ("ntex-pdf", NTEX_PDF)):
-        if not binary.exists():
-            subprocess.run(
-                ["cargo", "build", "-p", crate],
-                cwd=REPO, check=True, capture_output=True, text=True,
-            )
+def count_errors(text):
+    return sum(line.lstrip().startswith("!") for line in text.splitlines())
 
 
-def count_errors(text: str) -> int:
-    return sum(1 for line in text.splitlines() if line.lstrip().startswith("!"))
-
-
-def run_ntex(tex: Path, work: Path, timeout: int):
-    out_dvi = work / f"{tex.stem}.out.dvi"
-    out_pdf = work / f"{tex.stem}.ntex.pdf"
-    env = dict(
-        os.environ,
-        HOME=str(HOME),
-        NTEX_TFM_DIR=str(HOME / ".ntex-fonts"),
-        NTEX_OTF_DIR=str(HOME / ".ntex-fonts"),
-    )
-    cmd = [
-        str(NTEX), str(tex), str(out_dvi),
-        "--auto-pkg", "--pkg-tlpdb", str(TLPDB), "--pkg-root", str(TLROOT),
-        "--utf8", "--interaction=nonstopmode",
-    ]
-    t0 = time.time()
+def run_logged(cmd, cwd, log, timeout, env=None):
+    """所有出口都记录完整诊断；超时/起进程失败不允许被旧产物掩盖。"""
+    t0 = time.perf_counter()
     try:
-        r = subprocess.run(cmd, cwd=work, env=env, capture_output=True,
-                           text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return {"status": "timeout", "errs": None, "pages": None,
-                "secs": timeout, "detail": f"timeout>{timeout}s"}
-    secs = time.time() - t0
-    out = (r.stdout or "") + (r.stderr or "")
-    errs = count_errors(out)
-    if not out_dvi.exists():
-        first = next((l for l in out.splitlines() if l.strip()), "no dvi")
-        return {"status": "fail", "errs": errs, "pages": None, "secs": secs,
-                "detail": first[:120]}
-    if not out_pdf.exists():
-        pr = subprocess.run([str(NTEX_PDF), str(out_dvi), str(out_pdf)],
-                            cwd=work, capture_output=True, text=True, timeout=120)
-        if not out_pdf.exists():
-            return {"status": "fail", "errs": errs, "pages": None, "secs": secs,
-                    "detail": "ntex-pdf 失败: " + (pr.stderr or pr.stdout or "")[-80:]}
-    return {"status": "ok", "errs": errs, "pages": out_pdf, "secs": secs, "detail": ""}
+        r = subprocess.run([str(x) for x in cmd], cwd=cwd, env=env,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           text=True, errors="replace", timeout=timeout)
+        rc, out, status = r.returncode, r.stdout, "ok" if r.returncode == 0 else "fail"
+    except subprocess.TimeoutExpired as exc:
+        rc, status = None, "timeout"
+        out = exc.stdout or ""
+        if isinstance(out, bytes):
+            out = out.decode("utf-8", "replace")
+        out += f"\n[TIMEOUT {timeout}s]"
+    except OSError as exc:
+        rc, status, out = None, "fail", str(exc)
+    log.write_text(out, encoding="utf-8")
+    return dict(rc=rc, status=status, errs=count_errors(out),
+                secs=time.perf_counter() - t0)
 
 
-def run_gt(tex: Path, work: Path, timeout: int):
-    t0 = time.time()
-    try:
-        for _ in range(2):  # 两趟取稳（aux / 引用）
-            subprocess.run([str(GT_BIN), "-interaction=nonstopmode", tex.name],
-                           cwd=work, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return {"status": "timeout", "errs": None, "pages": None, "secs": timeout}
-    secs = time.time() - t0
+def good(result):
+    return result["status"] == "ok" and result["rc"] == 0 and result["errs"] == 0
+
+
+def run_ntex(tex, work, args, ntex, ntex_pdf):
+    src = work / tex.name
+    shutil.copyfile(tex, src)
+    dvi = work / "out.dvi"
+    pdf = work / "out.pdf"
+    cmd = [ntex, src, dvi, "--utf8", "--interaction=nonstopmode"]
+    if not args.no_auto_pkg:
+        cmd += ["--auto-pkg", "--pkg-tlpdb", args.tlpdb, "--pkg-root", args.tlroot]
+    env = os.environ.copy()
+    env.setdefault("NTEX_TFM_DIR", str(HOME / ".ntex-fonts"))
+    env.setdefault("NTEX_OTF_DIR", str(HOME / ".ntex-fonts"))
+    r = run_logged(cmd, work, work / "ntex.log", args.timeout, env)
+    r.update(pdf=None, detail="")
+    if not good(r) or not dvi.is_file() or dvi.stat().st_size == 0:
+        r["status"] = "fail" if r["status"] == "ok" else r["status"]
+        r["detail"] = "ntex-dvi 未成功生成 DVI"
+        return r
+    pr = run_logged([ntex_pdf, dvi, pdf], work, work / "pdf.log", args.timeout, env)
+    r["pdf_rc"] = pr["rc"]
+    r["pdf_secs"] = pr["secs"]
+    if not good(pr) or not pdf.is_file() or pdf.stat().st_size == 0:
+        r["status"] = "fail"
+        r["detail"] = "ntex-pdf 未成功生成 PDF"
+        return r
+    r["pdf"] = pdf
+    return r
+
+
+def run_gt(tex, work, args):
+    shutil.copyfile(tex, work / tex.name)
     log = work / f"{tex.stem}.log"
-    errs = count_errors(log.read_text(errors="replace")) if log.exists() else None
     pdf = work / f"{tex.stem}.pdf"
-    return {"status": "ok" if pdf.exists() else "fail", "errs": errs,
-            "pages": pdf if pdf.exists() else None, "secs": secs}
+    total, errors = 0.0, 0
+    for i in (1, 2):
+        # 保留 aux 稳定引用，但每趟必须真的产生新日志和 PDF。
+        log.unlink(missing_ok=True)
+        pdf.unlink(missing_ok=True)
+        r = run_logged([args.gt_bin, "-interaction=nonstopmode", "-halt-on-error",
+                        "-no-shell-escape", tex.name],
+                       work, work / f"gt-pass{i}.stdout.log", args.timeout)
+        total += r["secs"]
+        has_log = log.is_file()
+        if has_log:
+            errors += max(r["errs"], count_errors(log.read_text(errors="replace")))
+            shutil.copyfile(log, work / f"gt-pass{i}.tex.log")
+        else:
+            errors += r["errs"]
+        r.update(errs=errors, secs=total, pdf=None)
+        if not good(r) or not has_log or not pdf.is_file() or pdf.stat().st_size == 0:
+            r["status"] = "fail" if r["status"] == "ok" else r["status"]
+            r["detail"] = f"XeLaTeX 第 {i} 趟未成功生成日志/PDF"
+            return r
+    r.update(pdf=pdf, detail="")
+    return r
 
 
-def pixel_diff(pdf_a: Path, pdf_b: Path):
-    """逐页灰度渲染后求平均绝对差（页数不等直接返回 None）。"""
+def sizes(doc):
+    return [(round(p.rect.width, 1), round(p.rect.height, 1)) for p in doc]
+
+
+def pixel_diff(da, db):
+    """尺寸或页数不同直接拒绝比较，禁止裁剪或缩放掩盖错页。"""
     import pymupdf
-    da, db = pymupdf.open(str(pdf_a)), pymupdf.open(str(pdf_b))
-    if da.page_count != db.page_count:
+    if da.page_count == 0 or da.page_count != db.page_count or sizes(da) != sizes(db):
         return None
-    if da.page_count == 0:
-        return 0.0
-    total, n = 0.0, 0
+    diffs = []
     for pa, pb in zip(da, db):
         ia = pa.get_pixmap(dpi=72, colorspace=pymupdf.csGRAY)
         ib = pb.get_pixmap(dpi=72, colorspace=pymupdf.csGRAY)
         if (ia.width, ia.height) != (ib.width, ib.height):
-            # 尺寸不同：按各自缩放到共同尺寸再比
-            ia = pa.get_pixmap(matrix=pymupdf.Matrix(1, 1), colorspace=pymupdf.csGRAY)
-            ib = pb.get_pixmap(matrix=pymupdf.Matrix(1, 1), colorspace=pymupdf.csGRAY)
-            if (ia.width, ia.height) != (ib.width, ib.height):
-                return None
-        sa, sb = ia.samples, ib.samples
-        if len(sa) != len(sb):
             return None
-        total += sum(abs(x - y) for x, y in zip(sa, sb)) / len(sa)
-        n += 1
-    return total / n
+        a, b = ia.samples, ib.samples
+        if not a or len(a) != len(b):
+            return None
+        diffs.append(sum(abs(x - y) for x, y in zip(a, b)) / len(a))
+    return sum(diffs) / len(diffs)
+
+
+def occurrences(doc, token):
+    return [(i, r) for i, page in enumerate(doc) for r in page.search_for(token)]
+
+
+def semantic_errors(name, doc):
+    """探针正反例：不靠页数或低像素差推断 PDF 语义。"""
+    import pymupdf
+    errors = []
+    if name == "longtable-multipage":
+        row_pages = set()
+        for num in range(1, 81):
+            token = f"NTEXROW{num:03d}END"
+            hits = occurrences(doc, token)
+            if len(hits) != 1:
+                errors.append(f"{token}: 应恰好出现一次，实际 {len(hits)}")
+            row_pages.update(i for i, _ in hits)
+        if len(row_pages) < 2:
+            errors.append("表格实际数据未跨至少两页")
+        for i in sorted(row_pages):
+            if len(doc[i].search_for("NTEXREPEATHEAD")) != 1:
+                errors.append(f"第 {i+1} 页表头未恰好出现一次")
+    elif name == "footnote-multipage":
+        first = occurrences(doc, "NTEXNOTEALPHA")
+        last = occurrences(doc, "NTEXNOTEOMEGA")
+        if len(first) != 1 or len(last) != 1:
+            errors.append("长脚注首尾锚点未各出现一次")
+        elif first[0][0] >= last[0][0]:
+            errors.append("长脚注首尾未按顺序跨页")
+    elif name == "hyperlink-cross-page":
+        src = occurrences(doc, "NTEXGOTO")
+        dest = occurrences(doc, "NTEXDESTINATION")
+        if len(src) != 1 or len(dest) != 1:
+            return ["链接源/目标文本未各出现一次"]
+        si, srect = src[0]
+        di, drect = dest[0]
+        if di <= si:
+            return ["目标必须在源之后的不同页面"]
+        hits = [link for link in doc[si].get_links()
+                if link.get("kind") == pymupdf.LINK_GOTO
+                and link["from"].intersects(srect)
+                and link.get("page") == di]
+        # 允许字体基线与 PDF 目的地锚点的正常偏移，但不接受跳至错误区域。
+        if not any(link.get("to") is not None
+                   and abs(link["to"].y - drect.y0) <= 36
+                   and abs(link["to"].x - drect.x0) <= 36 for link in hits):
+            errors.append("缺少命中源文字、目标页和目标坐标的真实 PDF GoTo 链接")
+    return errors
+
+
+def compare(name, nres, gres):
+    import pymupdf
+    row = {"ntex_pages": None, "gt_pages": None, "ntex_size": None,
+           "gt_size": None, "pix": None, "ntex_semantic_errors": [],
+           "gt_semantic_errors": []}
+    if not (good(nres) and good(gres) and nres["pdf"] and gres["pdf"]):
+        return False, row, " / ".join(x["detail"] for x in (nres, gres) if x["detail"])
+    try:
+        with pymupdf.open(nres["pdf"]) as dn, pymupdf.open(gres["pdf"]) as dg:
+            ns, gs = sizes(dn), sizes(dg)
+            pdiff = pixel_diff(dn, dg)
+            ne, ge = semantic_errors(name, dn), semantic_errors(name, dg)
+            row.update(ntex_pages=dn.page_count, gt_pages=dg.page_count,
+                       ntex_size=ns, gt_size=gs,
+                       pix=round(pdiff, 1) if pdiff is not None else None,
+                       ntex_semantic_errors=ne, gt_semantic_errors=ge)
+            ok = (pdiff is not None and pdiff <= PIX_TOL and not ne and not ge)
+            detail = "; ".join(["GT: " + x for x in ge] + ["NTex: " + x for x in ne])
+            if pdiff is None:
+                detail = "页数/尺寸/光栅不一致或空 PDF; " + detail
+            elif pdiff > PIX_TOL:
+                detail = f"平均像素差超阈值 {pdiff:.3f}; " + detail
+            return ok, row, detail
+    except Exception as exc:
+        return False, row, f"PDF 读取或语义检查失败: {exc}"
+
+
+def select_docs(suite, only):
+    all_docs = sorted(SUITES[suite].glob("*.tex"))
+    if not all_docs:
+        raise ValueError(f"空语料目录: {SUITES[suite]}")
+    if not only:
+        return all_docs
+    want = {x.strip() for x in only.split(",") if x.strip()}
+    missing = want - {p.stem for p in all_docs}
+    if not want or missing:
+        raise ValueError(f"无匹配样张: {sorted(missing)}")
+    return [p for p in all_docs if p.stem in want]
+
+
+def write_report(rows):
+    passed, total = sum(r["verdict"] == "PASS" for r in rows), len(rows)
+    def display_size(s):
+        if not s:
+            return None
+        return s[0] if all(x == s[0] for x in s) else s
+    lines = [
+        "# 兼容语料基线（替代战略 · plan.md §0.5 A4）", "",
+        f"- 语料：`fixtures/compat/`（{total} 篇）",
+        "- 跑法：`python scripts/compat-scoreboard.py`",
+        f"- 判定：双方退出成功且 0 错 + 非空 PDF + 页数/每页纸张尺寸一致 + 平均像素差 ≤ {PIX_TOL:g}（72dpi 灰度）", "",
+        "| 文档 | 判定 | NTex 错 | NTex 页 | NTex 秒 | GT 错 | GT 页 | 尺寸 | 像素差 | 备注 |",
+        "|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    for r in rows:
+        detail = r["detail"].replace("|", "\\|").replace("\n", " ")[:240]
+        lines.append(f"| `{r['doc']}` | {r['verdict']} | {r['ntex_errs']} | {r['ntex_pages']} | "
+                     f"{r['ntex_secs']} | {r['gt_errs']} | {r['gt_pages']} | "
+                     f"{display_size(r['ntex_size'])} vs {display_size(r['gt_size'])} | "
+                     f"{r['pix']} | {detail} |")
+    lines += ["", f"**0 错率：{passed}/{total}（{100.0*passed/total:.0f}%）**"]
+    REPORT.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--suite", choices=SUITES, default="baseline")
     ap.add_argument("--only", default="")
-    ap.add_argument("--timeout", type=int, default=120)
-    ap.add_argument("--pix", action="store_true", help="计算像素差（默认算）")
+    ap.add_argument("--timeout", type=int, default=180)
+    ap.add_argument("--pix", action="store_true", help="兼容旧参数：始终计算像素差")
     ap.add_argument("--no-report", action="store_true")
-    ap.add_argument("--json", default="")
+    ap.add_argument("--json", type=Path)
+    ap.add_argument("--work", type=Path, help="新建独立工作目录，不删除已有文件")
+    ap.add_argument("--profile", choices=("debug", "release"), default="debug")
+    ap.add_argument("--skip-build", action="store_true")
+    ap.add_argument("--gt-bin", default=str(GT_BIN) if GT_BIN.is_file() else "xelatex")
+    ap.add_argument("--tlroot", type=Path, default=TLROOT)
+    ap.add_argument("--tlpdb", type=Path)
+    ap.add_argument("--no-auto-pkg", action="store_true",
+                    help="使用发行资产与本机 TeX 搜索链，不依赖 TinyTeX tlpdb")
     args = ap.parse_args()
-
-    ensure_bins()
-    docs = sorted(CORPUS.glob("*.tex"))
-    if args.only:
-        want = {s.strip() for s in args.only.split(",") if s.strip()}
-        docs = [d for d in docs if d.stem in want]
-
-    if WORK.exists():
-        shutil.rmtree(WORK)
-    WORK.mkdir(parents=True)
-
+    try:
+        docs = select_docs(args.suite, args.only)
+    except ValueError as exc:
+        ap.error(str(exc))
+    if args.timeout <= 0:
+        ap.error("--timeout 必须为正数")
+    args.tlroot = args.tlroot.resolve()
+    args.tlpdb = (args.tlpdb or args.tlroot / "tlpkg" / "texlive.tlpdb").resolve()
+    if not args.no_auto_pkg and not args.tlpdb.is_file():
+        ap.error("找不到 tlpdb；显式指定 --tlpdb 或使用 --no-auto-pkg")
+    resolved_gt = shutil.which(args.gt_bin)
+    if not resolved_gt:
+        ap.error(f"找不到 XeLaTeX: {args.gt_bin}")
+    args.gt_bin = os.path.abspath(resolved_gt)
+    if not args.skip_build:
+        cmd = ["cargo", "build", "-p", "ntex-dvi", "-p", "ntex-pdf"]
+        if args.profile == "release":
+            cmd.append("--release")
+        subprocess.run(cmd, cwd=REPO, check=True)
+    target = Path(os.environ.get("CARGO_TARGET_DIR", REPO / "target"))
+    if not target.is_absolute():
+        target = REPO / target
+    ntex, ntex_pdf = (target / args.profile / name for name in ("ntex-dvi", "ntex-pdf"))
+    if not all(p.is_file() for p in (ntex, ntex_pdf)):
+        ap.error("缺少指定 profile 的 ntex-dvi/ntex-pdf")
+    target.mkdir(parents=True, exist_ok=True)
+    if args.work:
+        work = args.work.resolve()
+        try:
+            work.mkdir(parents=True, exist_ok=False)
+        except FileExistsError:
+            ap.error(f"工作目录已存在（不会删除）：{work}")
+    else:
+        work = Path(tempfile.mkdtemp(prefix="compat-work-", dir=target))
+    print(f"工作目录（保留日志与 PDF）：{work}", flush=True)
     rows = []
     for tex in docs:
-        # 每个文档独立子目录（避免 aux/log 互相污染）
-        d = WORK / tex.stem
-        d.mkdir()
-        shutil.copy(tex, d / tex.name)
-        nres = run_ntex(tex, d, args.timeout)
-        gres = run_gt(tex, d, 180)
-        # 拷贝 GT 源到 GT 的运行目录（同目录即可：ntex 输出是独立文件名）
-        npages = gpages = None
-        pdiff = None
-        nsize = gsize = None
-        if nres["pages"]:
-            import pymupdf
-            dn = pymupdf.open(str(nres["pages"]))
-            npages = dn.page_count
-            if npages:
-                nsize = (round(dn[0].rect.width, 1), round(dn[0].rect.height, 1))
-        if gres["pages"]:
-            import pymupdf
-            dg = pymupdf.open(str(gres["pages"]))
-            gpages = dg.page_count
-            if gpages:
-                gsize = (round(dg[0].rect.width, 1), round(dg[0].rect.height, 1))
-        size_ok = (nsize is not None and nsize == gsize)
-        if nres["pages"] and gres["pages"] and size_ok:
-            try:
-                pdiff = pixel_diff(nres["pages"], gres["pages"])
-            except Exception as e:  # noqa: BLE001
-                pdiff = None
-                nres["detail"] = (nres["detail"] + f" pix:{e}")[:120]
-        elif nres["pages"] and gres["pages"] and nsize != gsize:
-            nres["detail"] = f"纸张尺寸不一致 ntex={nsize} gt={gsize}"[:120]
-
-        ok = (
-            nres["status"] == "ok"
-            and nres["errs"] == 0
-            and npages is not None and npages == gpages
-            and size_ok
-            and (pdiff is not None and pdiff <= PIX_TOL)
-        )
-        rows.append({
-            "doc": tex.stem, "verdict": "PASS" if ok else "FAIL",
-            "ntex_status": nres["status"], "ntex_errs": nres["errs"],
-            "ntex_pages": npages, "ntex_secs": round(nres["secs"], 1),
-            "gt_errs": gres["errs"], "gt_pages": gpages,
-            "pix": None if pdiff is None else round(pdiff, 1),
-            "ntex_size": nsize, "gt_size": gsize,
-            "detail": nres["detail"],
-        })
-        r = rows[-1]
-        print(f"{r['verdict']:4s} {r['doc']:20s} ntex: errs={r['ntex_errs']} pages={r['ntex_pages']} "
-              f"{r['ntex_secs']}s | gt: errs={r['gt_errs']} pages={r['gt_pages']} | pix={r['pix']} {r['detail']}")
-
-    passed = sum(1 for r in rows if r["verdict"] == "PASS")
-    total = len(rows)
-    print(f"\n0 错率(含页数/像素判定)：{passed}/{total} = {100.0 * passed / total:.0f}%" if total else "no docs")
-
+        nd, gd = work / tex.stem / "ntex", work / tex.stem / "gt"
+        for d in (nd, gd):
+            d.mkdir(parents=True)
+        nres = run_ntex(tex, nd, args, ntex, ntex_pdf)
+        gres = run_gt(tex, gd, args)
+        ok, measured, detail = compare(tex.stem, nres, gres)
+        row = dict(doc=tex.stem, verdict="PASS" if ok else "FAIL",
+                   ntex_status=nres["status"], ntex_rc=nres["rc"],
+                   ntex_pdf_rc=nres.get("pdf_rc"), ntex_errs=nres["errs"],
+                   ntex_secs=round(nres["secs"], 1), ntex_pdf_secs=nres.get("pdf_secs"),
+                   gt_status=gres["status"], gt_rc=gres["rc"], gt_errs=gres["errs"],
+                   gt_secs=round(gres["secs"], 1), detail=detail, **measured)
+        rows.append(row)
+        print(f"{row['verdict']} {tex.stem} ntex: rc={row['ntex_rc']} errs={row['ntex_errs']} "
+              f"pages={row['ntex_pages']} | gt: rc={row['gt_rc']} errs={row['gt_errs']} "
+              f"pages={row['gt_pages']} | pix={row['pix']} {detail}", flush=True)
+    passed = sum(r["verdict"] == "PASS" for r in rows)
+    print(f"\n通过：{passed}/{len(rows)}")
     if args.json:
-        Path(args.json).write_text(json.dumps(rows, ensure_ascii=False, indent=2))
-
-    if not args.no_report:
-        lines = [
-            "# 兼容语料基线（替代战略 · plan.md §0.5 A4）",
-            "",
-            f"- 语料：`fixtures/compat/`（{total} 篇）",
-            "- 跑法：`~/.venvs/pixtools/bin/python scripts/compat-scoreboard.py`",
-            "- 判定：NTex 错 0 + 页数 == XeLaTeX GT + 纸张尺寸一致 + 平均像素差 ≤ %.0f（72dpi 灰度）" % PIX_TOL,
-            "",
-            "| 文档 | 判定 | NTex 错 | NTex 页 | NTex 秒 | GT 错 | GT 页 | 尺寸 | 像素差 | 备注 |",
-            "|---|---|---|---|---|---|---|---|---|---|",
-        ]
-        for r in rows:
-            lines.append(
-                f"| `{r['doc']}` | {r['verdict']} | {r['ntex_errs']} | {r['ntex_pages']} | "
-                f"{r['ntex_secs']} | {r['gt_errs']} | {r['gt_pages']} | "
-                f"{r['ntex_size']} vs {r['gt_size']} | {r['pix']} | {r['detail']} |"
-            )
-        lines.append("")
-        lines.append(f"**0 错率：{passed}/{total}（{100.0 * passed / total:.0f}%）**" if total else "")
-        REPORT.write_text("\n".join(lines) + "\n")
-        print("报告已写:", REPORT.relative_to(REPO))
-
-    return 0 if total and passed == total else 1
+        args.json.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
+    # 定向重跑和未收口探针不覆盖历史完整基线。
+    if args.suite == "baseline" and not args.only and not args.no_report:
+        write_report(rows)
+    return 0 if passed == len(rows) else 1
 
 
 if __name__ == "__main__":

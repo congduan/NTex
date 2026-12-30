@@ -1,0 +1,10 @@
+% 测试真实 PDF GoTo，而不仅是颜色和字形
+\documentclass[11pt]{article}
+\usepackage[a4paper,margin=2.5cm]{geometry}
+\usepackage[colorlinks=true]{hyperref}
+\begin{document}
+Source: \hyperlink{ntex-target}{NTEXGOTO}.
+\newpage
+\vspace*{4cm}
+\noindent\hypertarget{ntex-target}{NTEXDESTINATION}
+\end{document}
