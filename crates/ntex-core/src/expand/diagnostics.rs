@@ -427,10 +427,15 @@ impl Expander {
     /// again>` + l.N 上下文 + 3 行 help（tex.web error() + @<Report an improper...@>；
     /// 参考 trip.log 各 Missing number 段逐字对齐——l.253/l.419 等格式差即源于
     /// 此前缺失这些行）。
+    #[track_caller]
     pub(super) fn report_missing_number(&mut self) {
         // 第二十刀定位开关：NTEX_NUM_TRACE——现场打出输入栈摘要 + 宏调用链 +
         // 最近 token，用于锁定「数字扫描读到哪个 token、从哪条宏链进来」。
         if diag_enabled("NTEX_NUM_TRACE") {
+            eprintln!("[missing-number] caller={}", std::panic::Location::caller());
+            if std::env::var_os("NTEX_NUM_TRACE_BT").is_some() {
+                eprintln!("{}", std::backtrace::Backtrace::force_capture());
+            }
             fn show(intern: &crate::intern::InternTable, t: &Token) -> String {
                 if let Some(csid) = t.csid() {
                     format!("\\{}", intern.name(csid))
@@ -443,7 +448,7 @@ impl Expander {
                 }
             }
             let mut frames = Vec::new();
-            for f in self.stack.iter().rev().take(4) {
+            for f in self.stack.iter().rev().take(14) {
                 match f {
                     InputFrame::TokenList { items, pos } => {
                         let next = items[*pos..]
