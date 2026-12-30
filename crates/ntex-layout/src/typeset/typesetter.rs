@@ -217,14 +217,55 @@ fn load_metrics(name: &str) -> Result<FontMetrics> {
 
 /// 文件系统查找并构建 OpenType 度量：`Ok(None)` = 找不到文件（非错误，
 /// 由调用方决定回落或报错），`Err` = 找到了但解析失败。
+///
+/// **进程级基础度量缓存**：`\font\cs=<name> at <size>` 对同一字体文件按
+/// 不同尺寸反复装载时（ctexart 12pt 实测同一 FandolSong-Regular 被装在
+/// 6 个尺寸上），`build_metrics` 的 `metrics_snapshot` 每次都要遍历全表
+/// 字形并对 CFF 字体逐字形解析 charstring（中文字体约 3 万字形，单次
+/// 1–2s 量级）——与尺寸无关的重复开销。缓存键 = 解析出的字体文件路径
+/// （同名不同文件互不串味），值为**设计字号基准**度量（未缩放）；缩放
+/// 仍由调用方 `scaled_by` 现算，故缓存不改变任何输出语义。
+#[cfg(not(target_arch = "wasm32"))]
+fn otf_base_cache() -> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, FontMetrics>> {
+    use std::sync::{LazyLock, Mutex};
+    static BASE_CACHE: LazyLock<Mutex<std::collections::HashMap<std::path::PathBuf, FontMetrics>>> =
+        LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+    &BASE_CACHE
+}
+
+/// 取（或构建并缓存）字体文件的**设计字号基准度量**，结果 `name` 字段始终
+/// 为本次请求名（缓存键只认文件路径，同文件不同名的装入互不串味）。
+#[cfg(not(target_arch = "wasm32"))]
+fn cached_otf_base(
+    path: &std::path::Path,
+    name: &str,
+    build: impl FnOnce() -> Result<FontMetrics>,
+) -> Result<FontMetrics> {
+    if let Ok(guard) = otf_base_cache().lock() {
+        if let Some(base) = guard.get(path) {
+            let mut fm = base.clone();
+            fm.name = name.to_owned();
+            return Ok(fm);
+        }
+    }
+    let mut fm = build()?;
+    fm.name = name.to_owned();
+    if let Ok(mut guard) = otf_base_cache().lock() {
+        guard.insert(path.to_path_buf(), fm.clone());
+    }
+    Ok(fm)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn load_otf_from_fs(name: &str) -> Result<Option<FontMetrics>> {
     let Some(path) = ntex_font::find_otf(name) else {
         return Ok(None);
     };
-    let bytes = std::fs::read(&path).map_err(|e| Error::io("读取字体", path, e))?;
-    let fm = ntex_font::build_metrics(bytes, name)
-        .map_err(|e| Error::invalid_input(format!("解析字体 {name}: {e}")))?;
+    let fm = cached_otf_base(&path, name, || {
+        let bytes = std::fs::read(&path).map_err(|e| Error::io("读取字体", path.clone(), e))?;
+        ntex_font::build_metrics(bytes, name)
+            .map_err(|e| Error::invalid_input(format!("解析字体 {name}: {e}")))
+    })?;
     Ok(Some(register_otf_metrics(name, fm)))
 }
 
@@ -1110,5 +1151,73 @@ struct FinishOutput {
 impl Default for Typesetter {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod base_cache_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::path::Path;
+
+    fn synthetic_metrics(name: &str) -> FontMetrics {
+        FontMetrics {
+            design_size_sp: 10 * 65_536,
+            scale: 1 << 20,
+            checksum: 0,
+            name: name.to_owned(),
+            chars: Vec::new(),
+            char_italic: Vec::new(),
+            slant: 0,
+            space: 0,
+            space_stretch: 0,
+            space_shrink: 0,
+            x_height: 0,
+            quad: 0,
+            extra_space: 0,
+            lig_kern_steps: Vec::new(),
+            kern_values: Vec::new(),
+            lig_kern_index: Vec::new(),
+            next_larger: Vec::new(),
+            extensible: Vec::new(),
+            font_params: Vec::new(),
+            hyphenchar: 45,
+            unicode_native: true,
+            unicode_chars: vec![(0x4E2D, (100, 200, 300))],
+            otf_handle: None,
+        }
+    }
+
+    #[test]
+    fn otf_base_cache_reuses_metrics_across_loads_but_keeps_requested_name() {
+        let path = Path::new("/nonexistent/ntex-base-cache-test.otf");
+        let builds = Cell::new(0u32);
+        let first = cached_otf_base(path, "First-Name", || {
+            builds.set(builds.get() + 1);
+            Ok(synthetic_metrics("First-Name"))
+        })
+        .expect("首次装载");
+        let second = cached_otf_base(path, "Second-Name", || {
+            builds.set(builds.get() + 1);
+            Ok(synthetic_metrics("Second-Name"))
+        })
+        .expect("二次装载");
+        assert_eq!(builds.get(), 1, "同路径二次装载应命中基础度量缓存");
+        assert_eq!(first.name, "First-Name");
+        assert_eq!(second.name, "Second-Name", "缓存命中仍须改用请求名");
+        assert_eq!(second.unicode_chars, first.unicode_chars);
+        assert_eq!(second.design_size_sp, first.design_size_sp);
+    }
+
+    #[test]
+    fn otf_base_cache_propagates_build_error_without_caching() {
+        let path = Path::new("/nonexistent/ntex-base-cache-err.otf");
+        let failed: Result<FontMetrics> = cached_otf_base(path, "Bad", || {
+            Err(Error::invalid_input("synthetic build failure"))
+        });
+        assert!(failed.is_err());
+        let retried = cached_otf_base(path, "Bad", || Ok(synthetic_metrics("Bad")))
+            .expect("失败不缓存，后续可重试成功");
+        assert_eq!(retried.name, "Bad");
     }
 }

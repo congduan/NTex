@@ -629,7 +629,12 @@ fn now_millis() -> u64 {
 /// 在进程内会有"缓存 / 实时"两套读数。键必须登记在 [`DIAG_KEYS`]，表外键恒
 /// `false`。
 pub fn diag_enabled(key: &'static str) -> bool {
-    static CACHE: OnceLock<HashMap<&'static str, bool>> = OnceLock::new();
+    // 每步热路径调用：`FastHasher`（FxHash 风格）替代 std 默认 SipHash——
+    // 键是编译期常量诊断名（非不可信输入），SipHash 在实测剖面上仍占 ~20%
+    // 展开期耗时（ctexart 载入 15s 调试构建）；键集合固定 14 项。
+    static CACHE: OnceLock<
+        HashMap<&'static str, bool, std::hash::BuildHasherDefault<crate::intern::FastHasher>>,
+    > = OnceLock::new();
     CACHE
         .get_or_init(|| {
             DIAG_KEYS
