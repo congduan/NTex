@@ -586,6 +586,16 @@ Missing number 与 R17 归因表逐条吻合，全部为 TRIP 折磨构造（`\s
 - A2 **英文/通用宏包矩阵**（按真实文档使用频次）：amsmath+amssymb → geometry → graphicx → hyperref → booktabs/multirow/xcolor → 其余按语料命中推进；biblatex/tikz 排最后并明示支持等级
 - A3 **错误恢复收口**：`\read` 未开流、`errorstopmode` 停等、`\write` 展开层静默丢弃、`half_error_line`；契约 = nonstop 不中断 + 行号定位
 - A4 **语料回归基建**：建 `fixtures/corpus/` 真实文档库（中文论文/报告/简历 + 英文模板），每篇断言「0 错 + 对拍 XeLaTeX 像素级一致」；宏包回归 13 → 30+
+  - **A4 门禁补强（待真跑验收）**：已有 13 篇 `fixtures/compat/` 的历史视觉基线与
+    新建 `fixtures/compat-probes/` 的跨页语义探针分开计数；后者要求 longtable
+    每个数据行恰好一次且跨页真实重复表头、长脚注首尾跨页、PDF GoTo
+    命中源文字及真实目标页/坐标。不得把低像素差或宏包加载成功当作语义通过。
+    `scripts/compat-scoreboard.py` 先构建本提交 CLI、两引擎目录隔离、验证双方
+    进程返回码/错误/非空产物及逐页尺寸；定向运行不覆盖完整基线。
+    `compatibility.yml` 独立真引擎门禁保存 PDF、日志和 JSON；系统 TeX Live
+    与历史 TinyTeX 基线环境不同，须实测后再登记通过率。探针任何失败均如实报红，
+    禁止降低既有像素差阈值或虚报兼容率。支持 `--profile release`，为后续同机
+    冷编基准留接口；尚未完成三项性能目标。
 - A5 长脚注 split/holdover、`\halign` 精化、数学矩阵（语料撞上即做）
 - 验收：D1 + D2
 
