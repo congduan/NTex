@@ -530,10 +530,15 @@ pub trait AlignSink {
 /// 页域：输出例程战刀 1-5 的全部事件（例程点火/shipout/dead cycles）、
 /// 页号链镜像、e-TeX marks 族与 insert/vadjust 页面材料。
 pub trait PageSink {
-    /// tex.web page_so_far: 0 = pagegoal, 1 = pagetotal.
+    /// tex.web page_so_far: 0 = pagegoal, 1 = pagetotal（2..5 各阶拉伸、
+    /// 6 = pageshrink、7 = pagedepth 同表，见 [`Self::page_dimen`]）。
     fn page_dimen(&self, _index: u8) -> i64 {
         0
     }
+    /// tex.web `alter_page_so_far`（L23249）：页面内部量在命令位是**赋值**
+    /// （`scan_optional_equals` + `scan_normal_dimen` + 写 `page_so_far[c]`），
+    /// c 下标同 [`Self::page_dimen`]（0=goal .. 7=depth）。
+    fn set_page_dimen(&mut self, _index: u8, _value: i64) {}
     /// `\output` 例程定义状态变化（M3-5-3）：true 时 fire_up 改道 box255 + 待执行，
     /// false 时直通 shipout（默认）。
     fn output_defined(&mut self, _defined: bool) -> Result<()> {

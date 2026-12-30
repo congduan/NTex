@@ -208,6 +208,39 @@ fn tracingoutput_shipout_embeds_label_in_title_without_duplicate_line() {
     }
 
     #[test]
+    fn page_dimen_internal_assignment_consumes_argument_and_writes_page_so_far() {
+        // tex.web alter_page_so_far (L23249): 页面 dimen 内部量在命令位是赋值
+        // （scan_optional_equals + scan_normal_dimen + 写 page_so_far[c]）。
+        // longtable.sty L237 \pageshrink\z@ 的旧 no-op 不消费实参，\z@ 泄回主
+        // 循环被当 dimen 赋值目标 → Missing number。GT（pdftex 探针）：
+        // \pageshrink=5pt 读回 5.0pt、\pagegoal=90pt 读回 90.0pt。
+        let mut ts = Typesetter::with_metrics(metrics).plain_params();
+        ts.typeset_dvi(
+            r"\vsize=100pt \def\z@{0pt} \hbox{x} \pagegoal=90pt \pagetotal=40pt \pageshrink\z@ \showthe\pagegoal \showthe\pagetotal \showthe\pageshrink \end",
+        )
+        .unwrap();
+        let transcript = ts.take_transcript();
+        assert!(!transcript.contains("Missing number"), "{transcript}");
+        assert_eq!(showthe_values(&transcript, "pagegoal"), vec!["90.0pt"], "{transcript}");
+        assert_eq!(showthe_values(&transcript, "pagetotal"), vec!["40.0pt"], "{transcript}");
+        assert_eq!(showthe_values(&transcript, "pageshrink"), vec!["0.0pt"], "{transcript}");
+
+        // 空页读取保持 tex.web 口径（除 pagegoal=max_dimen 外全 0）。
+        let mut empty = Typesetter::with_metrics(metrics).plain_params();
+        empty
+            .typeset_dvi(r"\showthe\pageshrink \showthe\pagedepth \showthe\pagegoal \end")
+            .unwrap();
+        let transcript = empty.take_transcript();
+        assert_eq!(showthe_values(&transcript, "pageshrink"), vec!["0.0pt"], "{transcript}");
+        assert_eq!(showthe_values(&transcript, "pagedepth"), vec!["0.0pt"], "{transcript}");
+        assert_eq!(
+            showthe_values(&transcript, "pagegoal"),
+            vec!["16383.99998pt"],
+            "{transcript}"
+        );
+    }
+
+    #[test]
     fn first_insert_correction_glue_reduces_pagegoal() {
         fn page_height(skip: &str) -> i64 {
             let mut ts = Typesetter::with_metrics(metrics).plain_params();

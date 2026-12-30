@@ -27,6 +27,9 @@ impl PageSink for NodeBuilder {
             .page
             .page_dimen(index, self.page_state.in_output_group)
     }
+    fn set_page_dimen(&mut self, index: u8, value: i64) {
+        self.page_state.page.set_page_dimen(index, value);
+    }
     fn output_defined(&mut self, defined: bool) -> Result<()> {
         self.page_state.output_defined = defined;
         if !defined {

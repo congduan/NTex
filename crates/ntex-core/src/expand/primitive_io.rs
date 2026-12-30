@@ -138,13 +138,15 @@ impl Expander {
                 }
                 self.sink.vsplit(idx, to, spread)
             }
-            // TRIP 补全批次：页面只读内部量（\the 查询在 save.rs 返回 0）。
-            // `\displaywidth` 不在其中——它是 `assign_dimen` 量（tex.web
-            // 在 init_math 里写 `l:=hsize`），走 dispatch_param/参数表。
-            Primitive::PageDepth
-            | Primitive::PageFillLStretch
-            | Primitive::PageShrink
-            | Primitive::NullFont => Ok(()),
+            // TRIP 补全批次：页面内部量在命令位 = tex.web `alter_page_so_far`
+            // （L23249）：scan_optional_equals + scan_normal_dimen 后写
+            // `page_so_far[c]`。**必须消费实参**——旧 no-op 把 `\z@` 泄回主
+            // 循环（longtable.sty L237 `\pageshrink\z@` → `\z@` 被当 dimen
+            // 赋值目标扫出 Missing number）。`\predisplaysize` 仍按旧只读占位。
+            Primitive::PageDepth | Primitive::PageFillLStretch | Primitive::PageShrink => {
+                self.exec_alter_page_so_far(prim)
+            }
+            Primitive::NullFont => Ok(()),
             // ETRIP 冲刺：终端转录
             Primitive::Message => self.exec_message(),
             Primitive::Show => self.exec_show(),

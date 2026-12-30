@@ -409,10 +409,30 @@ impl PageBuilder {
         if self.is_empty() && !output_active {
             return if index == 0 { (1 << 30) - 1 } else { 0 };
         }
-        if index == 0 {
-            self.goal
-        } else {
-            self.total
+        // tex.web `page_so_far[0..7]`：goal / total / stretch[4] / shrink / depth。
+        match index {
+            0 => self.goal,
+            1 => self.total,
+            2..=5 => self.stretch[(index - 2) as usize],
+            6 => self.shrink,
+            7 => self.depth,
+            _ => 0,
+        }
+    }
+
+    /// tex.web `alter_page_so_far`（L23249）：`\pagegoal` / `\pagetotal` /
+    /// `\pageshrink` 等内部量赋值直写 `page_so_far[c]`（下标同
+    /// [`Self::page_dimen`]）。读回仍受 `page_contents=empty` 口径约束——
+    /// tex.web `@<Fetch something on the page_so_far@>` 空页非 output_active
+    /// 时除 index 0 读 `max_dimen` 外一律 0。
+    pub fn set_page_dimen(&mut self, index: u8, value: i64) {
+        match index {
+            0 => self.goal = value,
+            1 => self.total = value,
+            2..=5 => self.stretch[(index - 2) as usize] = value,
+            6 => self.shrink = value,
+            7 => self.depth = value,
+            _ => {}
         }
     }
 

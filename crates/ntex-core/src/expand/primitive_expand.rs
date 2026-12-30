@@ -257,9 +257,12 @@ impl Expander {
             | Primitive::CurrentIfLevel
             | Primitive::CurrentIfType
             | Primitive::CurrentIfBranch => Ok(()),
-            // TRIP 冲刺：页面 dimen 内部量（\pagetotal/\pagegoal/\predisplaysize
-            // 只读——expander 无排版状态，单独出现无操作；\the 查询在 save.rs 返回 0）
-            Primitive::PageTotal | Primitive::PageGoal | Primitive::PreDisplaySize => Ok(()),
+            // tex.web `alter_page_so_far`（L23249）：页面内部量在命令位是赋值
+            // （scan_optional_equals + scan_normal_dimen + 写 page_so_far）——
+            // longtable.sty L243/L289 `\pagegoal\dimen@` 即此形态，旧 no-op 泄
+            // `\dimen@` 回主循环。`\predisplaysize` 仍按旧只读占位。
+            Primitive::PageTotal | Primitive::PageGoal => self.exec_alter_page_so_far(prim),
+            Primitive::PreDisplaySize => Ok(()),
             // ETRIP 冲刺：\errmessage{...} 报错到转录（plain.tex \error 宏的底层原语）。
             // tex.web issue_message（L23543）：scan_toks(false,true)——实参在
             // **扫描位**就地展开（xpand 臂每 token 位 get_x_token），undefined
@@ -368,5 +371,25 @@ impl Expander {
                 "未接入 dispatch_expandable 的原语 {other:?}"
             ))),
         }
+    }
+
+    /// tex.web `alter_page_so_far`（L23249）：页面 dimen 内部量赋值
+    /// （`\pagegoal` / `\pagetotal` / `\pagefilllstretch` / `\pageshrink` /
+    /// `\pagedepth`）：`scan_optional_equals` + `scan_normal_dimen` 后写
+    /// `page_so_far[c]`（下标同 [`crate::sink::PageSink::page_dimen`]）。
+    /// 实参必须消费——旧 no-op 把 dimen（如 `\z@`）泄回主循环。
+    fn exec_alter_page_so_far(&mut self, prim: Primitive) -> Result<()> {
+        let index = match prim {
+            Primitive::PageGoal => 0,
+            Primitive::PageTotal => 1,
+            Primitive::PageFillLStretch => 5,
+            Primitive::PageShrink => 6,
+            Primitive::PageDepth => 7,
+            _ => return Ok(()),
+        };
+        self.expect_equals()?;
+        let v = self.scan_dimen()?;
+        self.sink.set_page_dimen(index, v);
+        Ok(())
     }
 }

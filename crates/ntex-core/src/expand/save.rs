@@ -875,11 +875,19 @@ impl Expander {
                 // 独立 token 表参数非 toks 寄存器——旧 toks0 暂映射不进快照
                 // 导致 LaTeX 作业启动钩子恒空，expl3 sys 常量族缺失连锁）。
                 Primitive::EveryJob => Ok(self.everyjob_toks.clone()),
-                // TRIP 补全批次：页面只读内部量（无排版状态返回 0）。
+                // 页面只读内部量（tex.web page_so_far 同源；空页时除 pagegoal
+                // 外全 0，由排版器 page_dimen 统一裁定）。
                 // `\displaywidth` 不在此——它走上面的参数表（tex.web assign_dimen）。
                 Primitive::PageDepth
                 | Primitive::PageFillLStretch
-                | Primitive::PageShrink => Ok(emit_dimen(0)),
+                | Primitive::PageShrink => {
+                    let index = match p {
+                        Primitive::PageFillLStretch => 5,
+                        Primitive::PageShrink => 6,
+                        _ => 7,
+                    };
+                    Ok(emit_dimen(self.query_sink_ref().page_dimen(index)))
+                }
                 Primitive::PageStretch
                 | Primitive::PageFilStretch
                 | Primitive::PageFillStretch => {

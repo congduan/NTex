@@ -941,9 +941,27 @@ impl Expander {
                     let v = self.registers.muskip(idx).width;
                     return Ok(if neg { -v } else { v });
                 }
+                // 页面 dimen 内部量在整数上下文按 sp 值读取（tex.web
+                // scan_something_internal(int_val) 的 dimen→int 降级不缩放）。
                 EqSlot::Primitive(
-                    Primitive::PreDisplaySize | Primitive::PageTotal | Primitive::PageGoal,
+                    p @ (Primitive::PageTotal
+                    | Primitive::PageGoal
+                    | Primitive::PageFillLStretch
+                    | Primitive::PageShrink
+                    | Primitive::PageDepth),
                 ) => {
+                    let index = match p {
+                        Primitive::PageGoal => 0,
+                        Primitive::PageTotal => 1,
+                        Primitive::PageFillLStretch => 5,
+                        Primitive::PageShrink => 6,
+                        _ => 7,
+                    };
+                    self.fetch()?;
+                    let v = self.query_sink_ref().page_dimen(index);
+                    return Ok(if neg { -v } else { v });
+                }
+                EqSlot::Primitive(Primitive::PreDisplaySize) => {
                     self.fetch()?;
                     return Ok(0);
                 }
@@ -2273,11 +2291,26 @@ impl Expander {
                 self.fetch()?;
                 return Ok((if neg { -v } else { v }, 0));
             }
-            // 只读页面尺寸从排版器 page_so_far 取值；predisplaysize 暂按 0 读。
+            // 只读页面尺寸从排版器 page_so_far 取值（tex.web set_page_dimen：
+            // 0=pagegoal 1=pagetotal 2..5=各阶拉伸 6=pageshrink 7=pagedepth）；
+            // predisplaysize 暂按 0 读。
             // （\displaywidth 不在此：它已是有存储的 dimen 参数，走上面的
             // `param_kind_of` 通用臂。）
-            if let EqSlot::Primitive(p @ (Primitive::PageTotal | Primitive::PageGoal)) = self.eqtb.slot(csid) {
-                let index = if *p == Primitive::PageGoal { 0 } else { 1 };
+            if let EqSlot::Primitive(
+                p @ (Primitive::PageTotal
+                | Primitive::PageGoal
+                | Primitive::PageFillLStretch
+                | Primitive::PageShrink
+                | Primitive::PageDepth),
+            ) = self.eqtb.slot(csid)
+            {
+                let index = match p {
+                    Primitive::PageGoal => 0,
+                    Primitive::PageTotal => 1,
+                    Primitive::PageFillLStretch => 5,
+                    Primitive::PageShrink => 6,
+                    _ => 7,
+                };
                 self.fetch()?;
                 let v = self.query_sink_ref().page_dimen(index);
                 return Ok((if neg { -v } else { v }, 0));
