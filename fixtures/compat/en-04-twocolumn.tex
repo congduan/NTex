@@ -1,0 +1,41 @@
+% Compat corpus 13: twocolumn article + amsmath + figure + manual bibliography
+\documentclass[10pt,twocolumn]{article}
+\usepackage[a4paper,margin=2cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\title{A Two-Column Engine Benchmark}
+\author{Test Author}
+\date{2026-12-30}
+\begin{document}
+\maketitle
+\section{Introduction}\label{sec:intro}
+Two-column layouts exercise column balancing, footnote placement and float
+placement in narrow measures. Inline math such as $x^2+y^2=z^2$ and
+citations~\cite{knuth} appear in both columns.
+\section{Method}\label{sec:method}
+The cost function is
+\begin{equation}
+C = \sum_{i} \left(\frac{d_i - w_i}{w_i}\right)^2 .
+\end{equation}
+\subsection{Results}
+Table~\ref{tab:res} summarizes the measurement across three runs.
+\begin{table}[t]
+\centering
+\caption{Two-column results}\label{tab:res}
+\begin{tabular}{lcc}
+\toprule
+Run & Pages & Time \\
+\midrule
+A & 2 & 14 \\
+B & 2 & 15 \\
+C & 2 & 13 \\
+\bottomrule
+\end{tabular}
+\end{table}
+\section{Conclusion}
+Narrow columns wrap text more aggressively and stress hyphenation.
+\begin{thebibliography}{9}
+\bibitem{knuth} D.~E. Knuth, \emph{The \TeX book}, 1984.
+\end{thebibliography}
+\end{document}

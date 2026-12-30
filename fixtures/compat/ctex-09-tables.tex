@@ -1,0 +1,53 @@
+% 兼容语料 12：ctexart 表格族（longtable / booktabs / multirow / 跨页）
+\documentclass[11pt]{ctexart}
+\usepackage[a4paper,margin=2.5cm]{geometry}
+\usepackage{booktabs,multirow,longtable}
+\title{表格排版测试}
+\author{测试作者}
+\date{2026-12-30}
+\begin{document}
+\maketitle
+\section{三线表}
+\begin{table}[htbp]
+\centering
+\caption{宏包回归结果}
+\begin{tabular}{lcc}
+\toprule
+\multirow{2}{*}{宏包} & \multicolumn{2}{c}{状态} \\
+\cmidrule(lr){2-3}
+ & NTex & XeLaTeX \\
+\midrule
+amsmath & 通过 & 通过 \\
+booktabs & 通过 & 通过 \\
+hyperref & 通过 & 通过 \\
+\bottomrule
+\end{tabular}
+\end{table}
+\section{长表格}
+\begin{longtable}{lrr}
+\caption{逐页断行测试}\label{tab:long}\\
+\toprule
+编号 & 时间 (ms) & 页数 \\
+\midrule
+\endfirsthead
+\toprule
+编号 & 时间 (ms) & 页数 \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+1 & 15.2 & 2 \\
+2 & 16.4 & 3 \\
+3 & 17.1 & 4 \\
+4 & 18.0 & 5 \\
+5 & 9.8 & 1 \\
+6 & 11.5 & 2 \\
+7 & 12.2 & 3 \\
+8 & 13.7 & 4 \\
+9 & 14.9 & 5 \\
+10 & 15.1 & 1 \\
+\bottomrule
+\end{longtable}
+\section{说明}
+长表格需在跨页处自动重复表头，本段用于检查表格后的正文间距。
+\end{document}

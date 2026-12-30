@@ -1,0 +1,40 @@
+% 兼容语料 11：ctexbook 书籍类（章节层级 / 目录 / 定理环境 / 图表编号）
+\documentclass[11pt]{ctexbook}
+\usepackage[a4paper,margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb}
+\newtheorem{theorem}{定理}[chapter]
+\title{排版引擎设计手册}
+\author{测试作者}
+\date{2026-12-30}
+\begin{document}
+\frontmatter
+\maketitle
+\tableofcontents
+\chapter{绪论}
+\section{背景}
+主流中文文档广泛使用 ctexbook 类排印教材与专著，章节编号、页眉页脚与目录
+均需与 \textsf{XeLaTeX} 保持一致。
+\section{基本结构}
+本书每章包含若干节，节下可有小节。
+\mainmatter
+\chapter{方法}
+\section{折行}
+\subsection{段落}
+段落折行算法需要兼顾行宽、断点罚分与孤行控制，目标函数为
+\begin{equation}
+D = \sum_{i=1}^{n} \left( \frac{b_i}{b_{\max}} \right)^3 .
+\end{equation}
+\begin{theorem}[增量正确性]
+若仅修改一个段落，则重排结果与全量排版的输出逐位一致。
+\end{theorem}
+\section{分页}
+\subsection{断页器}
+\begin{itemize}
+\item 收集竖直材料；
+\item 计算断点成本；
+\item 输出页面并回收盒子。
+\end{itemize}
+\backmatter
+\chapter{后记}
+手册到此结束。
+\end{document}
