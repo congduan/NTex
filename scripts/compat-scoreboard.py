@@ -57,6 +57,13 @@ def good(result):
     return result["status"] == "ok" and result["rc"] == 0 and result["errs"] == 0
 
 
+def first_error(log):
+    if not log.is_file():
+        return ""
+    return next((line.strip() for line in log.read_text(errors="replace").splitlines()
+                 if line.lstrip().startswith("!")), "")[:240]
+
+
 def run_ntex(tex, work, args, ntex, ntex_pdf):
     src = work / tex.name
     shutil.copyfile(tex, src)
@@ -72,14 +79,14 @@ def run_ntex(tex, work, args, ntex, ntex_pdf):
     r.update(pdf=None, detail="")
     if not good(r) or not dvi.is_file() or dvi.stat().st_size == 0:
         r["status"] = "fail" if r["status"] == "ok" else r["status"]
-        r["detail"] = "ntex-dvi 未成功生成 DVI"
+        r["detail"] = "ntex-dvi 未成功生成 DVI: " + first_error(work / "ntex.log")
         return r
     pr = run_logged([ntex_pdf, dvi, pdf], work, work / "pdf.log", args.timeout, env)
     r["pdf_rc"] = pr["rc"]
     r["pdf_secs"] = pr["secs"]
     if not good(pr) or not pdf.is_file() or pdf.stat().st_size == 0:
         r["status"] = "fail"
-        r["detail"] = "ntex-pdf 未成功生成 PDF"
+        r["detail"] = "ntex-pdf 未成功生成 PDF: " + first_error(work / "pdf.log")
         return r
     r["pdf"] = pdf
     return r
@@ -107,7 +114,8 @@ def run_gt(tex, work, args):
         r.update(errs=errors, secs=total, pdf=None)
         if not good(r) or not has_log or not pdf.is_file() or pdf.stat().st_size == 0:
             r["status"] = "fail" if r["status"] == "ok" else r["status"]
-            r["detail"] = f"XeLaTeX 第 {i} 趟未成功生成日志/PDF"
+            r["detail"] = (f"XeLaTeX 第 {i} 趟未成功生成日志/PDF: "
+                           + first_error(log))
             return r
     r.update(pdf=pdf, detail="")
     return r
@@ -163,6 +171,17 @@ def semantic_errors(name, doc):
             errors.append("长脚注首尾锚点未各出现一次")
         elif first[0][0] >= last[0][0]:
             errors.append("长脚注首尾未按顺序跨页")
+        # 段落锚点逐个核对，避免首尾幸存掩盖正文丢段。
+        block_pages = []
+        for i in range(1, 13):
+            token = f"NTEXNOTEBLOCK{i:02d}END"
+            hits = occurrences(doc, token)
+            if len(hits) != 1:
+                errors.append(f"{token}: 应恰好出现一次，实际 {len(hits)}")
+            else:
+                block_pages.append(hits[0][0])
+        if block_pages != sorted(block_pages):
+            errors.append("长脚注段落页顺序错误")
     elif name == "hyperlink-cross-page":
         src = occurrences(doc, "NTEXGOTO")
         dest = occurrences(doc, "NTEXDESTINATION")
@@ -172,14 +191,29 @@ def semantic_errors(name, doc):
         di, drect = dest[0]
         if di <= si:
             return ["目标必须在源之后的不同页面"]
-        hits = [link for link in doc[si].get_links()
-                if link.get("kind") == pymupdf.LINK_GOTO
-                and link["from"].intersects(srect)
-                and link.get("page") == di]
+        # PyMuPDF 对显式页内 GoTo 返回顶部原点坐标；XeLaTeX 也可产生
+        # 命名 GoTo（kind=LINK_NAMED）。必须查真实命名目标表，而不是接受
+        # 任意 Named action（如 NextPage），且将 PDF 底部原点转为页面坐标。
+        points = []
+        for link in doc[si].get_links():
+            if not link["from"].intersects(srect):
+                continue
+            if link.get("kind") == pymupdf.LINK_GOTO and link.get("page") == di:
+                if link.get("to") is not None:
+                    points.append(link["to"])
+            elif link.get("kind") == pymupdf.LINK_NAMED and link.get("nameddest"):
+                # 要求源注释确为内部 GoTo，不把其他命名操作视为链接。
+                typ, action = doc.xref_get_key(link["xref"], "A/S")
+                dest_type, _ = doc.xref_get_key(link["xref"], "Dest")
+                if not ((typ == "name" and action == "/GoTo")
+                        or (typ == "null" and dest_type in ("name", "string"))):
+                    continue
+                target = doc.resolve_names().get(link["nameddest"], {})
+                if target.get("page") == di and target.get("to") is not None:
+                    points.append(pymupdf.Point(*target["to"]) * doc[di].transformation_matrix)
         # 允许字体基线与 PDF 目的地锚点的正常偏移，但不接受跳至错误区域。
-        if not any(link.get("to") is not None
-                   and abs(link["to"].y - drect.y0) <= 36
-                   and abs(link["to"].x - drect.x0) <= 36 for link in hits):
+        if not any(abs(point.y - drect.y0) <= 36 and abs(point.x - drect.x0) <= 36
+                   for point in points):
             errors.append("缺少命中源文字、目标页和目标坐标的真实 PDF GoTo 链接")
     return errors
 

@@ -26,10 +26,10 @@ jobs:
         id: tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends texlive-xetex texlive-lang-chinese texlive-latex-extra texlive-fonts-recommended fonts-lmodern
+          sudo apt-get install -y --no-install-recommends texlive-xetex texlive-lang-chinese texlive-latex-extra texlive-fonts-recommended fonts-lmodern latex-cjk-common latex-cjk-chinese
           python -m pip install 'PyMuPDF==1.26.6'
           xelatex --version
-          for asset in ctexart.cls longtable.sty hyperref.sty FandolSong-Regular.otf lmroman10-regular.otf; do
+          for asset in ctexart.cls longtable.sty hyperref.sty MULEenc.sty FandolSong-Regular.otf lmroman10-regular.otf; do
             kpsewhich "$asset"
           done
       - name: 检验记分板正反控制

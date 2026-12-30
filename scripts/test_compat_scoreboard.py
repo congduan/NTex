@@ -99,6 +99,31 @@ class ScoreboardTests(unittest.TestCase):
                                      expected)
                     self.assertEqual(score.pixel_diff(doc, doc), 0)
 
+    def test_named_goto_resolves_pdf_origin_coordinates_and_rejects_wrong_target(self):
+        # 构造真实 PDF 名字树和 GoTo 注释，不用 mock 返回值。
+        for y, expected in ((660, True), (300, False)):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "named.pdf"
+                with pymupdf.open() as doc:
+                    doc.new_page(width=600, height=760)
+                    doc.new_page(width=600, height=760)
+                    doc[0].insert_text((70, 100), "NTEXGOTO")
+                    doc[1].insert_text((70, 100), "NTEXDESTINATION")
+                    doc[0].insert_link({"kind": pymupdf.LINK_GOTO,
+                                        "from": doc[0].search_for("NTEXGOTO")[0],
+                                        "page": 1, "to": pymupdf.Point(70, 100)})
+                    doc.save(path)
+                with pymupdf.open(path) as doc:
+                    link = doc[0].get_links()[0]
+                    dest_page = doc[1].xref
+                    doc.xref_set_key(doc.pdf_catalog(), "Names",
+                                     f"<< /Dests << /Names [(testdest) [{dest_page} 0 R /XYZ 70 {y} 0]] >> >>")
+                    doc.xref_set_key(link["xref"], "A", "<< /S /GoTo /D (testdest) >>")
+                    doc.saveIncr()
+                with pymupdf.open(path) as doc:
+                    self.assertEqual(not score.semantic_errors("hyperlink-cross-page", doc),
+                                     expected)
+
     def test_longtable_requires_all_rows_once_and_headers_on_actual_row_pages(self):
         with pymupdf.open() as doc:
             for page_no in range(2):
@@ -118,9 +143,17 @@ class ScoreboardTests(unittest.TestCase):
             p.insert_text((60, 200), "NTEXNOTEOMEGA")
             self.assertTrue(score.semantic_errors("footnote-multipage", doc))
         with pymupdf.open() as doc:
-            doc.new_page().insert_text((60, 100), "NTEXNOTEALPHA")
-            doc.new_page().insert_text((60, 100), "NTEXNOTEOMEGA")
+            for page_no in range(2):
+                p = doc.new_page()
+                if page_no == 0:
+                    p.insert_text((60, 100), "NTEXNOTEALPHA")
+                for i in range(1, 7):
+                    p.insert_text((60, 100 + i * 20), f"NTEXNOTEBLOCK{page_no*6+i:02d}END")
+                if page_no == 1:
+                    p.insert_text((60, 300), "NTEXNOTEOMEGA")
             self.assertEqual(score.semantic_errors("footnote-multipage", doc), [])
+            doc[1].insert_text((60, 350), "NTEXNOTEBLOCK01END")
+            self.assertTrue(score.semantic_errors("footnote-multipage", doc))
 
 
 if __name__ == "__main__":
