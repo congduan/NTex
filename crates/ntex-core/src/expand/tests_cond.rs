@@ -881,3 +881,60 @@ use super::*;
         let src2 = "\\ifnum0%\n  \\ifdefined\\qqneverdefined 1\\fi\n  \\ifdefined\\zzneverdefined 1\\fi\n  >0 T\\else F\\fi";
         assert_eq!(expand(src2).unwrap(), "F");
     }
+
+    /// 展开输出 + 转录（`! ` 错误行）：同一作业一次跑出两件。
+    fn expand_with_transcript(src: &str) -> (String, String) {
+        let mut e = Expander::new();
+        e.set_sink(Box::new(VecSink::default()));
+        e.run_source(src).unwrap();
+        let sink = e.take_sink();
+        let mut sink = sink;
+        let sink = sink.as_any_mut().downcast_mut::<VecSink>().unwrap();
+        let out: String = sink
+            .tokens
+            .iter()
+            .map(|t| t.charcode().and_then(char::from_u32).unwrap_or('\u{FFFD}'))
+            .collect();
+        let transcript = std::mem::take(&mut sink.transcript);
+        (out, transcript)
+    }
+
+    #[test]
+    fn or_in_non_case_conditional_skips_like_tex_web() {
+        // tex.web 条件跳过语义（longtable.sty `\LT@make@row` 触发：
+        // `\ifx\LT@save@row\relax ... \else{\let\LT@entry\or ...}\fi`）：
+        // ① 跳过支中的 \or 静默丢弃（tex.web `while cur_chr<>fi_code do
+        //    pass_text` 重入 pass_text）——`\ifx\a\a T\else{\let\x\or}E\fi`、
+        //    `\iftrue \else \or \fi` GT 0 错；
+        // ② false 支跳过遇同层 \or：tex.web `@<Skip to \else or \fi...@>` 报
+        //    `! Extra \or.` 后**继续跳过**（\or 不终结跳过、不切换分支）；
+        // ③ Processing 态（true 支/else 支内）遇 \or：tex.web `if cur_chr>
+        //    if_limit` 报 `! Extra \or.` 后忽略、后续照常执行。
+        let cases: &[(&str, &str, usize)] = &[
+            // (源, 期望输出, 期望 "! Extra \or." 次数)
+            (r"\ifx\a\a T\else{\let\x\or}E\fi", "T", 0),
+            (r"\iftrue \else \or \fi", "", 0),
+            (r"\iftrue T\else\or E\fi", "T", 0),
+            (r"\iffalse \or x\fi", "", 1),
+            (r"\iffalse \or BAD\else GOOD\fi", "GOOD", 1),
+            (r"\iffalse T\else\or BAD2 E\fi", "BAD2 E", 1),
+            (r"\iftrue a\or BAD4 b\fi", "aBAD4 b", 1),
+            (r"\iffalse \or \or x \fi", "", 2),
+            // 真 TeX 双跑最小复现（报告 /tmp/r7/probe-cases.tex）
+            (r"\let\a\relax\ifx\a\a T\else{\let\x\or}E\fi", "T", 0),
+        ];
+        for (src, expect_out, expect_errs) in cases {
+            let (out, transcript) = expand_with_transcript(src);
+            assert_eq!(out, *expect_out, "输出不符：{src}\n转录：{transcript}");
+            let errs = transcript.matches("! Extra \\or.").count();
+            assert_eq!(
+                errs, *expect_errs,
+                "! Extra \\or. 次数不符（期望 {expect_errs}）：{src}\n转录：{transcript}"
+            );
+            // 错误串不得是双反斜杠（cond.rs 旧 bug：`! Extra \\or.`）
+            assert!(
+                !transcript.contains("Extra \\\\or."),
+                "错误串双反斜杠：{src}\n转录：{transcript}"
+            );
+        }
+    }

@@ -152,7 +152,16 @@ impl Expander {
                     return Ok(());
                 };
                 if !top.is_case {
-                    self.report_error("Extra \\or.");
+                    // tex.web `@<Terminate the current conditional...@>`：非 case
+                    // 条件的 \or 在 Processing（if_limit=else_code/fi_code <
+                    // or_code）报 "! Extra \or." 并忽略；在 Skipping（已跳过
+                    // 真支后跳过 else 支，tex.web `while cur_chr<>fi_code do
+                    // pass_text` 重入 pass_text）静默忽略——GT 实证
+                    // `\iftrue \else \or \fi`、`\ifx\a\a T\else{\let\x\or}E\fi`
+                    // 均无错误。
+                    if top.state != CondState::Skipping {
+                        self.report_error("Extra \\or.");
+                    }
                     return Ok(());
                 }
                 match top.state {
@@ -441,10 +450,19 @@ impl Expander {
                     }
                     self.cond_stack.pop(); // 嵌套条件闭合
                 }
-                CondOp::Else | CondOp::Or => {
+                CondOp::Else => {
                     if self.cond_stack.len() == target {
-                        // 本条件的 \else/\or：进入该分支
+                        // 本条件的 \else：进入 else 分支
                         return self.enter_skipped_branch(op, saved_type, saved_branch);
+                    }
+                    // 嵌套条件的 \else/\or：TeX skip_ahead 忽略，不计数
+                }
+                CondOp::Or => {
+                    if self.cond_stack.len() == target {
+                        // 本条件的 \or（非 case）：tex.web `@<Skip to \else or
+                        // \fi...@>` 的 loop——报 "! Extra \or." 后**继续 pass_text
+                        // 跳过**（不转 Processing），直到同层 \else/\fi。
+                        self.enter_skipped_branch(op, saved_type, saved_branch)?;
                     }
                     // 嵌套条件的 \else/\or：TeX skip_ahead 忽略，不计数
                 }
@@ -595,14 +613,15 @@ impl Expander {
                 Ok(())
             }
             CondOp::Or => {
-                // 非 case 条件的 \or 是错误（TeX：! Extra \or.），保守恢复：
-                // 本帧转 Processing 让后续 \fi 正常闭合。
-                self.report_error("Extra \\\\or.");
-                self.cur_if_branch = -1;
-                if let Some(top) = self.cond_stack.last_mut() {
-                    top.state = CondState::Processing;
-                    top.else_seen = true;
-                }
+                // tex.web false 条件跳过（`@<Skip to \else or \fi...@>`）：同层
+                // \or 报 "! Extra \or." 并忽略（help: "I'm ignoring this; it
+                // doesn't match any \if."），**保持 Skipping** 继续跳到同层
+                // \else/\fi——GT 实证 `\iffalse \or BAD \else GOOD \fi` 报错
+                // 一次后仍进 else 分支（BAD 不执行）、`\iffalse \or x \fi`
+                // 报错后 x 不执行。
+                // （\ifcase 帧不经 skip_ahead：case 的 \or 由 step_conditional
+                // 的 ors_left 状态机在惰性主循环消费。）
+                self.report_error("Extra \\or.");
                 Ok(())
             }
             _ => {
