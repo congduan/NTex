@@ -151,26 +151,52 @@ impl Expander {
     /// `\pdfdest name{...}|num<n> <view>`。
     ///
     /// GT 对拍：`name{abc} xyz`、`name{abc} fit`、`num 3 xyz`、`fitr`+4 dimen
-    /// 都完整吞参后继续。视图坐标只影响 PDF 后端，当前仅消费常见形态。
+    /// 都完整吞参后继续。真实 PDF 命名目的地（超链接 GoTo 落点）：载荷
+    /// `ntex-pdfdest\t<name|num>\t<字节长>\t<值>`（字段以制表符分隔、值前置
+    /// 字节长度——`\catcode`\^^I=12` 能让 TeX 输出流里出现真实 tab，单靠
+    /// 分隔符不可逆），由 `ntex-pdf` 写成 `/Names /Dests` 名树条目。视图词
+    /// 仍完整吞参（当前目的地统一写 `/XYZ` 当前点，见 KNOWN-SIMPLIFICATIONS）。
     fn exec_pdf_dest(&mut self) -> Result<()> {
-        self.consume_pdf_name_or_num()?;
+        let (kind, value) = if self.scan_keyword(|w| w == "name")?.is_some() {
+            let toks = self.scan_group_contents(None)?;
+            ("name", self.expand_to_string(&toks)?)
+        } else if self.scan_keyword(|w| w == "num")?.is_some() {
+            ("num", self.scan_number()?.to_string())
+        } else {
+            return Err(Error::invalid_input(
+                "\\pdf primitive: expected name or num",
+            ));
+        };
         self.consume_pdf_view_spec()?;
-        self.sink.special("PDF-PRIMITIVE-STUB pdfdest".to_owned())
+        self.sink
+            .special(format!("ntex-pdfdest\t{kind}\t{}\t{value}", value.len()))
     }
 
     /// `\pdfstartlink [attr{...}] <action>`。
     ///
     /// 这是本族最复杂的文法。GT 对拍（2026-10-04）：水平模式下常见
     /// `attr{...} goto name{...}`、`user{...}`、`goto page <n>{...}` 均在 action
-    /// 后把后续 token 留给正文；未知 action 报 "action type missing"。NTex 当前
-    /// 只覆盖这些 hyperref/pdftex.def 路径，登记在 KNOWN-SIMPLIFICATIONS。
+    /// 后把后续 token 留给正文；未知 action 报 "action type missing"。
+    ///
+    /// 内部链接（`goto name/num/page`，无 `file`）发真实载荷
+    /// `ntex-pdfstartlink\t<kind>\t<字节长>\t<目标>\t<字节长>\t<attr>`（长度
+    /// 前缀同 `\pdfdest`），`\pdfendlink` 发 `ntex-pdfendlink`，由 `ntex-pdf`
+    /// 在起止点之间合成 `/Subtype /Link` 注释；`user{...}`（表单域）、
+    /// `thread`、`goto file{...}`（远程跳转，未实现 `/GoToR`）等形态发
+    /// `ntex-pdfstartlink-stub` 占位标记（与 `\pdfendlink` 成对，不产注释，
+    /// 也不会误闭合外层真实链接）。
     fn exec_pdf_startlink(&mut self) -> Result<()> {
+        let mut attr = String::new();
         loop {
             if self.scan_keyword(|w| w == "attr")?.is_some() {
-                let _ = self.scan_group_contents(None)?;
+                let toks = self.scan_group_contents(None)?;
+                attr = self.expand_to_string(&toks)?;
                 continue;
             }
-            if self.scan_keyword(|w| w == "width" || w == "height" || w == "depth")?.is_some() {
+            if self
+                .scan_keyword(|w| w == "width" || w == "height" || w == "depth")?
+                .is_some()
+            {
                 let _ = self.scan_dimen()?;
                 continue;
             }
@@ -178,22 +204,28 @@ impl Expander {
         }
         if self.scan_keyword(|w| w == "user")?.is_some() {
             let _ = self.scan_group_contents(None)?;
-        } else if self
-            .scan_keyword(|w| matches!(w, "goto" | "thread"))?
-            .is_some()
-        {
-            self.consume_pdf_link_target()?;
+        } else if let Some(action) = self.scan_keyword(|w| matches!(w, "goto" | "thread"))? {
+            if action == "goto" {
+                if let Some((kind, value)) = self.scan_pdf_link_target()? {
+                    self.sink.special(format!(
+                        "ntex-pdfstartlink\t{kind}\t{}\t{value}\t{}\t{attr}",
+                        value.len(),
+                        attr.len()
+                    ))?;
+                    return Ok(());
+                }
+            } else {
+                self.consume_pdf_link_target()?;
+            }
         } else {
             return Err(Error::invalid_input("\\pdfstartlink: action type missing"));
         }
-        self.sink
-            .special("PDF-PRIMITIVE-STUB pdfstartlink".to_owned())
+        self.sink.special("ntex-pdfstartlink-stub".to_owned())
     }
 
     /// `\pdfendlink`：无参数，结束当前链接矩形。
     fn exec_pdf_endlink(&mut self) -> Result<()> {
-        self.sink
-            .special("PDF-PRIMITIVE-STUB pdfendlink".to_owned())
+        self.sink.special("ntex-pdfendlink".to_owned())
     }
 
     /// `\pdfoutline [attr ⟨general text⟩] [count ⟨number⟩] ⟨action⟩ {⟨title⟩}`
@@ -416,34 +448,35 @@ impl Expander {
         Ok(())
     }
 
-    fn consume_pdf_name_or_num(&mut self) -> Result<()> {
-        if self.scan_keyword(|w| w == "name")?.is_some() {
-            let _ = self.scan_group_contents(None)?;
-            Ok(())
-        } else if self.scan_keyword(|w| w == "num")?.is_some() {
-            let _ = self.scan_number()?;
-            Ok(())
-        } else {
-            Err(Error::invalid_input("\\pdf primitive: expected name or num"))
-        }
-    }
-
-    fn consume_pdf_link_target(&mut self) -> Result<()> {
+    /// 扫 `[file{...}] (name{...}|num<n>|page<n>[{view}])`，返回真实可链接目标
+    ///（`name`/`num`/`page` + 字符串值）。带 `file{...}` 是**远程跳转**
+    ///（`/GoToR`），本后端未实现——参数全部消费后返回 `None`（调用方发 stub，
+    /// 不得把远程目标误写成文内 `/GoTo`）。
+    fn scan_pdf_link_target(&mut self) -> Result<Option<(&'static str, String)>> {
+        let mut external = false;
         if self.scan_keyword(|w| w == "file")?.is_some() {
             let _ = self.scan_group_contents(None)?;
+            external = true;
         }
-        if self.scan_keyword(|w| w == "name")?.is_some() {
-            let _ = self.scan_group_contents(None)?;
+        let target = if self.scan_keyword(|w| w == "name")?.is_some() {
+            let toks = self.scan_group_contents(None)?;
+            Some(("name", self.expand_to_string(&toks)?))
         } else if self.scan_keyword(|w| w == "num")?.is_some() {
-            let _ = self.scan_number()?;
+            Some(("num", self.scan_number()?.to_string()))
         } else if self.scan_keyword(|w| w == "page")?.is_some() {
-            let _ = self.scan_number()?;
+            let n = self.scan_number()?;
             if self.next_token_is_begin_group()? {
                 let _ = self.scan_group_contents(None)?;
             }
+            Some(("page", n.to_string()))
         } else {
             return Err(Error::invalid_input("\\pdfstartlink: target missing"));
-        }
+        };
+        Ok(if external { None } else { target })
+    }
+
+    fn consume_pdf_link_target(&mut self) -> Result<()> {
+        let _ = self.scan_pdf_link_target()?;
         Ok(())
     }
 

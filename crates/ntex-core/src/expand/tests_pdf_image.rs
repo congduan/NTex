@@ -379,6 +379,92 @@ impl crate::sink::PageSink for OutlineCaptureSink {}
 impl crate::sink::TokenSink for OutlineCaptureSink {}
 
 #[test]
+fn pdfdest_and_startlink_emit_real_link_payloads() {
+    // 超链接真载荷（2027-01-01）：内含链接走 `ntex-pdfdest` /
+    // `ntex-pdfstartlink` / `ntex-pdfendlink`，让 ntex-pdf 落真实 PDF
+    // /Subtype /Link 注释与 /Names /Dests 名树（此前全族是空 stub，
+    // hyperlink-cross-page 语义探针红）。attr 组展开成 PDF 条目片段；
+    // 值与 attr 前置字节长度（可含 tab 等任意字符，载荷可逆）。
+    let attr = "/Border[0 0 0]/H/I/C[1 0 0]";
+    let mut e = Expander::new();
+    e.set_vfs(Box::new(MemVfs::new()));
+    e.set_sink(Box::new(OutlineCaptureSink::default()));
+    e.run_source(concat!(
+        r"\pdfdest name{section.1} xyz ",
+        r"\pdfstartlink attr{/Border[0 0 0]/H/I/C[1 0 0]} goto name{section.1}X\pdfendlink ",
+        r"\pdfdest num 3 fit ",
+        r"\pdfstartlink goto page 2{/Fit}Y\pdfendlink",
+    ))
+    .unwrap();
+    let sink = e.take_sink();
+    let sink = sink
+        .as_any_ref()
+        .downcast_ref::<OutlineCaptureSink>()
+        .unwrap();
+    assert_eq!(
+        sink.specials,
+        vec![
+            "ntex-pdfdest\tname\t9\tsection.1".to_string(),
+            format!(
+                "ntex-pdfstartlink\tname\t9\tsection.1\t{}\t{attr}",
+                attr.len()
+            ),
+            "ntex-pdfendlink".to_string(),
+            "ntex-pdfdest\tnum\t1\t3".to_string(),
+            "ntex-pdfstartlink\tpage\t1\t2\t0\t".to_string(),
+            "ntex-pdfendlink".to_string(),
+        ],
+        "specials={:?}",
+        sink.specials
+    );
+    let text: String = sink
+        .inner
+        .tokens()
+        .iter()
+        .filter_map(|t| t.charcode().and_then(char::from_u32))
+        .collect();
+    assert_eq!(text.trim(), "X Y", "链接参数不得泄漏进正文流");
+}
+
+#[test]
+fn pdf_link_with_file_or_user_stays_paired_stub() {
+    // 远程 goto（file{...}）未实现 /GoToR、user{...} 是表单域：都不出真实
+    // 链接载荷，只发配对的 stub 标记（与 \pdfendlink 成对，不产注释也不
+    // 误闭合外层真实链接）。
+    let mut e = Expander::new();
+    e.set_vfs(Box::new(MemVfs::new()));
+    e.set_sink(Box::new(OutlineCaptureSink::default()));
+    e.run_source(concat!(
+        r"\pdfstartlink attr{/Border[0 0 0]} goto file{other.pdf} name{x}A\pdfendlink ",
+        r"\pdfstartlink user{/Ff 1}B\pdfendlink",
+    ))
+    .unwrap();
+    let sink = e.take_sink();
+    let sink = sink
+        .as_any_ref()
+        .downcast_ref::<OutlineCaptureSink>()
+        .unwrap();
+    assert_eq!(
+        sink.specials,
+        vec![
+            "ntex-pdfstartlink-stub".to_string(),
+            "ntex-pdfendlink".to_string(),
+            "ntex-pdfstartlink-stub".to_string(),
+            "ntex-pdfendlink".to_string(),
+        ],
+        "specials={:?}",
+        sink.specials
+    );
+    let text: String = sink
+        .inner
+        .tokens()
+        .iter()
+        .filter_map(|t| t.charcode().and_then(char::from_u32))
+        .collect();
+    assert_eq!(text.trim(), "AB", "file/user 参数不得泄漏进正文流");
+}
+
+#[test]
 fn pdfoutline_consumes_flexible_keyword_order_and_emits_stub() {
     // amsldoc 二跑闭环（2026-10-27）：\pdfoutline 书签原语。
     // hyperref 实际发射序（hpdftex.def L1811 \Hy@OutlineName：

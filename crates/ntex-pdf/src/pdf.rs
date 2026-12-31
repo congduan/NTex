@@ -109,6 +109,323 @@ struct ImageEntry {
     smask: Option<Vec<u8>>,
 }
 
+/// 命名目的地（`\pdfdest`）：PDF `/Names /Dests` 名树条目（坐标为 PDF 坐标，
+/// 左下原点；落点取 special 处的 DVI 当前点 = 锚点基线左端）。
+struct NamedDest {
+    name: String,
+    page: usize,
+    x: f64,
+    y: f64,
+}
+
+/// 链接注释（`\pdfstartlink` .. `\pdfendlink` 之间按页/行合成）。
+struct LinkAnnot {
+    page: usize,
+    /// [x0 y0 x1 y1]（PDF 坐标）。
+    rect: [f64; 4],
+    target: LinkTarget,
+    attr: String,
+}
+
+enum LinkTarget {
+    /// 命名目的地键（`\pdfdest name{...}` 名或 `num:N`）。
+    Dest(String),
+    /// 绝对页号（1 起；`goto page N`）。
+    Page(usize),
+}
+
+impl Clone for LinkTarget {
+    fn clone(&self) -> Self {
+        match self {
+            LinkTarget::Dest(s) => LinkTarget::Dest(s.clone()),
+            LinkTarget::Page(p) => LinkTarget::Page(*p),
+        }
+    }
+}
+
+/// 打开中的链接：在起止点之间按页累计包围盒（跨行/跨页各得一个注释）。
+struct OpenLink {
+    kind: &'static str,
+    value: String,
+    attr: String,
+    size_pt: f64,
+    spans: Vec<LinkSpan>,
+}
+
+/// 链接在某一页上的矩形包络（PDF 坐标）。
+struct LinkSpan {
+    page: usize,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+}
+
+impl OpenLink {
+    /// 把一点（含字号竖直包络与水平推进估计）并入当前页的 span。
+    fn touch(&mut self, page: usize, x: f64, y: f64, advance: f64) {
+        let sz = if self.size_pt > 0.0 {
+            self.size_pt
+        } else {
+            10.0
+        };
+        let (y0, y1) = (y - 0.25 * sz, y + 0.85 * sz);
+        match self.spans.last_mut() {
+            Some(sp) if sp.page == page => {
+                sp.x0 = sp.x0.min(x);
+                sp.y0 = sp.y0.min(y0);
+                sp.x1 = sp.x1.max(x + advance);
+                sp.y1 = sp.y1.max(y1);
+            }
+            _ => self.spans.push(LinkSpan {
+                page,
+                x0: x,
+                y0,
+                x1: x + advance,
+                y1,
+            }),
+        }
+    }
+}
+
+/// 链接输出集合（命名目的地 + 注释），随 `build_document` 传递。
+struct LinkData {
+    annots: Vec<LinkAnnot>,
+    dests: Vec<NamedDest>,
+}
+
+/// 图片输出集合（跨页条目 + 每页 xobject 引用序），随 `build_document` 传递。
+struct DocImages {
+    entries: Vec<ImageEntry>,
+    per_page: Vec<Vec<usize>>,
+}
+
+fn split_tab(b: &[u8]) -> Option<(&[u8], &[u8])> {
+    let i = b.iter().position(|&c| c == b'\t')?;
+    Some((&b[..i], &b[i + 1..]))
+}
+
+/// 解析 `ntex-pdfdest\t<name|num>\t<字节长>\t<值>`；其它载荷 → None。
+fn parse_pdfdest_special(payload: &[u8]) -> Option<(&'static str, &str)> {
+    let rest = payload.strip_prefix(b"ntex-pdfdest\t")?;
+    let (kind_b, rest) = split_tab(rest)?;
+    let kind = match kind_b {
+        b"name" => "name",
+        b"num" => "num",
+        _ => return None,
+    };
+    let (len_b, rest) = split_tab(rest)?;
+    let len: usize = std::str::from_utf8(len_b).ok()?.parse().ok()?;
+    if rest.len() != len {
+        return None;
+    }
+    Some((kind, std::str::from_utf8(rest).ok()?))
+}
+
+/// 解析 `ntex-pdfstartlink\t<name|num|page>\t<值长>\t<值>\t<attr长>\t<attr>`；
+/// 其它载荷 → None。
+fn parse_pdfstartlink_special(payload: &[u8]) -> Option<(&'static str, &str, &str)> {
+    let rest = payload.strip_prefix(b"ntex-pdfstartlink\t")?;
+    let (kind_b, rest) = split_tab(rest)?;
+    let kind = match kind_b {
+        b"name" => "name",
+        b"num" => "num",
+        b"page" => "page",
+        _ => return None,
+    };
+    let (vlen_b, rest) = split_tab(rest)?;
+    let vlen: usize = std::str::from_utf8(vlen_b).ok()?.parse().ok()?;
+    if rest.len() < vlen {
+        return None;
+    }
+    let value = std::str::from_utf8(&rest[..vlen]).ok()?;
+    let rest = rest[vlen..].strip_prefix(b"\t")?;
+    let (alen_b, attr_b) = split_tab(rest)?;
+    let alen: usize = std::str::from_utf8(alen_b).ok()?.parse().ok()?;
+    if attr_b.len() != alen {
+        return None;
+    }
+    Some((kind, value, std::str::from_utf8(attr_b).ok()?))
+}
+
+/// `attr{...}` 组（pdfTeX 语法，如 `/Border[0 0 0]/H/I/C[1 0 0]`）的白名单解析
+/// 结果：只认 `/Border`（1 或 3 个非负数字）、`/H`（`/I`、`/N`、`/P`）、`/C`
+/// （1/3/4 个 0..=1 数字）、`/F`（0..=63 整数）。未知键或畸形语法一律丢弃整个
+/// attr → 回落默认不可见边框。只重序列化已知键、文本永不原样注入注释字典
+/// （防未闭合数组/字符串或覆盖 `/Rect`/`/A` 等生成器管理的保留键）。
+#[derive(Default)]
+struct LinkAttr {
+    border: Option<Vec<f64>>,
+    highlight: Option<&'static str>,
+    color: Option<Vec<f64>>,
+    flags: Option<u32>,
+}
+
+struct AttrCursor<'a> {
+    s: &'a [u8],
+    i: usize,
+}
+
+impl<'a> AttrCursor<'a> {
+    fn skip_ws(&mut self) {
+        while self.i < self.s.len() && self.s[self.i].is_ascii_whitespace() {
+            self.i += 1;
+        }
+    }
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.s.get(self.i).copied()
+    }
+    fn eat(&mut self, c: u8) -> bool {
+        if self.peek() == Some(c) {
+            self.i += 1;
+            true
+        } else {
+            false
+        }
+    }
+    fn name(&mut self) -> Option<&'a str> {
+        self.skip_ws();
+        let start = self.i;
+        while self.i < self.s.len() {
+            let c = self.s[self.i];
+            if c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-') {
+                self.i += 1;
+            } else {
+                break;
+            }
+        }
+        if self.i == start {
+            None
+        } else {
+            std::str::from_utf8(&self.s[start..self.i]).ok()
+        }
+    }
+    fn number(&mut self) -> Option<f64> {
+        self.skip_ws();
+        let start = self.i;
+        while self.i < self.s.len() {
+            let c = self.s[self.i];
+            if c.is_ascii_digit() || matches!(c, b'.' | b'+' | b'-') {
+                self.i += 1;
+            } else {
+                break;
+            }
+        }
+        if self.i == start {
+            return None;
+        }
+        let v: f64 = std::str::from_utf8(&self.s[start..self.i])
+            .ok()?
+            .parse()
+            .ok()?;
+        v.is_finite().then_some(v)
+    }
+    fn array(&mut self) -> Option<Vec<f64>> {
+        if !self.eat(b'[') {
+            return None;
+        }
+        let mut out = Vec::new();
+        loop {
+            match self.peek() {
+                Some(b']') => {
+                    self.i += 1;
+                    return Some(out);
+                }
+                Some(_) => out.push(self.number()?),
+                None => return None,
+            }
+        }
+    }
+}
+
+fn parse_link_attr(attr: &str) -> Option<LinkAttr> {
+    let mut c = AttrCursor {
+        s: attr.as_bytes(),
+        i: 0,
+    };
+    let mut out = LinkAttr::default();
+    loop {
+        match c.peek() {
+            None => return Some(out),
+            Some(b'/') => c.i += 1,
+            _ => return None,
+        }
+        match c.name()? {
+            "Border" => {
+                let arr = c.array()?;
+                if !(arr.len() == 1 || arr.len() == 3) || arr.iter().any(|v| *v < 0.0) {
+                    return None;
+                }
+                out.border = Some(arr);
+            }
+            "H" => {
+                if c.peek() != Some(b'/') {
+                    return None;
+                }
+                c.i += 1;
+                out.highlight = match c.name()? {
+                    "I" => Some("I"),
+                    "N" => Some("N"),
+                    "P" => Some("P"),
+                    _ => return None,
+                };
+            }
+            "C" => {
+                let arr = c.array()?;
+                if !matches!(arr.len(), 1 | 3 | 4) || arr.iter().any(|v| !(0.0..=1.0).contains(v)) {
+                    return None;
+                }
+                out.color = Some(arr);
+            }
+            "F" => {
+                let v = c.number()?;
+                if !(0.0..=63.0).contains(&v) || v.fract() != 0.0 {
+                    return None;
+                }
+                out.flags = Some(v as u32);
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// 生成链接注释字典条目片段（规范化重序列化）；空/非法 attr 回落不可见边框。
+fn link_attr_entries(attr: &str) -> String {
+    let parsed = parse_link_attr(attr).unwrap_or_default();
+    let mut s = String::new();
+    match &parsed.border {
+        Some(arr) => {
+            s.push_str("/Border [");
+            for (k, v) in arr.iter().enumerate() {
+                if k > 0 {
+                    s.push(' ');
+                }
+                s.push_str(&format!("{v}"));
+            }
+            s.push_str("] ");
+        }
+        None => s.push_str("/Border [0 0 0] "),
+    }
+    if let Some(h) = parsed.highlight {
+        s.push_str(&format!("/H /{h} "));
+    }
+    if let Some(c) = &parsed.color {
+        s.push_str("/C [");
+        for (k, v) in c.iter().enumerate() {
+            if k > 0 {
+                s.push(' ');
+            }
+            s.push_str(&format!("{v}"));
+        }
+        s.push_str("] ");
+    }
+    if let Some(f) = parsed.flags {
+        s.push_str(&format!("/F {f} "));
+    }
+    s
+}
+
 /// 解析 `ntex-image <w_sp> <h_sp> <d_sp> <名长> <名>` 载荷；非本协议载荷 → None
 /// （普通 \special 透传忽略，与既有口径一致）。d_sp = 盒深：图底画到基线
 /// 下方 d 处（`\pdfximage depth` 的绘制语义，GT 渲染探针实测定案）。
@@ -274,9 +591,18 @@ pub fn write_pdf(dvi: &Dvi, opts: &PdfOptions) -> io::Result<Vec<u8>> {
     let mut images: Vec<ImageEntry> = Vec::new();
     let mut image_index: BTreeMap<String, usize> = BTreeMap::new();
     let mut page_images: Vec<Vec<usize>> = vec![Vec::new(); dvi.pages.len()];
+    // 超链接：命名目的地（\pdfdest）与链接注释（\pdfstartlink..\pdfendlink）。
+    // 链接栈：Some(OpenLink) = 真实链接（等 \pdfendlink 收口）；None = stub
+    // 起点（user/thread/远程 goto）——与 \pdfendlink 成对消费，不产注释，
+    // 也不会误闭合外层真实链接。
+    let mut dests: Vec<NamedDest> = Vec::new();
+    let mut annots: Vec<LinkAnnot> = Vec::new();
+    let mut link_stack: Vec<Option<OpenLink>> = Vec::new();
     for (page_i, page) in dvi.pages.iter().enumerate() {
         let (_, h_pt) = sizes[page_i];
         let mut c = Vec::new();
+        // 当前字号（链接矩形竖直包络用；Char 处更新）。
+        let mut last_size_pt = 0.0f64;
         // origin 模式 `\pdfliteral` 的跨 literal 平移累积（页初值 0）：
         // GT 语义 = 内容流 CTM 平移在连续 literal 间持久（各 literal 的
         // cm 相对上次锚点增量），绝对坐标操作前用累计取负复位。
@@ -288,9 +614,23 @@ pub fn write_pdf(dvi: &Dvi, opts: &PdfOptions) -> io::Result<Vec<u8>> {
         for op in &page.ops {
             match op {
                 DrawOp::Char { font, code, h, v } => {
+                    let sz = font_size_pt(&dvi.fonts[*font as usize]);
+                    if sz.is_finite() && sz > 0.0 {
+                        last_size_pt = sz;
+                    }
                     // DVI 原点在页面 (1in,1in)：水平 +72pt；y 自页顶量起再翻转
                     let x = ORIGIN_PT + *h as f64 / SP_PER_PT;
                     let y = h_pt - ORIGIN_PT - *v as f64 / SP_PER_PT;
+                    // 链接内字符：把位置并入当前链接 span（水平推进按 0.6em
+                    // 估计，末点由 \pdfendlink 精确补齐；跨行/跨页各自成 span）。
+                    if let Some(Some(l)) = link_stack.last_mut() {
+                        let est = if last_size_pt > 0.0 {
+                            last_size_pt
+                        } else {
+                            10.0
+                        };
+                        l.touch(page_i, x, y, 0.6 * est);
+                    }
                     match run.last() {
                         Some(&(pf, _, _, py)) if pf != *font || (py - y).abs() > 0.001 => {
                             emit_line(&mut c, dvi, &run, &forms, &mut used)?;
@@ -331,6 +671,75 @@ pub fn write_pdf(dvi: &Dvi, opts: &PdfOptions) -> io::Result<Vec<u8>> {
                 DrawOp::Special { h, v, payload } => {
                     emit_line(&mut c, dvi, &run, &forms, &mut used)?;
                     run.clear();
+                    // 超链接通道：目的地 / 链接起点 / 链接终点（见
+                    // parse_pdfdest_special 与 parse_pdfstartlink_special）。
+                    if let Some((kind, value)) = parse_pdfdest_special(payload) {
+                        let name = if kind == "name" {
+                            value.to_string()
+                        } else {
+                            format!("num:{value}")
+                        };
+                        // 同名锚点重复发射（章节/页锚点多处出现）：保留首次。
+                        if !dests.iter().any(|d| d.name == name) {
+                            let x = ORIGIN_PT + *h as f64 / SP_PER_PT;
+                            let y = h_pt - ORIGIN_PT - *v as f64 / SP_PER_PT;
+                            dests.push(NamedDest {
+                                name,
+                                page: page_i,
+                                x,
+                                y,
+                            });
+                        }
+                        continue;
+                    }
+                    if let Some((kind, value, attr)) = parse_pdfstartlink_special(payload) {
+                        let x = ORIGIN_PT + *h as f64 / SP_PER_PT;
+                        let y = h_pt - ORIGIN_PT - *v as f64 / SP_PER_PT;
+                        let mut l = OpenLink {
+                            kind,
+                            value: value.to_string(),
+                            attr: attr.to_string(),
+                            size_pt: if last_size_pt > 0.0 {
+                                last_size_pt
+                            } else {
+                                10.0
+                            },
+                            spans: Vec::new(),
+                        };
+                        l.touch(page_i, x, y, 0.0);
+                        link_stack.push(Some(l));
+                        continue;
+                    }
+                    if payload == b"ntex-pdfstartlink-stub" {
+                        link_stack.push(None);
+                        continue;
+                    }
+                    if payload == b"ntex-pdfendlink" {
+                        if let Some(Some(mut l)) = link_stack.pop() {
+                            let x = ORIGIN_PT + *h as f64 / SP_PER_PT;
+                            let y = h_pt - ORIGIN_PT - *v as f64 / SP_PER_PT;
+                            l.touch(page_i, x, y, 0.0);
+                            let target = match l.kind {
+                                "name" => LinkTarget::Dest(l.value.clone()),
+                                "num" => LinkTarget::Dest(format!("num:{}", l.value)),
+                                _ => match l.value.parse::<usize>() {
+                                    // `goto page N`：越界页号静默钳到末页（与
+                                    // hyperref 正常路径无关的畸形输入防御）。
+                                    Ok(p) if p >= 1 => LinkTarget::Page(p),
+                                    _ => LinkTarget::Dest(l.value.clone()),
+                                },
+                            };
+                            for sp in &l.spans {
+                                annots.push(LinkAnnot {
+                                    page: sp.page,
+                                    rect: [sp.x0, sp.y0, sp.x1, sp.y1],
+                                    target: target.clone(),
+                                    attr: l.attr.clone(),
+                                });
+                            }
+                        }
+                        continue;
+                    }
                     // \pdfliteral 通道（origin 默认）：字面量坐标相对 DVI
                     // 当前点，origin 模式写裸 `1 0 0 1 dx dy cm` 锚（不包
                     // q/Q，跨 literal 平移持久累积，见下方实现注释与
@@ -429,7 +838,18 @@ pub fn write_pdf(dvi: &Dvi, opts: &PdfOptions) -> io::Result<Vec<u8>> {
         contents.push(c);
     }
 
-    build_document(dvi, &contents, &forms, &used, &sizes, &images, &page_images)
+    build_document(
+        dvi,
+        &contents,
+        &forms,
+        &used,
+        &sizes,
+        &DocImages {
+            entries: images,
+            per_page: page_images,
+        },
+        &LinkData { annots, dests },
+    )
 }
 
 /// 写一行字符（一个 `TJ` 数组）。
@@ -574,14 +994,12 @@ fn escape_byte(b: u8) -> String {
     }
 }
 
-/// PDF 字面字符串（`(...)`，用于 `/CIDSystemInfo` 的 ROS 名）内容转义。
+/// PDF 字面字符串（`(...)`）内容转义：`( ) \` 转义，控制字符/非 ASCII 字节
+/// 转八进制（CR/LF 原样写入会触 PDF 字面串行规范化，破坏名树键字节序/去重）。
 fn escape_pdf_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        if matches!(ch, '(' | ')' | '\\') {
-            out.push('\\');
-        }
-        out.push(ch);
+    for b in s.bytes() {
+        out.push_str(&escape_byte(b));
     }
     out
 }
@@ -866,9 +1284,13 @@ fn build_document(
     forms: &FontForms,
     used: &[BTreeMap<u16, i64>],
     sizes: &[(f64, f64)],
-    images: &[ImageEntry],
-    page_images: &[Vec<usize>],
+    images: &DocImages,
+    links: &LinkData,
 ) -> io::Result<Vec<u8>> {
+    let page_images = &images.per_page;
+    let images = &images.entries;
+    let annots = &links.annots;
+    let dests = &links.dests;
     // 每族字体字典的对象号（去重表下标 → 对象号）+ DVI 字体号 → 对象号；
     // 图片对象排在全部字体之后（图片管线 Step B；对象号只需唯一，段序无关）。
     let n_pages = contents.len();
@@ -887,15 +1309,21 @@ fn build_document(
         (nums, font_obj)
     };
     // 图片对象号：每个 Image 一个对象，含软掩码再加一个（/SMask 引用对象）。
+    let font_total: u32 = forms.uniq.iter().map(|e| e.form.object_count()).sum();
+    let image_total: u32 = images
+        .iter()
+        .map(|im| 1 + u32::from(im.smask.is_some()))
+        .sum::<u32>();
     let mut img_obj: Vec<u32> = Vec::with_capacity(images.len());
     {
-        let font_total: u32 = forms.uniq.iter().map(|e| e.form.object_count()).sum();
         let mut cursor = (3 + 2 * n_pages) as u32 + font_total;
         for im in images {
             img_obj.push(cursor);
             cursor += 1 + u32::from(im.smask.is_some());
         }
     }
+    // 链接注释对象排在字体与图片之后；页面字典的 /Annots 引用它们。
+    let annot_base = (3 + 2 * n_pages) as u32 + font_total + image_total;
 
     let mut buf = Vec::new();
     let mut offsets = Vec::new();
@@ -906,11 +1334,34 @@ fn build_document(
     };
 
     buf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
-    obj(
-        &mut buf,
-        &mut offsets,
-        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj",
-    );
+    // 目录：无命名目的地时保持旧形状（逐字节兼容既有基线）；有目的地时挂
+    // `/Names /Dests` 名树（键按字节序排序——PDF 名树要求有序且唯一）。
+    if dests.is_empty() {
+        obj(
+            &mut buf,
+            &mut offsets,
+            b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj",
+        );
+    } else {
+        let mut sorted: Vec<&NamedDest> = dests.iter().collect();
+        sorted.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+        let mut names = String::new();
+        for d in &sorted {
+            let page_obj = 3 + 2 * d.page;
+            names.push_str(&format!(
+                "({}) [{} 0 R /XYZ {:.2} {:.2} null] ",
+                escape_pdf_string(&d.name),
+                page_obj,
+                d.x,
+                d.y
+            ));
+        }
+        let body = format!(
+            "1 0 obj << /Type /Catalog /Pages 2 0 R /Names << /Dests << /Names [{}] >> >> >> endobj",
+            names.trim_end()
+        );
+        obj(&mut buf, &mut offsets, body.as_bytes());
+    }
 
     let mut kids = String::new();
     for i in 0..n_pages {
@@ -948,13 +1399,24 @@ fn build_document(
         } else {
             format!("/XObject << {xobjs}>> ")
         };
+        let mut page_annots = String::new();
+        for (k, a) in annots.iter().enumerate() {
+            if a.page == i {
+                page_annots.push_str(&format!("{} 0 R ", annot_base + k as u32));
+            }
+        }
+        let annot_key = if page_annots.is_empty() {
+            String::new()
+        } else {
+            format!("/Annots [{}] ", page_annots.trim_end())
+        };
         obj(
             &mut buf,
             &mut offsets,
             format!(
                 "{page_obj} 0 obj << /Type /Page /Parent 2 0 R \
                  /MediaBox [0 0 {w_pt:.4} {h_pt:.4}] \
-                 /Resources << /Font << {res}>> {xobj_dict}>> /Contents {content_obj} 0 R >> endobj"
+                 /Resources << /Font << {res}>> {xobj_dict}>> {annot_key}/Contents {content_obj} 0 R >> endobj"
             )
             .as_bytes(),
         );
@@ -1202,6 +1664,29 @@ fn build_document(
         }
     }
 
+    // 链接注释（/Subtype /Link）：`\pdfstartlink .. \pdfendlink` 之间合成的
+    // 矩形 + GoTo 目标（命名目的地或页）。对象号接在图片之后。
+    for (k, a) in annots.iter().enumerate() {
+        let obj_num = annot_base + k as u32;
+        let [x0, y0, x1, y1] = a.rect;
+        let attr = link_attr_entries(&a.attr);
+        let dest = match &a.target {
+            LinkTarget::Dest(name) => format!("({})", escape_pdf_string(name)),
+            LinkTarget::Page(n) => {
+                let p = (*n - 1).min(n_pages.saturating_sub(1));
+                format!("[{} 0 R /Fit]", 3 + 2 * p)
+            }
+        };
+        obj(
+            &mut buf,
+            &mut offsets,
+            format!(
+                "{obj_num} 0 obj << /Type /Annot /Subtype /Link /Rect [{x0:.2} {y0:.2} {x1:.2} {y1:.2}] {attr}/A << /S /GoTo /D {dest} >> >> endobj"
+            )
+            .as_bytes(),
+        );
+    }
+
     // xref / trailer
     let xref_pos = buf.len();
     buf.extend_from_slice(format!("xref\n0 {}\n", offsets.len() + 1).as_bytes());
@@ -1297,6 +1782,177 @@ mod tests {
         ] {
             assert!(parse_papersize_special(bad.as_bytes()).is_none(), "{bad}");
         }
+    }
+
+    fn startlink_payload(kind: &str, value: &str, attr: &str) -> String {
+        format!(
+            "ntex-pdfstartlink\t{kind}\t{}\t{value}\t{}\t{attr}",
+            value.len(),
+            attr.len()
+        )
+    }
+
+    fn dest_payload(kind: &str, value: &str) -> String {
+        format!("ntex-pdfdest\t{kind}\t{}\t{value}", value.len())
+    }
+
+    #[test]
+    fn link_annotations_and_named_destinations_are_written() {
+        let special = |h: i64, v: i64, s: &str| DrawOp::Special {
+            h,
+            v,
+            payload: s.as_bytes().to_vec(),
+        };
+        let attr = "/Border[0 0 0]/H/I/C[1 0 0]";
+        // 页宽 612pt：DVI h=0 ⇒ x = 72pt（ORIGIN_PT）。
+        let dvi = Dvi {
+            pages: vec![
+                Page {
+                    ops: vec![
+                        special(0, 0, &dest_payload("name", "ntex-target")),
+                        special(0, 0, &startlink_payload("name", "ntex-target", attr)),
+                        special(65536, 0, "ntex-pdfendlink"),
+                    ],
+                },
+                Page {
+                    ops: vec![
+                        special(0, 0, &dest_payload("name", "page.2")),
+                        special(0, 0, &startlink_payload("page", "1", "")),
+                        special(0, 0, "ntex-pdfendlink"),
+                    ],
+                },
+            ],
+            fonts: vec![],
+            font_names: vec![],
+        };
+        let pdf = write_pdf(&dvi, &PdfOptions::default()).unwrap();
+        let text = String::from_utf8_lossy(&pdf);
+        // 目录名树：目的地键排序（"ntex-target" < "page.2"）且指向各自页对象。
+        assert!(
+            text.contains("/Names << /Dests << /Names [(ntex-target) [3 0 R /XYZ 72.00 720.00 null] (page.2) [5 0 R /XYZ 72.00 720.00 null]] >> >>"),
+            "{text}"
+        );
+        // 第 1 页 /Annots 指向链接注释；矩形按 DVI 当前点换算（宽 1pt）。
+        assert!(text.contains("/Annots [7 0 R]"), "{text}");
+        assert!(
+            text.contains("/Type /Annot /Subtype /Link /Rect [72.00 717.50 73.00 728.50] /Border [0 0 0] /H /I /C [1 0 0] /A << /S /GoTo /D (ntex-target) >>"),
+            "{text}"
+        );
+        // 第 2 页链接：goto page 1 ⇒ 目标数组引用第 1 页对象 3。
+        assert!(text.contains("/Annots [8 0 R]"), "{text}");
+        assert!(text.contains("/A << /S /GoTo /D [3 0 R /Fit] >>"), "{text}");
+        // attr 白名单规范化重序列化：已知键规范输出，畸形/注入整段回落。
+        assert_eq!(link_attr_entries("/Border[0 0 0]"), "/Border [0 0 0] ");
+        assert_eq!(link_attr_entries("bad<<"), "/Border [0 0 0] ");
+        assert_eq!(link_attr_entries("/Border ["), "/Border [0 0 0] ");
+        assert_eq!(link_attr_entries("/Border[0 0 0]%"), "/Border [0 0 0] ");
+        assert_eq!(link_attr_entries("/Subtype /Widget"), "/Border [0 0 0] ");
+        assert_eq!(link_attr_entries("/Rect[0 0 0 0]"), "/Border [0 0 0] ");
+        assert_eq!(
+            link_attr_entries("/Border[1 2 3]/H/P/C[0.2 0.4 0.6]/F 4"),
+            "/Border [1 2 3] /H /P /C [0.2 0.4 0.6] /F 4 "
+        );
+    }
+
+    #[test]
+    fn link_payload_length_prefix_handles_tabs_and_string_escapes_controls() {
+        // 值可含 tab（`\catcode`^^I=12` 场景）：长度前缀保证载荷可逆。
+        assert_eq!(
+            parse_pdfdest_special(b"ntex-pdfdest\tname\t5\ta\tb c"),
+            Some(("name", "a\tb c"))
+        );
+        // 长度不符/缺字段 → None（不误解析）。
+        assert_eq!(parse_pdfdest_special(b"ntex-pdfdest\tname\t9\tshort"), None);
+        assert_eq!(parse_pdfdest_special(b"ntex-pdfdest\tname\t3\tabcX"), None);
+        let p = startlink_payload("name", "a\tb", "/H /I");
+        assert_eq!(
+            parse_pdfstartlink_special(p.as_bytes()),
+            Some(("name", "a\tb", "/H /I"))
+        );
+        // 控制字符/换行在 PDF 字面串里按八进制转义，不原样写入。
+        assert_eq!(escape_pdf_string("a\r\nb"), "a\\015\\012b");
+        assert_eq!(escape_pdf_string("x(y)\\z"), "x\\(y\\)\\\\z");
+    }
+
+    #[test]
+    fn link_spans_multiline_and_cross_page() {
+        let Some(mut dvi) = test_dvi() else {
+            eprintln!("未找到 cmr10.tfm，跳过");
+            return;
+        };
+        let special = |h: i64, v: i64, s: &str| DrawOp::Special {
+            h,
+            v,
+            payload: s.as_bytes().to_vec(),
+        };
+        let attr = "/Border[0 0 0]";
+        dvi.pages = vec![
+            Page {
+                ops: vec![
+                    special(0, 0, &startlink_payload("name", "t", attr)),
+                    DrawOp::Char {
+                        font: 0,
+                        code: b'A' as u32,
+                        h: 65536,
+                        v: 0,
+                    },
+                    DrawOp::Char {
+                        font: 0,
+                        code: b'B' as u32,
+                        h: 196608,
+                        v: 393216,
+                    },
+                ],
+            },
+            Page {
+                ops: vec![
+                    DrawOp::Char {
+                        font: 0,
+                        code: b'C' as u32,
+                        h: 0,
+                        v: 0,
+                    },
+                    special(196608, 0, "ntex-pdfendlink"),
+                ],
+            },
+        ];
+        let pdf = write_pdf(&dvi, &PdfOptions::default()).unwrap();
+        let text = String::from_utf8_lossy(&pdf);
+        // 跨行（第 1 页两行基线）与跨页（第 2 页）各得一个同目标注释。
+        assert_eq!(text.matches("/Subtype /Link").count(), 2, "{text}");
+        assert_eq!(
+            text.matches("/A << /S /GoTo /D (t) >>").count(),
+            2,
+            "{text}"
+        );
+        assert!(text.contains("/Rect [72.00 711.50 81.00 728.50]"), "{text}");
+        assert!(text.contains("/Rect [72.00 717.50 78.00 728.50]"), "{text}");
+    }
+
+    #[test]
+    fn link_stub_start_does_not_close_outer_link() {
+        let special = |h: i64, v: i64, s: &str| DrawOp::Special {
+            h,
+            v,
+            payload: s.as_bytes().to_vec(),
+        };
+        let dvi = Dvi {
+            pages: vec![Page {
+                ops: vec![
+                    special(0, 0, &startlink_payload("name", "t", "/Border[0 0 0]")),
+                    special(0, 0, "ntex-pdfstartlink-stub"),
+                    special(65536, 0, "ntex-pdfendlink"),
+                    special(131072, 0, "ntex-pdfendlink"),
+                ],
+            }],
+            fonts: vec![],
+            font_names: vec![],
+        };
+        let pdf = write_pdf(&dvi, &PdfOptions::default()).unwrap();
+        let text = String::from_utf8_lossy(&pdf);
+        // 第一个 endlink 只消费 stub；外层真实链接延到第二个 endlink 才收口。
+        assert_eq!(text.matches("/Subtype /Link").count(), 1, "{text}");
+        assert!(text.contains("/Rect [72.00 717.50 74.00 728.50]"), "{text}");
     }
 
     #[test]
