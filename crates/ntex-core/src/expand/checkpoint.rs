@@ -110,6 +110,11 @@ pub(crate) struct ValueExtras {
     pub(crate) dumped: bool,
     pub(crate) in_math: bool,
     pub(crate) output_active: bool,
+    /// 输出例程隐式组层级（`output_active` 的配对字段：还原只写回其一，
+    /// 回滚点之后的组闭合会拿陈旧层级误触发输出组闭合事件）。
+    pub(crate) output_group_level: Option<u32>,
+    /// 例程帧耗尽后的边界让位标志（同上，属例程激活态）。
+    pub(crate) output_boundary_yield: bool,
 }
 
 /// 控制状态：输入栈/组栈/条件栈/对齐状态机/悬挂前缀。
@@ -263,6 +268,8 @@ impl Expander {
                 dumped: self.dumped,
                 in_math: self.in_math,
                 output_active: self.output_active,
+                output_group_level: self.output_group_level,
+                output_boundary_yield: self.output_boundary_yield,
             },
             control: ControlState {
                 stack: self.stack.clone(),
@@ -356,6 +363,8 @@ impl Expander {
         self.dumped = x.dumped;
         self.in_math = x.in_math;
         self.output_active = x.output_active;
+        self.output_group_level = x.output_group_level;
+        self.output_boundary_yield = x.output_boundary_yield;
         let c = &cp.control;
         self.stack = c.stack.clone();
         self.read_floor = c.read_floor;
@@ -637,5 +646,31 @@ mod cow_tests {
             "fork 侧写泄漏到主实例（make_mut 缺失）"
         );
         assert_eq!(main.protrusions.get(ProtrudeSide::Right, 0, 97), 0);
+    }
+
+    /// 回滚完整性锁（输出组激活态成对字段）：检查点必须把
+    /// `output_active` 与 `output_group_level`/`output_boundary_yield` 一起
+    /// 捕获与还原。只还原 `output_active` 时，回滚后组闭合会拿陈旧的
+    /// `output_group_level` 误触发输出组闭合事件（报 Unbalanced output routine）。
+    #[test]
+    fn checkpoint_restores_output_routine_activation_state() {
+        let mut e = Expander::new();
+        // 模拟「段边界落在输出例程体内」的捕获时刻。
+        e.output_active = true;
+        e.output_group_level = Some(3);
+        e.output_boundary_yield = true;
+        let cp = e.capture_checkpoint();
+        // 例程收尾：闭组事件把它们清空（真实 run_source 走到这里的形态）。
+        e.output_active = false;
+        e.output_group_level = None;
+        e.output_boundary_yield = false;
+        e.restore_checkpoint(&cp);
+        assert!(e.output_active, "output_active 应还原为捕获值");
+        assert_eq!(
+            e.output_group_level,
+            Some(3),
+            "output_group_level 未还原（回滚后组闭合会误触发输出组事件）"
+        );
+        assert!(e.output_boundary_yield, "output_boundary_yield 应还原为捕获值");
     }
 }

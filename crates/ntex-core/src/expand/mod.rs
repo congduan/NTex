@@ -1042,8 +1042,9 @@ pub struct Expander {
     output_toks: Option<TokenArray>,
     /// 输出例程正在执行（防嵌套：例程内再次断页报错）。
     output_active: bool,
-    /// 当前输出例程隐式组的 VM 组层级。若例程体用 `}` 提前关掉该组
-    /// （TRIP 的 `\rb`），例程帧耗尽时不能再额外 `end_group()`。
+    /// 当前输出例程隐式组的 VM 组层级；None = 无打开的正式输出组（未激活
+    /// 或已闭合）。组闭合事件（`end_group` 命中该层级，见
+    /// `close_output_group_event`）负责复位 `output_active` 并退例程帧。
     output_group_level: Option<u32>,
     /// 输出例程 token 帧刚耗尽：本次 `process_one` 只完成例程收尾，不得继续
     /// 从外层输入偷读一个 token。否则 `resume_after_output` 点火出的续接页会
@@ -2245,7 +2246,16 @@ impl Expander {
         let toks = self.output_toks.clone().expect("已检查 is_some");
         self.sink.take_output_pending();
         self.output_active = true;
-        let items: Vec<(Token, bool)> = toks.iter().map(|&t| (t, false)).collect();
+        let mut items: Vec<(Token, bool)> = toks.iter().map(|&t| (t, false)).collect();
+        // tex.web 的 `\output` token 列表**含外层花括号**（`fire_up` 只经
+        // `scan_left_brace` 吃掉 `{`，闭 `}` 由主循环 `handle_right_brace` 的
+        // `output_group` 臂关组——在例程最后一条命令**执行完之后**）。本引擎
+        // `scan_group_contents` 剥掉了外层花括号，故在此补回合成 `}`：若闭组
+        // 改在帧耗尽的下一次 fetch 发生，例程末尾原语的数字前瞻（如
+        // `\unvbox0` 扫描 `0` 的那次 fetch）会先触发组恢复——`\setbox0=…` 被
+        // 回滚成旧值（void → `\unvbox0` 静默 no-op，longtable 数据行整块
+        // 蒸发且 0 错；非 void 旧值 → Incompatible list can't be unboxed）。
+        items.push((Token::char(Catcode::EndGroup, b'}' as u32), false));
         // 输出例程隐式组（tex.web：例程在 save_stack 组内执行——\tracingcommands0
         // 等例程内赋值组结束恢复；TRIP L107 例程后 \tracingcommands 回 30）。
         // 组种类 output_group=8（tex.web group_code，ETRIP L396 \currentgrouptype 检查）

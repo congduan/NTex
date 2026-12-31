@@ -1029,6 +1029,13 @@ impl Expander {
             let (_, v) = self.save_stack.pop().expect("last() 已检查非空");
             self.restore(v);
         }
+        // 输出例程隐式组关闭（tex.web handle_right_brace 的 output_group 臂 →
+        // `unsave; output_active:=false`）：在 `\aftergroup` token 执行**之前**
+        // 完成激活态复位与例程帧退栈。旧实现把复位推迟到例程帧耗尽的下一次
+        // fetch，`\aftergroup\end` 因此被当成「例程内使用 \end」误拒。
+        if self.output_group_level == Some(self.group_level) {
+            self.close_output_group_event();
+        }
         // 触发 \aftergroup（挂最内层作用域 = 本组；数学层同栈计数）
         let scope = self.scope_stack.len() as u32;
         let tokens: Vec<Token> = self
@@ -1051,6 +1058,73 @@ impl Expander {
         // M3-2：通知 sink 组结束（排版器封装盒子内容）。
         // 放在 `\aftergroup` 之后：其 token 在组外上下文继续处理，不落入盒子。
         self.sink.group_end()
+    }
+
+    /// 输出组闭合事件（tex.web `handle_right_brace` 的 `output_group` 臂 →
+    /// `Resume the page builder after an output routine has come to an end`
+    /// 的 `unsave; output_active:=false`）。
+    ///
+    /// 必须在 `\aftergroup` token 执行之前调用：tex.web 里 aftergroup token 属
+    /// 例程之外（`\aftergroup\end` 应按普通 `\end` 执行，旧实现在帧耗尽时才
+    /// 复位 output_active，`\end` 被误判成「例程内使用」而忽略）。
+    ///
+    /// 正常闭合 = 闭括号就是例程 token 表末尾的合成 `}`（`OutputRoutine` 帧恰
+    /// 已耗尽）。其余形态——例程自行 `\endgroup` 或 `\rb`（`}` 别名，trip.tex
+    /// L426）提前关组、闭括号被参数扫描吃掉——走 tex.web 的
+    /// `Recover from an unbalanced output routine`：报错并丢弃例程剩余 token
+    /// （`repeat get_token until loc=null`），残留闭括号不得泄漏去误闭外层组。
+    /// 闭括号被扫描吃掉（例程留下未闭合 `{`）则到帧耗尽时由
+    /// [`Self::recover_unbalanced_output_routine`] 收口。
+    fn close_output_group_event(&mut self) {
+        // 正常闭合 = 例程 token 表已耗尽（合成 `}` 就是表尾 token）。不能只看
+        // `stack.last()`：例程末尾原语的数字扫描（`\unvbox0` 扫 `0`）把表尾
+        // `}` unread 成一枚已取尽的短 TokenList 帧压在例程帧上方（tex.web 的
+        // back_input 同形），闭组时栈顶是那枚残帧而非例程帧。
+        let routine_idx = self.stack.iter().rposition(|f| {
+            matches!(
+                f,
+                InputFrame::OutputRoutine { items, pos } if *pos >= items.len()
+            )
+        });
+        if let Some(idx) = routine_idx {
+            self.stack.remove(idx);
+        } else {
+            self.sink.report_error("Unbalanced output routine.");
+            self.sink.report_help(
+                "Your sneaky output routine has problematic {'s and/or }'s.\n\
+                 I can't handle that very well; good luck.",
+            );
+            // 丢弃例程剩余 token：最近的一层 OutputRoutine 帧推进到表尾。
+            for f in self.stack.iter_mut().rev() {
+                if let InputFrame::OutputRoutine { items, pos } = f {
+                    *pos = items.len();
+                    break;
+                }
+            }
+        }
+        self.output_active = false;
+        self.output_group_level = None;
+    }
+
+    /// 输出例程失衡恢复（tex.web `Recover from an unbalanced output routine`）：
+    /// `OutputRoutine` 帧耗尽时输出组仍未闭合——例程留下未闭合的 `{`/`\bgroup`，
+    /// 或闭括号被参数扫描吃掉（`\aftergroup` 新开的组不会走到这里：闭合事件
+    /// 已在组关闭处按层级精准触发过）。
+    /// 报错后按 unsave 收口：关掉仍开着的组（含输出组）并复位激活态。
+    fn recover_unbalanced_output_routine(&mut self) -> Result<()> {
+        self.sink.report_error("Unbalanced output routine.");
+        self.sink.report_help(
+            "Your sneaky output routine has problematic {'s and/or }'s.\n\
+             I can't handle that very well; good luck.",
+        );
+        let Some(lvl) = self.output_group_level.take() else {
+            return Ok(());
+        };
+        self.output_active = false;
+        while self.group_level >= lvl {
+            self.end_group()?;
+        }
+        Ok(())
     }
 
     /// 数学作用域收尾（tex.web after_math → unsave）：弹出 `$` 开的

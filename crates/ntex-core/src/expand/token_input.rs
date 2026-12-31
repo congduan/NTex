@@ -270,23 +270,17 @@ impl Expander {
                 }
                 InputFrame::OutputRoutine { items, pos } => {
                     if *pos >= items.len() {
-                        // 例程帧耗尽：关隐式组（恢复例程内赋值），复位输出例程
-                        // 激活标志（可再次注入）。剩余待处理页面是否丢弃由
-                        // maybe_inject_output 按进度判断（例程未取用 box255 时），
-                        // 不在帧弹出时处理——例程末 token 的参数扫描（如 \box255
-                        // 数字）会 fetch 到帧外。
+                        // 例程帧耗尽。正常闭合时输出组早在闭组处（
+                        // `close_output_group_event`）完成激活态复位并退掉本帧，
+                        // 走不到这里；能到这里说明例程留下未闭合的 `{`/`\bgroup`
+                        // 或闭括号被参数扫描吃掉——按 tex.web 的失衡恢复收口。
+                        // 剩余待处理页面是否丢弃由 maybe_inject_output 按进度判断
+                        // （例程未取用 box255 时）。
                         self.stack.pop();
-                        if self.output_group_level == Some(self.group_level) {
-                            self.end_group()?;
-                        } else {
-                            self.sink.report_error("Unbalanced output routine.");
-                            self.sink.report_help(
-                                "Your sneaky output routine has problematic {'s and/or }'s.\n\
-                                 I can't handle that very well; good luck.",
-                            );
+                        if self.output_group_level.is_some() {
+                            self.recover_unbalanced_output_routine()?;
                         }
                         self.output_active = false;
-                        self.output_group_level = None;
                         self.output_boundary_yield = true;
                         return Ok(None);
                     }

@@ -326,6 +326,176 @@ use super::*;
     }
 
     #[test]
+    fn output_routine_group_survives_trailing_box_unbox() {
+        // longtable 同形（`\LT@start` 末 `\MakeLinkTarget` 场景的独立触发源）：
+        // tex.web 的 `\output` token 表含外层花括号，闭 `}` 由主循环在例程
+        // **最后一条命令执行完之后**关组；旧实现把闭组提前到帧耗尽的下一次
+        // fetch——例程末尾 `\unvbox0` 扫描 `0` 的那次前瞻先触发组恢复，
+        // `\setbox0=…` 被回滚成 void → `\unvbox0` 静默 no-op（数据行整块
+        // 蒸发且 0 错）或报 Incompatible list。去合成 `}` 必红。
+        fn chars(nodes: &[Node], out: &mut String) {
+            for node in nodes {
+                match node {
+                    Node::Char { charcode, .. } => {
+                        out.push(char::from_u32(*charcode).unwrap_or('?'))
+                    }
+                    Node::Box(b) => chars(&b.children, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut ts =
+            Typesetter::with_metrics(metrics).plain_params().with_space(|_| Glue::new(1000, 500, 300));
+        let (pages, _) = ts
+            .typeset_dvi(concat!(
+                r"\vsize=100pt\hsize=200pt\output={\setbox0=\vbox{\unvbox255}\unvbox0}",
+                r"\noindent AAA\par\noindent BBB\par\penalty-30000\noindent CCC\par\end",
+            ))
+            .unwrap();
+        let t = ts.take_transcript();
+        assert!(
+            !t.contains("Incompatible list can't be unboxed"),
+            "输出例程末尾的 \\unvbox0 不应读到被回滚成 void 的 box0：{t:?}"
+        );
+        let mut text = String::new();
+        for p in &pages {
+            chars(&p.children, &mut text);
+        }
+        for needle in ["AAA", "BBB", "CCC"] {
+            assert!(text.contains(needle), "页内容丢了 {needle}：{text:?} 转录：{t:?}");
+        }
+    }
+
+    /// 收集页内全部字符（含嵌套盒）。
+    fn page_text(pages: &[std::rc::Rc<BoxNode>]) -> String {
+        fn walk(nodes: &[Node], out: &mut String) {
+            for node in nodes {
+                match node {
+                    Node::Char { charcode, .. } => {
+                        out.push(char::from_u32(*charcode).unwrap_or('?'))
+                    }
+                    Node::Box(b) => walk(&b.children, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut out = String::new();
+        for p in pages {
+            walk(&p.children, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn output_routine_aftergroup_end_runs_outside_routine() {
+        // tex.web：输出组的 `\aftergroup` token 在 `unsave; output_active:=false`
+        // **之后**执行——它们不是「例程内 token」。旧实现把复位拖到例程帧耗尽，
+        // `\aftergroup\end` 会被当成例程内 `\end` 误拒（"You can't use `end' in
+        // internal vertical mode."）并静默忽略，文档排不完。去修复必红。
+        let mut ts = Typesetter::with_metrics(metrics)
+            .plain_params()
+            .with_space(|_| Glue::new(1000, 500, 300));
+        let (pages, _) = ts
+            .typeset_dvi(concat!(
+                r"\vsize=100pt\hsize=200pt\output={\setbox0=\vbox{\unvbox255}\aftergroup\end\unvbox0}",
+                r"\noindent AAA\par\noindent BBB\par\penalty-30000\noindent CCC\par\end",
+            ))
+            .unwrap();
+        let t = ts.take_transcript();
+        assert!(
+            !t.contains("You can't use `end'"),
+            "\\aftergroup\\end 属例程之外，不应被当例程内 \\end 拒收：{t:?}"
+        );
+        let text = page_text(&pages);
+        assert!(text.contains("AAA"), "首页内容应已输出：{text:?} 转录：{t:?}");
+    }
+
+    #[test]
+    fn output_routine_aftergroup_group_is_not_output_group() {
+        // 输出组关闭后 `\aftergroup` 开的组（`\bgroup`…`\endgroup`）不能被当成
+        // 输出组再关一次：旧实现（帧耗尽时按 `group_level` 数值推断「已闭合」）
+        // 在这里误报 Unbalanced output routine。新实现把激活态在真正的闭组
+        // 事件处复位并退掉例程帧，之后的 any 组与输出组无关。
+        let mut ts = Typesetter::with_metrics(metrics)
+            .plain_params()
+            .with_space(|_| Glue::new(1000, 500, 300));
+        let (pages, _) = ts
+            .typeset_dvi(concat!(
+                r"\vsize=100pt\hsize=200pt\let\bgroup={\let\endgroup=}",
+                r"\output={\setbox0=\vbox{\unvbox255}\aftergroup\bgroup\aftergroup\endgroup\unvbox0}",
+                r"\noindent AAA\par\noindent BBB\par\penalty-30000\noindent CCC\par\end",
+            ))
+            .unwrap();
+        let t = ts.take_transcript();
+        assert!(
+            !t.contains("Unbalanced output routine"),
+            "\\aftergroup 组与输出组平衡，不应报失衡：{t:?}"
+        );
+        let text = page_text(&pages);
+        for needle in ["AAA", "BBB", "CCC"] {
+            assert!(text.contains(needle), "页内容丢了 {needle}：{text:?} 转录：{t:?}");
+        }
+    }
+
+    #[test]
+    fn output_routine_trailing_bgroup_reports_unbalanced() {
+        // 例程留下未闭合组（末尾 `\bgroup`）：合成 `}` 只闭到内层组，例程帧耗尽
+        // 时输出组仍开着 → tex.web 失衡恢复：报 Unbalanced output routine 并按
+        // unsave 收口（关组 + 复位激活态），不得静默当成正常闭合。
+        let mut ts = Typesetter::with_metrics(metrics)
+            .plain_params()
+            .with_space(|_| Glue::new(1000, 500, 300));
+        let (pages, _) = ts
+            .typeset_dvi(concat!(
+                r"\vsize=100pt\hsize=200pt\let\bgroup={\let\endgroup=}",
+                r"\output={\setbox0=\vbox{\unvbox255}\bgroup\unvbox0}",
+                r"\noindent AAA\par\noindent BBB\par\penalty-30000\noindent CCC\par\end",
+            ))
+            .unwrap();
+        let t = ts.take_transcript();
+        assert!(
+            t.contains("Unbalanced output routine"),
+            "例程留下未闭合组应报失衡：{t:?}"
+        );
+        let text = page_text(&pages);
+        assert!(
+            text.contains("AAA") || text.contains("BBB") || text.contains("CCC"),
+            "失衡恢复后仍应有内容排版：{text:?} 转录：{t:?}"
+        );
+    }
+
+    #[test]
+    fn output_routine_early_endgroup_discards_rest_and_keeps_outer_group() {
+        // 例程自行 `\endgroup` 提前关掉输出组（tex.web：`loc<>null` →
+        // Recover from an unbalanced output routine）：报失衡并丢弃例程剩余
+        // token——残留的合成 `}` 不得泄漏出去误闭外层组（旧实现会「Too many }'s」
+        // 或提前关掉外层组，组内局部值 \count1=5 就无从按正常作用域恢复）。
+        let mut ts = Typesetter::with_metrics(metrics)
+            .plain_params()
+            .with_space(|_| Glue::new(1000, 500, 300));
+        ts.typeset_dvi(concat!(
+            r"\vsize=100pt\hsize=200pt\count1=0",
+            r"{\count1=5\output={\setbox0=\vbox{\unvbox255}\unvbox0\endgroup}",
+            r"\noindent AAA\par\noindent BBB\par\penalty-30000\noindent CCC\par}",
+            r"\message{[C1=\the\count1]}\end",
+        ))
+        .unwrap();
+        let t = ts.take_transcript();
+        assert!(
+            t.contains("Unbalanced output routine"),
+            "提前 \\endgroup 关输出组应报失衡：{t:?}"
+        );
+        assert!(
+            !t.contains("Too many }"),
+            "丢弃剩余 token 后不得有残留闭括号泄漏：{t:?}"
+        );
+        assert!(
+            t.contains("[C1=0]"),
+            "外层组应正常闭合（组内 \\count1=5 恢复为 0）：{t:?}"
+        );
+    }
+
+    #[test]
     fn box255_copy_reads_page_queue() {
         // \copy255 走队列（trip.tex 第二例程 `\setbox255\copy255` 的通路）：
         // 复制当前页输出 —— 与默认直通逐页一致（改动前 \copy255 恒 void →
