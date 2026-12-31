@@ -181,7 +181,7 @@ impl Expander {
                     }
                     // cs：可展开（宏/展开原语）→ 展开压栈后重判（TeX get_x_token）
                     if let Some(csid) = tok.csid() {
-                        let slot = self.eqtb.slot(csid).clone();
+                        let slot = self.eqtb.slot(self.deref_alias_chain(csid)).clone();
                         // <internal integer> 直接作值起点（tex.web scan_int 的
                         // internal integer 臂：\countdef'd cs、\count<n> 等）。
                         // 不认这个臂 → `\escapechar\m@ne` 被判成"单独出现 no-op"，
@@ -196,10 +196,20 @@ impl Expander {
                         // 排版——每个 `\bf` 都往盒里多插一个字符码 6 的节点
                         // （cmr10 char 6 宽 7.22pt，DVI 与真实 TeX 不一致；
                         //  换 Unicode 字体后更直接报 `Missing character: no ^^F`）。
+                        // `EqSlot::MathChar`（`\mathchardef` 定义的 cs）同属这一臂：
+                        // tex.web scan_int 的 internal integer 含 \mathchardef'd cs
+                        // （例：latex.ltx L328 `\mathchardef\@M=10000`，longtable
+                        // `\LT@start` 的 `\vbadness\@M`）。漏掉它 → `\vbadness\@M`
+                        // 被判\"单独出现 no-op\"：值不落 eqtb、`\@M` 回流后被当数学
+                        // 字符排版——垂直模式里起段进入 hmode（`\vbadness` 停在旧值
+                        // 1000），后续 `\MakeLinkTarget` 于是走 hmode 分支 `\smash{}`
+                        // 的 `\setbox\z@` 把 box 0 清成 void → longtable 数据行整块
+                        // 蒸发且 0 错（ctex-09-tables 静默丢行根因）。
                         let internal_integer = matches!(
                             &slot,
                             EqSlot::Register(..)
                                 | EqSlot::Char { .. }
+                                | EqSlot::MathChar(_)
                                 | EqSlot::Primitive(
                                     Primitive::Count
                                         | Primitive::Dimen

@@ -883,6 +883,32 @@ mod tests {
     }
 
     #[test]
+    fn mathchardef_cs_is_internal_integer_for_param_assign() {
+        // latex.ltx L328 `\mathchardef\@M=10000`；longtable `\LT@start` 的
+        // `\vbadness\@M` 依赖 mathchardef cs 充当 internal integer（tex.web
+        // scan_int）。漏认时赋值静默 no-op、`\@M` 回流被当数学字符排版——
+        // 垂直模式起段进 hmode，后续 `\MakeLinkTarget` 走 hmode 分支 `\smash{}`
+        // 清掉 box 0（longtable 数据行整块蒸发）。修复后值落 eqtb 且无泄漏字符。
+        assert_eq!(
+            expand("\\mathchardef\\mychar=10000\\vbadness\\mychar\\the\\vbadness").unwrap(),
+            "10000"
+        );
+        // \let 别名同样要追链（deref_alias_chain）后按 internal integer 认。
+        assert_eq!(
+            expand(
+                "\\mathchardef\\mychar=10000\\let\\myalias\\mychar\\hbadness\\myalias\\the\\hbadness"
+            )
+            .unwrap(),
+            "10000"
+        );
+        // 值被吸收后不得有泄漏 token 起段：赋值后仍处垂直模式。
+        assert_eq!(
+            expand("\\mathchardef\\mychar=10000\\vbadness\\mychar\\ifvmode v\\else h\\fi").unwrap(),
+            "v"
+        );
+    }
+
+    #[test]
     fn fontdimen_assignment_and_the() {
         // trip.tex 第 21 行：\fontdimen12\nullfont=13pt。单位尾
         // scan_optional_space（get_x_token）就地展开 \the → 打印赋值前旧值
