@@ -1,6 +1,6 @@
 # 宏包 CI 回归基线（auto-pkg 放量）
 
-- 日期：2026-12-30；HEAD：`14428b7`；二进制：`target/debug/ntex-dvi`（mtime 2026-12-30 14:03）
+- 日期：2026-12-31；HEAD：`be6599b`；二进制：`target/debug/ntex-dvi`（mtime 2026-12-31 22:04）
 - 跑法：`scripts/pkg-regression.py`——ntex-dvi `--auto-pkg --pkg-tlpdb ~/.TinyTeX/tlpkg/texlive.tlpdb --pkg-root ~/.TinyTeX` vs pdfTeX GT `-interaction=nonstopmode` 两趟；顺序执行、单文档 timeout 240s；本地 TL 树，无网络依赖。
 - 判定口径：**PASS = ntex-dvi 写出 DVI 且 0 错**（`^!` 行计数）。GT 对照分级报告：GT 也错的构造不算 NTex 缺口。
 - 文本层 = pymupdf 词序列 difflib 相似度（GT PDF vs DVI→dvipdfmx PDF）。
@@ -19,7 +19,7 @@
 | microtype | 0 | 有 | 1 | 0 | 1 | 96.7% | — | **PASS** | （源已在路径） |
 | array | 0 | 有 | 1 | 0 | 1 | 96.8% | — | **PASS** | （源已在路径） |
 | xcolor | 0 | 有 | 1 | 0 | 1 | 100.0% | — | **PASS** | （源已在路径） |
-| tabularx | 0 | 有 | 1 | 0 | 1 | 94.9% | — | **PASS** | （源已在路径） |
+| tabularx | 0 | 有 | 1 | 0 | 1 | 91.1% | — | **PASS** | （源已在路径） |
 | graphicx | 0 | 有 | 1 | 0 | 1 | 68.4% | — | **PASS** | （源已在路径） |
 | etoolbox | 0 | 有 | 1 | 0 | 1 | 94.7% | — | **PASS** | （源已在路径） |
 
