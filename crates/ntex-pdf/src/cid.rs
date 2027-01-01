@@ -48,6 +48,20 @@ pub enum Mapping {
     GlyphIdFallback,
 }
 
+/// 文本层反向映射（CID → Unicode）的码位优先级：数字越小越优先。
+///
+/// 字体 cmap 常把**康熙部首**（U+2F00–U+2FDF）、**CJK 部首补充**（U+2E80–U+2EFF）、
+/// **CJK 兼容表意字**（U+F900–U+FAFF / U+2F800–U+2FA1F）与**变体选择符**
+/// （U+FE00–U+FE0F）和正字指到同一字形；它们码位更小，若按最小码位取胜，
+/// 提取出的文本会把「文」写成「⽂」——复制/搜索「本文」全部落空。
+/// 这些别名类别降为低优先级，正字（0）永远压过它们；同级仍由调用方取最小码位。
+pub fn unicode_rank(cp: u32) -> u8 {
+    match cp {
+        0x2E80..=0x2FFF | 0xF900..=0xFAFF | 0x2F800..=0x2FA1F | 0xFE00..=0xFE0F => 1,
+        _ => 0,
+    }
+}
+
 /// 字体 CID 映射（按码位升序表，二分查询）。
 #[derive(Debug, Clone)]
 pub struct CidMap {
@@ -85,12 +99,23 @@ impl CidMap {
 
     /// 反向表：CID → Unicode 码位（供 `/ToUnicode` CMap 生成）。
     ///
-    /// 同一 CID 对应多个码位时取**最小码位**（表已按码位升序，先到先得）——
-    /// 文本层只需一个可读字符，确定性优先于「最常用码位」的猜测。
+    /// 同一 CID 对应多个码位（字体 cmap 把部首/兼容表意字与正字指到同一字形）时，
+    /// 按 [`unicode_rank`] 取优先级最高者，同级取**最小码位**（表已按码位升序）——
+    /// 文本层要的是可读正字（`文` U+6587），不是康熙部首别名（`⽂` U+2F42）。
     pub fn unicode_by_cid(&self) -> std::collections::BTreeMap<u16, u32> {
+        use std::collections::btree_map::Entry;
         let mut out = std::collections::BTreeMap::new();
         for &(cp, cid) in &self.entries {
-            out.entry(cid).or_insert(cp);
+            match out.entry(cid) {
+                Entry::Vacant(v) => {
+                    v.insert(cp);
+                }
+                Entry::Occupied(mut o) => {
+                    if unicode_rank(cp) < unicode_rank(*o.get()) {
+                        o.insert(cp);
+                    }
+                }
+            }
         }
         out
     }
@@ -1137,6 +1162,37 @@ pub(crate) mod tests {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../ntex-tauri/ui/fonts/FandolSong-Regular.otf");
         std::fs::read(path).ok()
+    }
+
+    /// 反向映射取正字，不被康熙部首/兼容表意字别名抢走。
+    #[test]
+    fn unicode_by_cid_prefers_unified_ideograph_over_radical_alias() {
+        let map = CidMap {
+            entries: vec![
+                (0x2F42, 0x2222), // 康熙部首 文（码位更小，会抢最小码位）
+                (0x6587, 0x2222), // 正字 文
+                (0xF900, 0x0753), // CJK 兼容表意字 國
+                (0x56FD, 0x0753), // 正字 国
+                (0x0041, 0x0100), // 同级别名：同级取最小码位
+                (0x0042, 0x0100),
+            ],
+            ros: None,
+            mapping: Mapping::CharsetCid,
+        };
+        let rev = map.unicode_by_cid();
+        assert_eq!(rev.get(&0x2222), Some(&0x6587), "文 应映回 U+6587 而非 U+2F42");
+        assert_eq!(rev.get(&0x0753), Some(&0x56FD), "国 应映回 U+56FD 而非 U+F900");
+        assert_eq!(rev.get(&0x0100), Some(&0x0041), "同级取最小码位");
+    }
+
+    #[test]
+    fn unicode_rank_marks_radical_and_compat_ranges_only() {
+        for cp in [0x2E80u32, 0x2F42, 0x2FDF, 0xF900, 0xFAFF, 0x2F800, 0xFE00, 0xFE0F] {
+            assert_eq!(unicode_rank(cp), 1, "{cp:#06X} 应降级");
+        }
+        for cp in [0x0041u32, 0x4E2D, 0x6587, 0x3001, 0xFF01, 0x1F600] {
+            assert_eq!(unicode_rank(cp), 0, "{cp:#06X} 不应降级");
+        }
     }
 
     /// 用引擎同一套解析器拆 CFF：返回（charset 全表, 每字形轮廓字节）。

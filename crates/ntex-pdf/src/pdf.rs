@@ -1269,10 +1269,21 @@ fn classify_encoded_otf(name: &str, unicode_slots: Vec<Option<u32>>) -> FontEntr
         .map(|cp| cp.and_then(|cp| map.cid(cp)))
         .collect();
     // 槽位表里的 (码位, CID) 反推 CID → 码位：8-bit 编码 OTF 的文本层映射。
+    // 同一 CID 命中多个槽位（部首/兼容表意字别名）时按 cid::unicode_rank 取
+    // 正字优先，同级保留先到槽位（槽位表按码位升序建）。
     let mut unicode: BTreeMap<u16, u32> = BTreeMap::new();
     for (slot, cp) in slots.iter().zip(&unicode_slots) {
         if let (Some(cid), Some(cp)) = (*slot, *cp) {
-            unicode.entry(cid).or_insert(cp);
+            match unicode.entry(cid) {
+                std::collections::btree_map::Entry::Vacant(v) => {
+                    v.insert(cp);
+                }
+                std::collections::btree_map::Entry::Occupied(mut o) => {
+                    if cid::unicode_rank(cp) < cid::unicode_rank(*o.get()) {
+                        o.insert(cp);
+                    }
+                }
+            }
         }
     }
     let cff = match cid::bare_cff(&bytes) {
