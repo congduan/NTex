@@ -1024,6 +1024,56 @@ fn width_array(used: Option<&BTreeMap<u16, i64>>) -> String {
     s
 }
 
+/// 码位 → UTF-16BE 十六进制串（`/ToUnicode` bfchar 的目标字段，多码位直接拼接）。
+fn cp_utf16_hex(cp: u32) -> Option<String> {
+    let ch = char::from_u32(cp)?;
+    let mut units = [0u16; 2];
+    Some(
+        ch.encode_utf16(&mut units)
+            .iter()
+            .map(|u| format!("{u:04X}"))
+            .collect(),
+    )
+}
+
+/// 生成 `/ToUnicode` CMap 流内容：字符码（1 或 2 字节）→ UTF-16BE 文本层。
+///
+/// PDF 规范每个 `beginbfchar` 块最多 100 项；超过时按 100 分块。
+fn to_unicode_cmap(entries: &[(u16, String)], two_byte: bool) -> String {
+    let mut s = String::from(
+        "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n\
+         /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\
+         /CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n",
+    );
+    if two_byte {
+        s.push_str("1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n");
+    } else {
+        s.push_str("1 begincodespacerange\n<00> <FF>\nendcodespacerange\n");
+    }
+    for chunk in entries.chunks(100) {
+        s.push_str(&format!("{} beginbfchar\n", chunk.len()));
+        for (code, hex) in chunk {
+            if two_byte {
+                s.push_str(&format!("<{code:04X}> <{hex}>\n"));
+            } else {
+                s.push_str(&format!("<{code:02X}> <{hex}>\n"));
+            }
+        }
+        s.push_str("endbfchar\n");
+    }
+    s.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
+    s
+}
+
+/// 组装 `/ToUnicode` 流对象（对象号须与 [`FontForm::object_count`] 对齐）。
+fn to_unicode_object(obj_num: u32, entries: &[(u16, String)], two_byte: bool) -> Vec<u8> {
+    let cmap = to_unicode_cmap(entries, two_byte);
+    let mut body = format!("{obj_num} 0 obj << /Length {} >>\nstream\n", cmap.len()).into_bytes();
+    body.extend_from_slice(cmap.as_bytes());
+    body.extend_from_slice(b"\nendstream\nendobj");
+    body
+}
+
 /// 一族字体的嵌入形态。
 enum FontForm {
     /// Type1：PFB 原样进 `/FontFile`（`/BaseFont` 取 PFB 内 `/FontName`，大写）；
@@ -1049,6 +1099,9 @@ enum FontForm {
         cid: Option<CidMap>,
         /// TFM 8-bit 字体的 DVI 槽位 → OTF CID；Unicode 原生字体为 `None`。
         slots: Option<Vec<Option<u16>>>,
+        /// CID → Unicode 码位（文本层 `/ToUnicode` 的数据源；内容流写的是
+        /// CID，没有这张表查看器只能按字体猜，OpenType Latin/CJK 混排必乱码）。
+        unicode: BTreeMap<u16, u32>,
     },
     /// 不嵌入降级：`unicode=true` 仍给 Type0+后代字典（无 `/FontFile3`），
     /// `false` 退最小裸 Type1 字典（M8 行为）。
@@ -1087,8 +1140,8 @@ impl FontForm {
     /// 本形态占用的 PDF 对象数（供对象号分配）。
     fn object_count(&self) -> u32 {
         match self {
-            FontForm::Type1 { .. } => 3,
-            FontForm::Otf { .. } => 4,
+            FontForm::Type1 { .. } => 4,
+            FontForm::Otf { .. } => 5,
             FontForm::Bare { unicode: true } => 2,
             FontForm::Bare { unicode: false } => 1,
         }
@@ -1175,6 +1228,7 @@ fn classify_unicode(name: &str) -> FontEntry {
         tex_name: name.to_owned(),
         base_name: name.to_owned(),
         form: FontForm::Otf {
+            unicode: cid.as_ref().map(CidMap::unicode_by_cid).unwrap_or_default(),
             cff,
             cid,
             slots: None,
@@ -1210,10 +1264,17 @@ fn classify_encoded_otf(name: &str, unicode_slots: Vec<Option<u32>>) -> FontEntr
             return bare_8bit(name);
         }
     };
-    let slots = unicode_slots
-        .into_iter()
+    let slots: Vec<Option<u16>> = unicode_slots
+        .iter()
         .map(|cp| cp.and_then(|cp| map.cid(cp)))
         .collect();
+    // 槽位表里的 (码位, CID) 反推 CID → 码位：8-bit 编码 OTF 的文本层映射。
+    let mut unicode: BTreeMap<u16, u32> = BTreeMap::new();
+    for (slot, cp) in slots.iter().zip(&unicode_slots) {
+        if let (Some(cid), Some(cp)) = (*slot, *cp) {
+            unicode.entry(cid).or_insert(cp);
+        }
+    }
     let cff = match cid::bare_cff(&bytes) {
         Ok(cff) => cff,
         Err(e) => {
@@ -1225,6 +1286,7 @@ fn classify_encoded_otf(name: &str, unicode_slots: Vec<Option<u32>>) -> FontEntr
         tex_name: name.to_owned(),
         base_name: name.to_owned(),
         form: FontForm::Otf {
+            unicode,
             cff,
             cid: Some(map),
             slots: Some(slots),
@@ -1438,7 +1500,9 @@ fn build_document(
     //   查看器推进量才与逐字调整量自洽（见 `emit_line` 文档）。
     for (idx, e) in forms.uniq.iter().enumerate() {
         let FontEntry {
-            base_name, form, ..
+            base_name,
+            tex_name,
+            form,
         } = e;
         let base_obj = nums[idx];
         match form {
@@ -1448,7 +1512,8 @@ fn build_document(
                 widths,
                 encoding,
             } => {
-                let (dict_obj, desc_obj, file_obj) = (base_obj, base_obj + 1, base_obj + 2);
+                let (dict_obj, desc_obj, file_obj, uni_obj) =
+                    (base_obj, base_obj + 1, base_obj + 2, base_obj + 3);
                 let widths_str = widths
                     .iter()
                     .map(|w| w.to_string())
@@ -1467,12 +1532,29 @@ fn build_document(
                 } else {
                     format!(" /Encoding << /Differences [{diffs}] >>")
                 };
+                // /ToUnicode：PFB 内建编码的字形名 → Unicode（数据源 = glyphlist）。
+                // 查表顺序对齐 pdfTeX 的 `\pdfglyphtounicode`：先用字体专属覆盖
+                // （`tfm:<tex_name>/<glyph>`，如 cmsy10 的 diamond 是 U+2662），
+                // 再回落通用表。查看器自带表里没有的 TeX 专有字形名
+                // （summationdisplay 等）只有靠它才能提取出可读文本层；未收录的
+                // 名字省略条目，保留查看器按 /Encoding 兜底的旧行为。
+                let uni_entries: Vec<(u16, String)> = encoding
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(code, g)| {
+                        let g = g.as_deref()?;
+                        let hex = crate::glyphlist::tfm_utf16_hex(tex_name, g)
+                            .or_else(|| crate::glyphlist::utf16_hex(g))?;
+                        Some((code as u16, hex))
+                    })
+                    .collect();
                 obj(
                     &mut buf,
                     &mut offsets,
                     format!(
                         "{dict_obj} 0 obj << /Type /Font /Subtype /Type1 /BaseFont /{name} \
                          /FirstChar 0 /LastChar 255 /Widths [{widths_str}]{enc_key} \
+                         /ToUnicode {uni_obj} 0 R \
                          /FontDescriptor {desc_obj} 0 R >> endobj"
                     )
                     .as_bytes(),
@@ -1492,10 +1574,22 @@ fn build_document(
                 fbody.extend_from_slice(pfb);
                 fbody.extend_from_slice(b"\nendstream\nendobj");
                 obj(&mut buf, &mut offsets, &fbody);
+                obj(
+                    &mut buf,
+                    &mut offsets,
+                    &to_unicode_object(uni_obj, &uni_entries, false),
+                );
             }
-            FontForm::Otf { cff, cid, .. } => {
-                let (dict_obj, cid_obj, desc_obj, file_obj) =
-                    (base_obj, base_obj + 1, base_obj + 2, base_obj + 3);
+            FontForm::Otf {
+                cff, cid, unicode, ..
+            } => {
+                let (dict_obj, cid_obj, desc_obj, file_obj, uni_obj) = (
+                    base_obj,
+                    base_obj + 1,
+                    base_obj + 2,
+                    base_obj + 3,
+                    base_obj + 4,
+                );
                 // CIDSystemInfo：如实照抄字体的 ROS；缺 ROS（退化映射）时保持
                 // Identity（此时 CID = GID，Identity 正是对应口径）
                 let info = match cid.as_ref().and_then(|m| m.ros()) {
@@ -1512,7 +1606,8 @@ fn build_document(
                     &mut offsets,
                     format!(
                         "{dict_obj} 0 obj << /Type /Font /Subtype /Type0 /BaseFont /{base_name} \
-                         /Encoding /Identity-H /DescendantFonts [{cid_obj} 0 R] >> endobj"
+                         /Encoding /Identity-H /DescendantFonts [{cid_obj} 0 R] \
+                         /ToUnicode {uni_obj} 0 R >> endobj"
                     )
                     .as_bytes(),
                 );
@@ -1591,6 +1686,20 @@ fn build_document(
                 fbody.extend_from_slice(&cff_out);
                 fbody.extend_from_slice(b"\nendstream\nendobj");
                 obj(&mut buf, &mut offsets, &fbody);
+                // /ToUnicode：只写本文档实际用到的 CID（widths_of_name 的键），
+                // 与内容流写出的 CID 一一对应；缺码位映射的 CID 省略条目。
+                let uni_entries: Vec<(u16, String)> = widths_of_name
+                    .keys()
+                    .filter_map(|c| {
+                        let hex = cp_utf16_hex(*unicode.get(c)?)?;
+                        Some((*c, hex))
+                    })
+                    .collect();
+                obj(
+                    &mut buf,
+                    &mut offsets,
+                    &to_unicode_object(uni_obj, &uni_entries, true),
+                );
             }
             // 不嵌入降级：Type0 族仍写完整结构（缺 FontFile3/FontDescriptor），
             // 查看器按 BaseFont 名以本地字体替代；TFM 族退最小裸字典（M8 行为）。
@@ -2269,7 +2378,7 @@ mod tests {
         // /FontFile 流内容逐字节等于本地 PFB（原样嵌入，不重组）
         for (idx, name) in ["cmr10", "cmtt10"].iter().enumerate() {
             let pfb = type1::load_pfb(name).unwrap().pfb;
-            let dict_obj = 7 + 3 * idx; // 2 页时 font_base = 7
+            let dict_obj = 7 + 4 * idx; // 2 页时 font_base = 7；每族 4 对象（字典/描述符/字体流/ToUnicode）
             let file_obj = dict_obj + 2;
             let marker = format!("{file_obj} 0 obj << /Length {} >>\nstream\n", pfb.len());
             let pos = pdf
@@ -2284,9 +2393,91 @@ mod tests {
             );
         }
 
-        // 页面资源字典：页 1 只有 /F1（cmr10 字典对象 7）、页 2 只有 /F2（对象 10）
+        // 页面资源字典：页 1 只有 /F1（cmr10 字典对象 7）、页 2 只有 /F2（对象 11）
         assert!(s.contains("/Resources << /Font << /F1 7 0 R >> >>"), "{s}");
-        assert!(s.contains("/Resources << /Font << /F2 10 0 R >> >>"), "{s}");
+        assert!(s.contains("/Resources << /Font << /F2 11 0 R >> >>"), "{s}");
+    }
+
+    /// Type1 嵌入字体必须写 `/ToUnicode`：PFB 内建编码的字形名经 glyphlist
+    /// 转成 Unicode 文本层（TeX 专有字形名查看器自带表里没有，缺 CMap 即乱码
+    /// 或空文本；文本层闸/复制粘贴/检索都依赖它）。
+    #[test]
+    fn type1_pdf_writes_tounicode_cmap_from_glyph_names() {
+        let Some(dvi) = test_dvi() else {
+            eprintln!("未找到 cmr10.tfm，跳过");
+            return;
+        };
+        let pdf = write_pdf(&dvi, &PdfOptions::default()).unwrap();
+        let s = String::from_utf8_lossy(&pdf);
+        assert!(s.contains("/ToUnicode "), "{s}");
+        assert!(s.contains("/CIDInit /ProcSet findresource begin"), "{s}");
+        assert!(s.contains("1 begincodespacerange\n<00> <FF>"), "{s}");
+        let pfb = type1::load_pfb("cmr10").expect("cmr10 PFB");
+        let t_code = pfb
+            .encoding
+            .iter()
+            .position(|g| g.as_deref() == Some("T"))
+            .expect("cmr10 内建编码应有 T 字形");
+        assert!(
+            s.contains(&format!("<{t_code:02X}> <0054>")),
+            "cmr10 T（码 {t_code:#04X}）应映回 U+0054：{s}"
+        );
+        // 无法映射的名字不得乱猜（不产生空 bfchar 目标）
+        assert!(!s.contains("<> <"), "{s}");
+    }
+
+    /// Type1 的 `/ToUnicode` 必须先用字体专属覆盖（`tfm:<font>/<glyph>`）：
+    /// cmsy10 的 diamond 是几何符号 U+2662，不能写成通用表的花色 2666；
+    /// 数学文档的 diamond/heart/phi 文本层依赖这条覆盖。
+    #[test]
+    fn type1_tounicode_prefers_font_specific_override() {
+        let Some(tfm_path) = ntex_font::find_tfm("cmsy10") else {
+            eprintln!("未找到 cmsy10.tfm，跳过");
+            return;
+        };
+        let Ok(bytes) = std::fs::read(&tfm_path) else {
+            return;
+        };
+        let Ok(mut fm) = parse_tfm(&bytes) else {
+            return;
+        };
+        fm.name = "cmsy10".to_owned();
+        fm.design_size_sp = 655_360;
+        fm.scale = 1 << 20;
+        let Ok(pfb) = type1::load_pfb("cmsy10") else {
+            eprintln!("未找到 cmsy10.pfb，跳过");
+            return;
+        };
+        let Some(code) = pfb
+            .encoding
+            .iter()
+            .position(|g| g.as_deref() == Some("diamond"))
+        else {
+            eprintln!("cmsy10 PFB 内建编码缺 diamond，跳过");
+            return;
+        };
+        let dvi = Dvi {
+            pages: vec![Page {
+                ops: vec![DrawOp::Char {
+                    font: 0,
+                    code: code as u32,
+                    h: 0,
+                    v: 0,
+                }],
+            }],
+            fonts: vec![fm],
+            font_names: vec!["cmsy10".to_owned()],
+        };
+        let pdf = write_pdf(&dvi, &PdfOptions::default()).unwrap();
+        let s = String::from_utf8_lossy(&pdf);
+        assert!(
+            s.contains(&format!("<{code:02X}> <2662>")),
+            "cmsy10 diamond（码 {code:#04X}）应映回 U+2662：{s}"
+        );
+        assert!(
+            !s.contains(&format!("<{code:02X}> <2666>")),
+            "不得写成通用表花色 2666：{s}"
+        );
     }
 
     /// Tauri 预览给 TFM 字体注入的 Latin Modern OTF 也必须成为 PDF 的字形
@@ -2337,6 +2528,10 @@ mod tests {
         assert!(s.contains("/FontFile3"), "应嵌入预览 OTF：{s}");
         assert!(s.contains(&format!("<{t:04X}><{e:04X}>")), "{s}");
         assert!(!s.contains("[(T)(e)]"), "不得退回另一套 Type1 字体：{s}");
+        // ToUnicode：8-bit 槽位→CID 的文本层映射（CID t 必须映回 0x0054）
+        assert!(s.contains("/ToUnicode "), "{s}");
+        assert!(s.contains(&format!("<{t:04X}> <0054>")), "{s}");
+        assert!(s.contains(&format!("<{e:04X}> <0065>")), "{s}");
     }
 
     /// Unicode 直映字体（M9 中文）：`unicode_native` 度量 + 注入的 OTF 字节
@@ -2421,6 +2616,13 @@ mod tests {
         assert!(s.contains("/Subtype /CIDFontType0"), "{s}");
         assert!(s.contains("/Encoding /Identity-H"), "{s}");
         assert!(s.contains("/FontFile3"), "{s}");
+        // ToUnicode：内容流写的是 CID，必须映射回 Unicode 码位（否则文本层乱码）
+        assert!(s.contains("/ToUnicode "), "{s}");
+        assert!(s.contains("<0000> <FFFF>"), "{s}");
+        assert!(
+            s.contains("<11CF> <4E2D>"),
+            "「中」CID 0x11CF 应映回 U+4E2D：{s}"
+        );
         assert!(s.contains("/Subtype /CIDFontType0C /Length"), "{s}");
         assert!(
             !s.contains("/Subtype /OpenType"),
@@ -2442,8 +2644,9 @@ mod tests {
             s.contains(&format!("<{guo:04X}>")),
             "「国」应写其真 CID：{s}"
         );
-        // 不应把 Unicode 码位当 CID 写（修复前正是这样，导致查看器查不到字形）
-        assert!(!s.contains("<4E2D>"), "不得再写 Unicode 码位作 CID：{s}");
+        // 不得把 Unicode 码位当 CID 写（修复前正是这样，导致查看器查不到字形）；
+        // 注意 ToUnicode 的 bfchar 目标本身就写 `<4E2D>`，所以只查内容流 TJ 起点
+        assert!(!s.contains("[<4E2D>"), "不得再写 Unicode 码位作 CID：{s}");
         // /W 按内容流实际用到的 CID 列宽（与排版器度量同源：全角 1000/1000 em；
         // 表按 CID 升序，故「国」(1875) 在「中」(4559) 前）
         assert_eq!(guo, 0x0753, "「国」的 CID 应为 1875（GB1 口径）");

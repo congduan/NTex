@@ -24,6 +24,7 @@
 
 pub mod cid;
 pub mod dvi;
+pub mod glyphlist;
 pub mod image;
 pub mod otf;
 pub mod pdf;

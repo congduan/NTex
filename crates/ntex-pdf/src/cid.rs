@@ -83,6 +83,18 @@ impl CidMap {
         self.entries.len()
     }
 
+    /// 反向表：CID → Unicode 码位（供 `/ToUnicode` CMap 生成）。
+    ///
+    /// 同一 CID 对应多个码位时取**最小码位**（表已按码位升序，先到先得）——
+    /// 文本层只需一个可读字符，确定性优先于「最常用码位」的猜测。
+    pub fn unicode_by_cid(&self) -> std::collections::BTreeMap<u16, u32> {
+        let mut out = std::collections::BTreeMap::new();
+        for &(cp, cid) in &self.entries {
+            out.entry(cid).or_insert(cp);
+        }
+        out
+    }
+
     /// 是否为空表（无任何可用映射）。
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
