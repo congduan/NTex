@@ -127,8 +127,9 @@ fn math_code_8000_without_active_definition_reports_undefined() {
 
 #[test]
 fn math_code_8000_active_bound_to_conditional_goes_through_dispatch() {
-    // active 槽绑定条件原语（tex.web `x_token; back_input` 后由主循环的条件机
-    // 处理 if_test）：不得直接 process_token 绕过条件分派（那会命内部错误）。
+    // active 槽绑定条件原语：NTex 经完整 dispatcher 实现对应条件展开语义
+    // （tex.web 在 x_token 展开循环内处理 if_test，L7845）；不得直接 process_token
+    // 绕过条件分派（那会命内部错误）。
     let mut e = Expander::new();
     e.set_sink(Box::new(MathRecoverSink::default()));
     e.run_source(
