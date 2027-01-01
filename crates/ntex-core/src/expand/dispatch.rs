@@ -822,6 +822,31 @@ impl Expander {
                 {
                     let ch = tok.charcode().unwrap_or(0);
                     let mut code = self.mathcodes.get(&ch).copied().unwrap_or(0x8000);
+                    // tex.web scan_math（L21891）/ set_math_char（L21952）：数学码
+                    // = 0x8000（`@"8000`）时该字符按 **active 字符**处理——取 active
+                    // 槽的当前含义，`x_token` 展开后 `back_input` 重投输入流
+                    // （tex.web L21912-21916）。LaTeX 正文期 `'` 是 catcode 12 +
+                    // `\mathcode`\'="8000"（fontmath.ltx L160）+ `\let'\active@math@prime`
+                    // （latex.ltx L15901 / L21166）。此前缺此臂 → 0x8000 直接当字符码
+                    // 落 fam0 char0，`$x'$` 排成 `xΓ`（CMMI x + CMR12 Γ，ctex-04-math 同现）。
+                    //
+                    // 只认**显式赋值为 0x8000** 的表项：表缺省回落 0x8000 是 NTex 既存
+                    // 偏离（tex.web 0–255 初值 `math_code(k)=k`），不能把缺省项也当 active
+                    // （否则无表项的 >255 字符如 CJK 也会走 active 路径）。
+                    if self.mathcodes.get(&ch).copied() == Some(0x8000) {
+                        let name = char::from_u32(ch).unwrap_or('\u{FFFD}').to_string();
+                        let active = self
+                            .intern
+                            .intern(&format!("{}{name}", crate::token::ACTIVE_SLOT_PREFIX));
+                        // 重投输入流 = tex.web 的 `x_token; back_input`：下一轮
+                        // process_one 走完整分派（§4 条件机 `\iftrue` 族、skipping、
+                        // outer 检查、追踪）。直接 process_token 会绕过它们，active
+                        // 槽绑定条件原语时命 un-reachable 内部错误。槽未定义同样走这里
+                        // ——tex.web active 区初值 undefined_cs，x_token 时报
+                        // `Undefined control sequence`（恢复但不产原子）。
+                        self.unread(Token::active_sequence(active));
+                        return Ok(());
+                    }
                     // tex.web scan_math（L21906-21908）：class ≥ var_code(0x7000)
                     // 且 cur_fam ∈ 0..15 时 **无条件替换** fam 字段——`\rm`/`\it`
                     // （plain `\def\rm{\fam\z@\tenrm}`）正是靠这一条把字母改道到

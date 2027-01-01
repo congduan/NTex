@@ -89,6 +89,70 @@ fn mathchardef_uses_actual_math_mode_after_nested_shift() {
     assert_eq!(sink.math_chars, vec![0x1350]);
 }
 
+#[test]
+fn math_code_8000_dispatches_to_active_slot() {
+    // tex.web scan_math（L21891）/ set_math_char（L21952）：数学码 = 0x8000（@"8000）
+    // 时该字符按 active 字符处理——取 active 槽的当前含义，`x_token` 展开后
+    // `back_input` 重投输入流（L21912-21916）。LaTeX 正文期 `'` 是 catcode 12 +
+    // \mathcode`\'="8000（fontmath.ltx L160）+ \let'\active@math@prime
+    // （latex.ltx L15901/L21166）。此前缺此臂：0x8000 直接当字符码落 fam0 char0，
+    // `$x'$` 排成 `xΓ`。
+    let mut e = Expander::new();
+    e.set_sink(Box::new(MathRecoverSink::default()));
+    // 裸 Expander 无 plain 的 \active（=13），catcode 值直接写数字。
+    // 模拟 latex.ltx L15901：组内把 ' 设 active 并全局给 active 槽定义
+    // \active@math@prime，出组后 ' 恢复 catcode 12 且 mathcode=0x8000。
+    e.run_source(r#"{\catcode`\'=13 \gdef'{\mathchar"230}}\mathcode`'="8000 $'$"#)
+        .unwrap();
+    let sink = e.sink.as_any_ref().downcast_ref::<MathRecoverSink>().unwrap();
+    assert_eq!(sink.math_chars, vec![0x230], "transcript={:?}", sink.transcript);
+    assert_eq!(sink.transcript, "");
+}
+
+#[test]
+fn math_code_8000_without_active_definition_reports_undefined() {
+    // active 槽未定义：tex.web active 区初值 undefined_cs，x_token 报
+    // `Undefined control sequence` 并恢复——不产出原子，但**不是静默跳过**。
+    let mut e = Expander::new();
+    e.set_sink(Box::new(MathRecoverSink::default()));
+    e.run_source(r#"\mathcode`@="8000 $@$"#).unwrap();
+    let sink = e.sink.as_any_ref().downcast_ref::<MathRecoverSink>().unwrap();
+    assert!(sink.math_chars.is_empty(), "{:?}", sink.math_chars);
+    assert!(
+        sink.transcript.contains("Undefined control sequence"),
+        "transcript={:?}",
+        sink.transcript
+    );
+}
+
+#[test]
+fn math_code_8000_active_bound_to_conditional_goes_through_dispatch() {
+    // active 槽绑定条件原语（tex.web `x_token; back_input` 后由主循环的条件机
+    // 处理 if_test）：不得直接 process_token 绕过条件分派（那会命内部错误）。
+    let mut e = Expander::new();
+    e.set_sink(Box::new(MathRecoverSink::default()));
+    e.run_source(
+        r#"{\catcode`\'=13 \global\let'\iftrue}\mathcode`'="8000 $'a\else b\fi$"#,
+    )
+    .unwrap();
+    let sink = e.sink.as_any_ref().downcast_ref::<MathRecoverSink>().unwrap();
+    // \iftrue 走真分支只排 `a`（0x7161 = letter 'a' 默认 mathcode），`b` 被跳过。
+    assert_eq!(sink.math_chars, vec![0x7161], "transcript={:?}", sink.transcript);
+    assert_eq!(sink.transcript, "");
+}
+
+#[test]
+fn math_code_default_8000_without_table_entry_is_not_active() {
+    // 表缺省回落 0x8000（NTex 既存偏离 tex.web 初值 math_code(k)=k）不是显式赋值：
+    // 无表项字符（>255，如 U+0416）不得被当成 active 走 Undefined 报错路径。
+    let mut e = Expander::with_identity(EngineIdentity::XeTeX);
+    e.set_sink(Box::new(MathRecoverSink::default()));
+    e.run_source(r#"\utfinputmode=1 $^^^^0416$"#).unwrap();
+    let sink = e.sink.as_any_ref().downcast_ref::<MathRecoverSink>().unwrap();
+    assert_eq!(sink.transcript, "", "transcript={:?}", sink.transcript);
+    assert_eq!(sink.math_chars, vec![0x8000], "{:?}", sink.math_chars);
+}
+
 #[derive(Debug, Default)]
 struct InnerVerticalMathSink {
     mode: i64,
