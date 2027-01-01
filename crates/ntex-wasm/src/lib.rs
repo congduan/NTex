@@ -1753,12 +1753,14 @@ mod tests {
             "OTF 字节应随 /FontFile3 原样嵌入：{s}"
         );
         assert!(
-            s.contains("<11CF>"),
+            s.contains("[<11CF>"),
             "「中」应以字体真 CID（Adobe-GB1 的 0x11CF=4559，经 ntex_pdf::cid 按 \
              cmap+charset 换算）写出；写 Unicode 码位 <4E2D> 会导致查看器查不到字形：{s}"
         );
+        // XeLaTeX 内容流使用 CID 11CF；ToUnicode 的目标必须允许 U+4E2D。
+        assert!(s.contains("<11CF> <4E2D>"), "CID 必须映回中文文本：{s}");
         assert!(
-            !s.contains("<4E2D>"),
+            !s.contains("[<4E2D>"),
             "不得把 Unicode 码位当 CID 写（旧语义，中文在查看器中空白）：{s}"
         );
         assert!(

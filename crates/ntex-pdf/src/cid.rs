@@ -1180,14 +1180,24 @@ pub(crate) mod tests {
             mapping: Mapping::CharsetCid,
         };
         let rev = map.unicode_by_cid();
-        assert_eq!(rev.get(&0x2222), Some(&0x6587), "文 应映回 U+6587 而非 U+2F42");
-        assert_eq!(rev.get(&0x0753), Some(&0x56FD), "国 应映回 U+56FD 而非 U+F900");
+        assert_eq!(
+            rev.get(&0x2222),
+            Some(&0x6587),
+            "文 应映回 U+6587 而非 U+2F42"
+        );
+        assert_eq!(
+            rev.get(&0x0753),
+            Some(&0x56FD),
+            "国 应映回 U+56FD 而非 U+F900"
+        );
         assert_eq!(rev.get(&0x0100), Some(&0x0041), "同级取最小码位");
     }
 
     #[test]
     fn unicode_rank_marks_radical_and_compat_ranges_only() {
-        for cp in [0x2E80u32, 0x2F42, 0x2FDF, 0xF900, 0xFAFF, 0x2F800, 0xFE00, 0xFE0F] {
+        for cp in [
+            0x2E80u32, 0x2F42, 0x2FDF, 0xF900, 0xFAFF, 0x2F800, 0xFE00, 0xFE0F,
+        ] {
             assert_eq!(unicode_rank(cp), 1, "{cp:#06X} 应降级");
         }
         for cp in [0x0041u32, 0x4E2D, 0x6587, 0x3001, 0xFF01, 0x1F600] {

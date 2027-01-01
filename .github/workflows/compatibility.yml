@@ -39,11 +39,11 @@ jobs:
         run: cargo build -p ntex-dvi -p ntex-pdf
       - name: 已有兼容语料（硬门禁）
         run: |
-          python scripts/compat-scoreboard.py --skip-build --no-auto-pkg --gt-bin xelatex --no-report --work target/compat-baseline-run --json target/compat-baseline.json
+          python scripts/compat-scoreboard.py --skip-build --no-auto-pkg --gt-bin xelatex --no-report --work "${RUNNER_TEMP}/compat-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/baseline" --json target/compat-baseline.json
       - name: 跨页语义探针（独立判定，不掩盖失败）
         if: ${{ !cancelled() && steps.tools.outcome == 'success' && steps.build.outcome == 'success' }}
         run: |
-          python scripts/compat-scoreboard.py --suite probes --skip-build --no-auto-pkg --gt-bin xelatex --no-report --work target/compat-probes-run --json target/compat-probes.json
+          python scripts/compat-scoreboard.py --suite probes --skip-build --no-auto-pkg --gt-bin xelatex --no-report --work "${RUNNER_TEMP}/compat-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/probes" --json target/compat-probes.json
       - name: 保存两侧 PDF、日志及机器可读结果
         if: always()
         uses: actions/upload-artifact@v4
@@ -51,6 +51,6 @@ jobs:
           name: compatibility-evidence
           path: |
             target/compat-*.json
-            target/compat-baseline-run/
-            target/compat-probes-run/
+            ${{ runner.temp }}/compat-${{ github.run_id }}-${{ github.run_attempt }}/baseline/
+            ${{ runner.temp }}/compat-${{ github.run_id }}-${{ github.run_attempt }}/probes/
           if-no-files-found: warn
