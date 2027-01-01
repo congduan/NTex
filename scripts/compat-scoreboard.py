@@ -75,12 +75,22 @@ def run_ntex(tex, work, args, ntex, ntex_pdf):
     env = os.environ.copy()
     env.setdefault("NTEX_TFM_DIR", str(HOME / ".ntex-fonts"))
     env.setdefault("NTEX_OTF_DIR", str(HOME / ".ntex-fonts"))
-    r = run_logged(cmd, work, work / "ntex.log", args.timeout, env)
-    r.update(pdf=None, detail="")
-    if not good(r) or not dvi.is_file() or dvi.stat().st_size == 0:
-        r["status"] = "fail" if r["status"] == "ok" else r["status"]
-        r["detail"] = "ntex-dvi 未成功生成 DVI: " + first_error(work / "ntex.log")
-        return r
+    # 与 GT 同口径跑两趟：保留 aux/toc/label 稳定引用，但每趟必须重新产出 DVI/PDF。
+    total, errors = 0.0, 0
+    r = None
+    for i in (1, 2):
+        dvi.unlink(missing_ok=True)
+        pdf.unlink(missing_ok=True)
+        r = run_logged(cmd, work, work / f"ntex-pass{i}.log", args.timeout, env)
+        total += r["secs"]
+        errors += r["errs"]
+        shutil.copyfile(work / f"ntex-pass{i}.log", work / "ntex.log")
+        pass_ok = good(r) and dvi.is_file() and dvi.stat().st_size > 0
+        r.update(errs=errors, secs=total, pdf=None, detail="")
+        if not pass_ok:
+            r["status"] = "fail" if r["status"] == "ok" else r["status"]
+            r["detail"] = f"ntex-dvi 第 {i} 趟未成功生成 DVI: " + first_error(work / "ntex.log")
+            return r
     pr = run_logged([ntex_pdf, dvi, pdf], work, work / "pdf.log", args.timeout, env)
     r["pdf_rc"] = pr["rc"]
     r["pdf_secs"] = pr["secs"]
