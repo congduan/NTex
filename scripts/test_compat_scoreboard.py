@@ -1,4 +1,5 @@
 """兼容性记分板的正/反控制；不依赖 Rust 构建或真 TeX 安装。"""
+import difflib
 import importlib.util
 import sys
 import tempfile
@@ -225,16 +226,38 @@ class ScoreboardTests(unittest.TestCase):
             self.assertLess(row["text_recall"], score.COVER_MIN)
             self.assertIn("文本召回率", detail)
 
+    def test_precision_gate_catches_extra_ntex_text_even_when_ratio_passes(self):
+        # 反向场景：GT 内容全在（recall=1.0）、全文 ratio 仍过 0.75，但 NTex
+        # 文本层多出重复/垃圾内容（precision < COVER_MIN）。
+        boiler = "Summary of package regression results " * 5
+        extra = "DUPLICATED EXTRA GARBAGE " * 2
+        with tempfile.TemporaryDirectory() as tmp:
+            gt, ntex = Path(tmp) / "gt.pdf", Path(tmp) / "ntex.pdf"
+            self._invisible_text_pdf(gt, [boiler])
+            self._invisible_text_pdf(ntex, [boiler + extra])
+            with pymupdf.open(gt) as dg, pymupdf.open(ntex) as dn:
+                m = score.text_metrics(dn, dg)
+                self.assertGreaterEqual(m["ratio"], score.TEXT_MIN)
+                self.assertEqual(m["recall"], 1.0)
+                self.assertLess(m["precision"], score.COVER_MIN)
+            res = lambda p: {"status": "ok", "rc": 0, "errs": 0, "secs": 0.1,
+                             "pdf": p, "detail": ""}
+            ok, row, detail = score.compare("synthetic", res(ntex), res(gt))
+            self.assertFalse(ok)
+            self.assertIn("文本精确率", detail)
+
     def test_text_similarity_disables_autojunk_for_long_repetitive_text(self):
-        # 80 行探针量级的长文本：difflib 默认 autojunk 会把高频字符踢出索引，
-        # 插入一行表头即得 ratio 0.0；关掉后应接近 1。
-        body = "".join(f"NTEXROW{i:03d}END;" for i in range(1, 81))
+        # 长重复文本：difflib 默认 autojunk 会把占比 >1% 的字符踢出索引，
+        # "ABC"*350 前插一个字符整串即失配（ratio 0.9995→0.0）；关掉后应接近 1。
+        body = "ABC" * 350
         with tempfile.TemporaryDirectory() as tmp:
             a, b = Path(tmp) / "a.pdf", Path(tmp) / "b.pdf"
             self._invisible_text_pdf(a, [body])
-            self._invisible_text_pdf(b, ["NTEXREPEATHEAD" + body])
+            self._invisible_text_pdf(b, ["Z" + body])
             with pymupdf.open(a) as da, pymupdf.open(b) as db:
                 self.assertGreaterEqual(score.text_similarity(da, db), 0.95)
+                ta, tb = score.normalized_text(da), score.normalized_text(db)
+                self.assertEqual(difflib.SequenceMatcher(None, ta, tb).ratio(), 0.0)
 
 
 if __name__ == "__main__":
