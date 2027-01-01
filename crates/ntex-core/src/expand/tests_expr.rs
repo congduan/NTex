@@ -619,6 +619,35 @@ use super::*;
     }
 
     #[test]
+    fn dimexpr_ifdim_true_branch_continues_past_else_fi() {
+        // 真分支取 #1 后 `\else` 把条件帧翻到 Skipping：运算符位必须跳过假分支
+        // 直到 `\fi` 再继续表达式。此前运算符位无 is_skipping 臂，读到假分支首
+        // token 就收口 → `\the\dimexpr` 提前终止、`\relax` 残留流中；这正是
+        // expl3 `\dim_max:nn` 在 #1 胜出时输出 0.0pt + Missing number 的根因
+        // （ctexart TOC `\numberline` 第二遍 4 错）。
+        assert_eq!(
+            expand(r"\the\dimexpr \ifdim 3pt>1pt 3pt\else 1pt\fi \relax").unwrap(),
+            "3.0pt"
+        );
+        assert_eq!(
+            expand(r"\the\dimexpr \ifdim 1pt>3pt 3pt\else 1pt\fi \relax").unwrap(),
+            "1.0pt"
+        );
+        // 真分支后仍有二元项 / 嵌套条件
+        assert_eq!(
+            expand(r"\the\dimexpr \ifdim 3pt>1pt 3pt\else 1pt\fi +1pt \relax").unwrap(),
+            "4.0pt"
+        );
+        assert_eq!(
+            expand(
+                r"\the\dimexpr \ifdim 3pt>1pt \ifdim 1pt<2pt 3pt\else 2pt\fi\else 1pt\fi \relax"
+            )
+            .unwrap(),
+            "3.0pt"
+        );
+    }
+
+    #[test]
     fn glueexpr_basic_and_last_stretch_wins() {
         // width 求和；stretch/shrink 值求和，无穷阶取最后一个非零分量项的阶
         assert_eq!(

@@ -1092,6 +1092,17 @@ impl Expander {
             let Some((tok, noexpand)) = self.fetch()? else {
                 return Ok(None);
             };
+            // 条件机跳过区：`\else` 之后的假分支 token 不得被表达式当运算符吸收。
+            // `\dimexpr \ifdim 3pt>1pt 3pt\else 1pt\fi \relax` 真分支项扫完后
+            // 运算符位遇 `\else` → 帧翻 Skipping；此前缺此臂，下一轮直接读到 `1`
+            // 判非运算符收口，表达式提前结束且 `\else 1pt\fi \relax` 残留流中
+            // （`\dim_max:nn` 选 #1 真分支时 0.0pt + Missing number 的根因）。
+            if self.is_skipping() {
+                if let Some(op) = self.cond_op(tok) {
+                    self.step_conditional(op, tok)?;
+                }
+                continue;
+            }
             // \relax 终止表达式：`\relax` 原语、`\let\9=\relax` 别名，或
             // `\def\9{\relax}` 宏（etrip 大量用 `\9` 收尾——942 行是宏定义而非 \let）。
             if let Some(id) = tok.csid() {
