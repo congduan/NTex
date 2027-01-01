@@ -155,6 +155,87 @@ class ScoreboardTests(unittest.TestCase):
             doc[1].insert_text((60, 350), "NTEXNOTEBLOCK01END")
             self.assertTrue(score.semantic_errors("footnote-multipage", doc))
 
+    @staticmethod
+    def _invisible_text_pdf(path, texts):
+        # render_mode=3：文本层有字、光栅无墨——专门构造「像素差 0 但内容缺失」。
+        # 长文本按 30 字符折行写在不同 y，避免单行溢出版心被裁出文本层。
+        with pymupdf.open() as doc:
+            page = doc.new_page(width=600, height=800)
+            y = 40
+            for text in texts:
+                for i in range(0, len(text), 30):
+                    page.insert_text((30, y), text[i:i + 30], fontsize=8,
+                                     render_mode=3)
+                    y += 12
+            doc.save(path)
+
+    def test_text_gate_catches_silent_content_loss_with_identical_pixels(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gt, ntex = Path(tmp) / "gt.pdf", Path(tmp) / "ntex.pdf"
+            self._invisible_text_pdf(gt, ["HEADER", "ROW1", "ROW2", "ROW3", "ROW4"])
+            self._invisible_text_pdf(ntex, ["HEADER"])
+            with pymupdf.open(gt) as dg, pymupdf.open(ntex) as dn:
+                self.assertEqual(score.pixel_diff(dg, dn), 0.0)
+                self.assertLess(score.text_similarity(dn, dg), score.TEXT_MIN)
+            # 像素完全一致（假 PASS 现场）也必须被文本层闸判 FAIL。
+            res = lambda p: {"status": "ok", "rc": 0, "errs": 0, "secs": 0.1,
+                             "pdf": p, "detail": ""}
+            ok, row, detail = score.compare("synthetic", res(ntex), res(gt))
+            self.assertFalse(ok)
+            self.assertLess(row["text_sim"], score.TEXT_MIN)
+            self.assertIn("文本层相似度", detail)
+
+    def test_text_similarity_ignores_whitespace_but_requires_same_pages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = Path(tmp) / "a.pdf", Path(tmp) / "b.pdf"
+            with pymupdf.open() as doc:
+                page = doc.new_page(width=300, height=400)
+                page.insert_text((40, 80), "foo bar")
+                page.insert_text((40, 100), "baz")
+                doc.save(a)
+            with pymupdf.open() as doc:
+                page = doc.new_page(width=300, height=400)
+                page.insert_text((40, 140), "foo\tbar baz")
+                doc.save(b)
+            with pymupdf.open(a) as da, pymupdf.open(b) as db:
+                self.assertEqual(score.text_similarity(da, db), 1.0)
+            # 页数不一致：不比较文本（返回 None 由 compare 判尺寸/页数失败）。
+            with pymupdf.open(a) as da:
+                da.new_page(width=300, height=400)
+                with pymupdf.open(b) as db:
+                    self.assertIsNone(score.text_similarity(da, db))
+
+    def test_recall_gate_catches_whole_table_drop_even_when_ratio_passes(self):
+        # 复刻 ctex-09 删 10 行数据场景：标题/三线表/正文占大头，全文 ratio
+        # 仍 >= 0.75，但 GT 侧整块内容在 NTex 文本层缺失（recall < COVER_MIN）。
+        boiler = "Summary of package regression results " * 3
+        rows = "".join(f"{i} 15 2 {i} " for i in range(1, 11))
+        with tempfile.TemporaryDirectory() as tmp:
+            gt, ntex = Path(tmp) / "gt.pdf", Path(tmp) / "ntex.pdf"
+            self._invisible_text_pdf(gt, [boiler + rows])
+            self._invisible_text_pdf(ntex, [boiler])
+            with pymupdf.open(gt) as dg, pymupdf.open(ntex) as dn:
+                m = score.text_metrics(dn, dg)
+                self.assertGreaterEqual(m["ratio"], score.TEXT_MIN)
+                self.assertLess(m["recall"], score.COVER_MIN)
+            res = lambda p: {"status": "ok", "rc": 0, "errs": 0, "secs": 0.1,
+                             "pdf": p, "detail": ""}
+            ok, row, detail = score.compare("synthetic", res(ntex), res(gt))
+            self.assertFalse(ok)
+            self.assertLess(row["text_recall"], score.COVER_MIN)
+            self.assertIn("文本召回率", detail)
+
+    def test_text_similarity_disables_autojunk_for_long_repetitive_text(self):
+        # 80 行探针量级的长文本：difflib 默认 autojunk 会把高频字符踢出索引，
+        # 插入一行表头即得 ratio 0.0；关掉后应接近 1。
+        body = "".join(f"NTEXROW{i:03d}END;" for i in range(1, 81))
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = Path(tmp) / "a.pdf", Path(tmp) / "b.pdf"
+            self._invisible_text_pdf(a, [body])
+            self._invisible_text_pdf(b, ["NTEXREPEATHEAD" + body])
+            with pymupdf.open(a) as da, pymupdf.open(b) as db:
+                self.assertGreaterEqual(score.text_similarity(da, db), 0.95)
+
 
 if __name__ == "__main__":
     unittest.main()

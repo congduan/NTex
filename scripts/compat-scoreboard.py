@@ -4,11 +4,15 @@
 
 默认语料 fixtures/compat；--suite probes 运行尚待收口的跨页语义探针。
 判定同时要求两侧进程成功、零错误、非空 PDF、每页纸张尺寸/页数一致、
-72dpi 灰度平均像素差 <= 8，以及探针规定的非视觉断言。
+72dpi 灰度平均像素差 <= 8、文本层归一化相似度 >= TEXT_MIN、文本召回/精确率
+>= COVER_MIN，以及探针规定的非视觉断言。文本层闸防止「像素几乎相同但内容
+行静默丢失」的假 PASS（2026-12-30 ctex-09 longtable 数据行丢失曾以 3.2 像素差
+蒙混过关）；召回率闸补 ratio 的盲区（短文档删整张表 ratio 仍 >= 0.75）。
 每次先构建指定 profile；--skip-build 仅供已显式构建的 CI 等调用。
 每个引擎独立目录保存输出及日志，绝不复用旧产物。
 """
 import argparse
+import difflib
 import json
 import os
 import shutil
@@ -23,6 +27,8 @@ REPORT = REPO / "docs" / "compat-baseline.md"
 SUITES = {"baseline": REPO / "fixtures" / "compat",
           "probes": REPO / "fixtures" / "compat-probes"}
 PIX_TOL = 8.0
+TEXT_MIN = 0.75
+COVER_MIN = 0.85
 HOME = Path.home()
 TLROOT = HOME / ".TinyTeX"
 GT_BIN = HOME / ".local" / "bin" / "xelatex"
@@ -157,6 +163,41 @@ def occurrences(doc, token):
     return [(i, r) for i, page in enumerate(doc) for r in page.search_for(token)]
 
 
+def normalized_text(doc):
+    """全文文本层去空白归一化（排版换行/空格差异不算内容差异）。"""
+    return "".join("".join(page.get_text().split()) for page in doc)
+
+
+def text_metrics(da, db):
+    """文本层比对：返回 {'ratio', 'recall', 'precision'} 或 None（页数/尺寸不合）。
+
+    与像素差互补：像素差对「缺行但版面骨架一致」不敏感，文本层序列对比能抓到
+    内容静默丢失；反过来字形映射/ToUnicode 差异会让相似度低于 1，故只设下限。
+    ratio 对短文档里删掉整张表不敏感（标题/正文占大头仍能过 0.75）；recall 是
+    GT 文本被 NTex 文本层覆盖的比例，能抓到整块内容缺失（ctex-09 删 10 行数据
+    ratio≈0.82 但 recall≈0.70）；precision 反向防 NTex 侧重复/垃圾文本。
+    autojunk=False：默认启发式会把长文本高频字符踢出索引，插入一行表头即
+    0.997→0.0 误杀（longtable-multipage 实证）。
+    """
+    if da.page_count == 0 or da.page_count != db.page_count or sizes(da) != sizes(db):
+        return None
+    a, b = normalized_text(da), normalized_text(db)
+    if not a and not b:
+        return {"ratio": 1.0, "recall": 1.0, "precision": 1.0}
+    if not a or not b:
+        return {"ratio": 0.0, "recall": 0.0, "precision": 0.0}
+    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    matched = sum(block.size for block in sm.get_matching_blocks())
+    return {"ratio": sm.ratio(), "recall": matched / len(b),
+            "precision": matched / len(a)}
+
+
+def text_similarity(da, db):
+    """两侧 PDF 文本层归一化相似度（difflib ratio，0..1）；页数/尺寸不合返回 None。"""
+    m = text_metrics(da, db)
+    return None if m is None else m["ratio"]
+
+
 def semantic_errors(name, doc):
     """探针正反例：不靠页数或低像素差推断 PDF 语义。"""
     import pymupdf
@@ -231,25 +272,43 @@ def semantic_errors(name, doc):
 def compare(name, nres, gres):
     import pymupdf
     row = {"ntex_pages": None, "gt_pages": None, "ntex_size": None,
-           "gt_size": None, "pix": None, "ntex_semantic_errors": [],
-           "gt_semantic_errors": []}
+           "gt_size": None, "pix": None, "text_sim": None,
+           "text_recall": None, "text_precision": None,
+           "ntex_semantic_errors": [], "gt_semantic_errors": []}
     if not (good(nres) and good(gres) and nres["pdf"] and gres["pdf"]):
         return False, row, " / ".join(x["detail"] for x in (nres, gres) if x["detail"])
     try:
         with pymupdf.open(nres["pdf"]) as dn, pymupdf.open(gres["pdf"]) as dg:
             ns, gs = sizes(dn), sizes(dg)
             pdiff = pixel_diff(dn, dg)
+            tm = text_metrics(dn, dg)
             ne, ge = semantic_errors(name, dn), semantic_errors(name, dg)
             row.update(ntex_pages=dn.page_count, gt_pages=dg.page_count,
                        ntex_size=ns, gt_size=gs,
                        pix=round(pdiff, 1) if pdiff is not None else None,
                        ntex_semantic_errors=ne, gt_semantic_errors=ge)
-            ok = (pdiff is not None and pdiff <= PIX_TOL and not ne and not ge)
+            if tm is not None:
+                row.update(text_sim=round(tm["ratio"], 3),
+                           text_recall=round(tm["recall"], 3),
+                           text_precision=round(tm["precision"], 3))
+            ok = (pdiff is not None and pdiff <= PIX_TOL
+                  and tm is not None and tm["ratio"] >= TEXT_MIN
+                  and tm["recall"] >= COVER_MIN and tm["precision"] >= COVER_MIN
+                  and not ne and not ge)
             detail = "; ".join(["GT: " + x for x in ge] + ["NTex: " + x for x in ne])
-            if pdiff is None:
+            if pdiff is None or tm is None:
                 detail = "页数/尺寸/光栅不一致或空 PDF; " + detail
-            elif pdiff > PIX_TOL:
-                detail = f"平均像素差超阈值 {pdiff:.3f}; " + detail
+            else:
+                if pdiff > PIX_TOL:
+                    detail = f"平均像素差超阈值 {pdiff:.3f}; " + detail
+                if tm["ratio"] < TEXT_MIN:
+                    detail = f"文本层相似度 {tm['ratio']:.3f} < {TEXT_MIN:g}（内容缺失）; " + detail
+                if tm["recall"] < COVER_MIN:
+                    detail = (f"文本召回率 {tm['recall']:.3f} < {COVER_MIN:g}"
+                              f"（GT 内容在 NTex 文本层缺失）; ") + detail
+                if tm["precision"] < COVER_MIN:
+                    detail = (f"文本精确率 {tm['precision']:.3f} < {COVER_MIN:g}"
+                              f"（NTex 文本层多余/重复）; ") + detail
             return ok, row, detail
     except Exception as exc:
         return False, row, f"PDF 读取或语义检查失败: {exc}"
@@ -278,16 +337,18 @@ def write_report(rows):
         "# 兼容语料基线（替代战略 · plan.md §0.5 A4）", "",
         f"- 语料：`fixtures/compat/`（{total} 篇）",
         "- 跑法：`python scripts/compat-scoreboard.py`",
-        f"- 判定：双方退出成功且 0 错 + 非空 PDF + 页数/每页纸张尺寸一致 + 平均像素差 ≤ {PIX_TOL:g}（72dpi 灰度）", "",
-        "| 文档 | 判定 | NTex 错 | NTex 页 | NTex 秒 | GT 错 | GT 页 | 尺寸 | 像素差 | 备注 |",
-        "|---|---|---|---|---|---|---|---|---|---|",
+        f"- 判定：双方退出成功且 0 错 + 非空 PDF + 页数/每页纸张尺寸一致 + 平均像素差 ≤ {PIX_TOL:g}（72dpi 灰度）"
+        f" + 文本层归一化相似度 ≥ {TEXT_MIN:g} + 文本召回/精确率 ≥ {COVER_MIN:g}", "",
+        "| 文档 | 判定 | NTex 错 | NTex 页 | NTex 秒 | GT 错 | GT 页 | 尺寸 | 像素差 | 文本相似度 | 召回 | 精确 | 备注 |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for r in rows:
         detail = r["detail"].replace("|", "\\|").replace("\n", " ")[:240]
         lines.append(f"| `{r['doc']}` | {r['verdict']} | {r['ntex_errs']} | {r['ntex_pages']} | "
                      f"{r['ntex_secs']} | {r['gt_errs']} | {r['gt_pages']} | "
                      f"{display_size(r['ntex_size'])} vs {display_size(r['gt_size'])} | "
-                     f"{r['pix']} | {detail} |")
+                     f"{r['pix']} | {r.get('text_sim')} | {r.get('text_recall')} | "
+                     f"{r.get('text_precision')} | {detail} |")
     lines += ["", f"**0 错率：{passed}/{total}（{100.0*passed/total:.0f}%）**"]
     REPORT.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -361,7 +422,9 @@ def main():
         rows.append(row)
         print(f"{row['verdict']} {tex.stem} ntex: rc={row['ntex_rc']} errs={row['ntex_errs']} "
               f"pages={row['ntex_pages']} | gt: rc={row['gt_rc']} errs={row['gt_errs']} "
-              f"pages={row['gt_pages']} | pix={row['pix']} {detail}", flush=True)
+              f"pages={row['gt_pages']} | pix={row['pix']} text={row.get('text_sim')} "
+              f"recall={row.get('text_recall')} prec={row.get('text_precision')} {detail}",
+              flush=True)
     passed = sum(r["verdict"] == "PASS" for r in rows)
     print(f"\n通过：{passed}/{len(rows)}")
     if args.json:
