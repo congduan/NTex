@@ -1988,10 +1988,11 @@ impl Expander {
                     return Ok(true);
                 }
                 // RFC-3：页面真正输出（shipout 边界）时 flush 延迟写流。
-                // LaTeX's output routine wraps \shipout in local write-protection
-                // state; expand delayed writes only after the output routine frame
-                // has completed and those locals have been restored.
-                if !self.output_active && self.sink.take_write_flush_pending() {
+                // tex.web ship_out 在 `\shipout` 处立即展开 write whatsit——
+                // 此刻 LaTeX 输出例程的局部态仍在场（\@outputpage 的
+                // `\let\protect\noexpand`），且 `\stepcounter{page}` 尚未执行
+                // → `\thepage` 仍是本页页号（TOC/标签页号 off-by-one 根因）。
+                if self.sink.take_write_flush_pending() {
                     self.flush_writes()?;
                 }
                 self.process_one()
@@ -2132,7 +2133,15 @@ impl Expander {
     pub fn run_pending_output(&mut self) -> Result<()> {
         while !self.output_active && self.maybe_inject_output()? {
             // 运行例程帧直到其耗尽（output_active 复位）
-            while self.output_active && self.process_one()? {}
+            while self.output_active {
+                // 收尾也必须在下一 token（页号递增/局部态恢复）之前写出。
+                if self.sink.take_write_flush_pending() {
+                    self.flush_writes()?;
+                }
+                if !self.process_one()? {
+                    break;
+                }
+            }
             // RFC-3：例程内 `\shipout` 产出页面 → flush 延迟写流
             if self.sink.take_write_flush_pending() {
                 self.flush_writes()?;

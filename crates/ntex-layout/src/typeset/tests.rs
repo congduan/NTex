@@ -1498,6 +1498,29 @@ mod tests {
     }
 
     #[test]
+    fn shipout_write_uses_current_page_and_local_protection() {
+        // tex.web ship_out → out_what → write_out：先写本页，再执行例程的页号递增。
+        // 同时覆盖正常 token 循环与裸 EOF 的 run_pending_output 收尾。
+        for ending in ["\\penalty-10000\\end", ""] {
+            let (mut ts, vfs) = ts_with_vfs();
+            ts.set_vfs(Box::new(vfs));
+            ts.typeset_dvi(&format!(
+                r"\count0=1 \def\thepage{{\number\count0}}
+                \def\kept{{WRONG}}\let\protect\relax
+                \output={{\let\protect\noexpand\shipout\box255
+                \global\advance\count0 by1}}
+                \immediate\openout0=pages.aux
+                A\write0{{PAGE=\thepage;\protect\kept}}\par {ending}"
+            )).unwrap();
+            let log = ts.take_transcript();
+            assert!(!log.lines().any(|l| l.starts_with('!')), "{log}");
+            let mut vfs = ts.take_vfs();
+            let vfs = vfs.as_any_mut().downcast_mut::<ntex_io::MemVfs>().unwrap();
+            assert_eq!(vfs.get("pages.aux"), Some(b"PAGE=1;\\kept\n".as_slice()), "{ending}");
+        }
+    }
+
+    #[test]
     fn vfs_read_then_write_roundtrip() {
         let (mut ts, mut vfs) = ts_with_vfs();
         vfs.insert("data.txt", "42\n");

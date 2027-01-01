@@ -24,6 +24,8 @@
 
 ### 0.1 当前焦点：LaTeX/expl3 兼容战役（唯一主线）
 
+- 2027-01-01 收口：shipout 延迟写在输出例程局部态内展开（含 EOF 收尾），页号递增前写出；两页 LaTeX TOC/label 的 aux、toc 与 XeLaTeX 逐字节一致。回归锁 `shipout_write_uses_current_page_and_local_protection`；core 662/layout 457/pdf 51/wasm 31 全绿，相关 clippy、fmt、资产校验通过；未扩跑全 workspace。
+
 **目标**：`latex.ltx` 加载成功 → `latex.fmt` 构建 → `\documentclass{article}` → PDF。
 
 | 阶段 | 状态 | 关键数字 |
