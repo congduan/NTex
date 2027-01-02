@@ -1390,6 +1390,7 @@ impl NodeBuilder {
         let __probe_feed = std::time::Instant::now();
         if self.page_state.pagination
             && !self.page_state.defer_page_feed
+            && self.page_state.pending_pages.is_empty()
             && self.mode() == Mode::Vertical
             && self.lists.len() == 1
         {

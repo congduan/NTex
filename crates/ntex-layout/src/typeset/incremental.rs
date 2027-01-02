@@ -503,7 +503,8 @@ struct TailReads {
     page_stretch: [i64; 4],
     page_shrink: i64,
     page_depth: i64,
-    has_box: bool,
+    /// tex.web `page_contents` 三态标签：0=empty、1=inserts_only、2=box_there。
+    page_contents: u8,
     last_is_box: bool,
     insert_heights: Vec<(usize, i64)>,
     insert_skips_seen: Vec<usize>,
@@ -630,7 +631,7 @@ impl TailReads {
             page_stretch,
             page_shrink,
             page_depth,
-            has_box: page.has_box(),
+            page_contents: page.page_contents_tag(),
             last_is_box: page.last_is_box(),
             insert_heights,
             insert_skips_seen,

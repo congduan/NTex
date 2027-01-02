@@ -76,6 +76,13 @@ impl PageSink for NodeBuilder {
         // tex.web @<Perform the default output routine@>：待处理页面不经用户
         // 例程直接 shipout（dead cycles 分支——`\output` 例程从不 ship 时）。
         self.page_state.page.clear_fired_penalties();
+        // 本路径不经过 GroupKind::Output 闭组：fire_up 暂存的 held-over insert
+        // 前缀须在此回投主贡献列表前端（排在 fire_up 余料之前），否则收尾判据
+        // （页空 + 贡献无可冲材料）看不见它，余量静默丢失。
+        let prefix = self.page_state.page.take_new_page_prefix();
+        if !prefix.is_empty() {
+            self.lists[0].splice(0..0, prefix);
+        }
         while let Some(p) = self.page_state.pending_pages.pop_front() {
             self.ship_page(p);
         }

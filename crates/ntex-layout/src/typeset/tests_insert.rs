@@ -214,6 +214,81 @@ use super::*;
         );
     }
 
+    /// held-over insert 余量必须排在输出例程回投材料**之前**（tex.web
+    /// `resume_after_output` L19944-19953 三段序：heldover insertions → 例程
+    /// 回投列表 → 贡献余料）。旧实现把 heldover 直接回投贡献列表，例程闭组
+    /// 时整体 prepend 回投材料，同类新 insert 于是先于旧余量进入 box150。
+    #[test]
+    fn held_over_insert_remainder_precedes_output_returned_material() {
+        let mut ts = Typesetter::with_metrics(metrics).plain_params();
+        let (pages, _) = ts
+            .typeset_dvi(concat!(
+                r"\vsize=30pt \hsize=200pt \count150=1000 \dimen150=200pt \count5=0 ",
+                r"\output={\global\advance\count5 by1 \shipout\box255 ",
+                r"\ifnum\count5=1 \insert150{\hbox{NN}}\fi ",
+                r"\ifnum\count5=2 \showbox150\fi} ",
+                r"\hbox{A}\vskip0pt ",
+                r"\insert150{\hbox{AB}\vskip15pt\hbox{CD}\vskip15pt\hbox{RR}\vskip15pt\hbox{RS}} ",
+                r"\penalty-10000 \vfill \penalty-10000 \end"
+            ))
+            .unwrap();
+        let t = ts.take_transcript();
+        assert!(pages.len() >= 2, "应至少产出两页：{pages:?}\n{t}");
+        let c_pos = t
+            .find("\\ C")
+            .unwrap_or_else(|| panic!("showbox150 应含 held-over 余量字符 C：{t:?}"));
+        let n_pos = t
+            .find("\\ N")
+            .unwrap_or_else(|| panic!("showbox150 应含例程回投 insert 字符 N：{t:?}"));
+        assert!(
+            c_pos < n_pos,
+            "held-over insert 余量应排在例程回投材料之前：{t:?}"
+        );
+    }
+
+    /// 无输出例程（默认直通）路径：`fire_up` 留下的 held-over insert 余量必须
+    /// 立刻回投贡献列表，否则收尾判据（页空 + 贡献无可冲材料）提前结束、余量
+    /// 静默丢失。tex.web `resume_after_output` 只把 heldover 交给新页前端，
+    /// 不存在「等下一次 feed_one」的空窗。旧实现余量留在 `new_page_prefix`
+    /// 直到下一次入口回投；末次出页后无后续追加，收尾即判空返回 → 只剩 1 页。
+    #[test]
+    fn default_pass_through_reinjects_held_over_insert_remainder() {
+        let mut ts = Typesetter::with_metrics(metrics).plain_params();
+        let (pages, _) = ts
+            .typeset_dvi(concat!(
+                r"\vsize=30pt \hsize=200pt \count150=1000 \dimen150=200pt ",
+                r"\hbox{A}\vskip0pt ",
+                r"\insert150{\hbox{AB}\vskip15pt\hbox{CD}\vskip15pt\hbox{RR}\vskip15pt\hbox{RS}} ",
+                r"\penalty-10000 \end"
+            ))
+            .unwrap();
+        assert!(
+            pages.len() >= 2,
+            "held-over insert 余量应回投并继续成页（≥2 页），不得在收尾判空时丢失：{pages:?}"
+        );
+    }
+
+    /// dead-cycle 门限触发的默认输出（tex.web `@<Perform the default output
+    /// routine@>`）同样不经过 `GroupKind::Output` 闭组——`new_page_prefix`
+    /// 若不回投主贡献列表，同样会在收尾判空时丢失 held-over insert 余量。
+    #[test]
+    fn default_output_routine_reinjects_held_over_insert_remainder() {
+        let mut ts = Typesetter::with_metrics(metrics).plain_params();
+        let (pages, _) = ts
+            .typeset_dvi(concat!(
+                r"\vsize=30pt \hsize=200pt \count150=1000 \dimen150=200pt ",
+                r"\maxdeadcycles=0 \output={\relax} ",
+                r"\hbox{A}\vskip0pt ",
+                r"\insert150{\hbox{AB}\vskip15pt\hbox{CD}\vskip15pt\hbox{RR}\vskip15pt\hbox{RS}} ",
+                r"\penalty-10000 \end"
+            ))
+            .unwrap();
+        assert!(
+            pages.len() >= 2,
+            "dead-cycle 默认输出路径也须回投 held-over 余量（≥2 页）：{pages:?}"
+        );
+    }
+
     /// held-over insert 回到既有页断点时，断点节点本身已被消费；它后面的
     /// 段内强制折行 penalty 仍只属于 line_break，不能在重试后升格为
     /// vertical page penalty。

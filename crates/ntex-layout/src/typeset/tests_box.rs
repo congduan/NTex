@@ -297,6 +297,68 @@ use super::*;
     }
 
     #[test]
+    fn unvbox_pauses_page_feed_and_prepends_output_material() {
+        // longtable 续页形态：整表装在一个 vbox 里，一次 \unvbox 逐节点回流，
+        // 输出例程每页返回重复表头材料（`\copy2`）。两处 tex.web 语义：
+        // ①fire_up 后页构建器必须停手等输出例程（build_page 暂停）——旧
+        //   append() 逐节点喂页不查 pending_pages，\unvbox 未结束就把剩余
+        //   行全塞进下一页，例程到原语结束才跑；
+        // ②resume_after_output 把例程回投材料放在页余料**之前**——旧
+        //   GroupKind::Output 用 extend 追加，表头掉到续页数据行之后（页底）。
+        let src = concat!(
+            r"\vsize=100pt\hsize=200pt",
+            r"\setbox2=\hbox{HEAD}\count5=0",
+            r"\setbox1=\vbox{",
+            r"\noindent AAA\par\noindent BBB\par\noindent CCC\par\noindent DDD\par",
+            r"\noindent EEE\par\noindent FFF\par\noindent GGG\par\noindent HHH\par",
+            r"\noindent III\par\noindent JJJ\par\noindent KKK\par\noindent LLL\par}",
+            r"\output={\global\advance\count5 by1 \shipout\box255 \ifnum\count5=1 \copy2 \fi}",
+            r"\unvbox1\end",
+        );
+        let mut ts = Typesetter::with_metrics(metrics)
+            .plain_params()
+            .with_space(|_| Glue::new(1000, 500, 300));
+        let (pages, _) = ts.typeset_dvi(src).unwrap();
+        assert_eq!(pages.len(), 2, "12 行应跨 2 页：{pages:?}");
+        let texts: Vec<String> = pages
+            .iter()
+            .map(|p| {
+                let mut s = String::new();
+                fn walk(nodes: &[Node], out: &mut String) {
+                    for n in nodes {
+                        match n {
+                            Node::Char { charcode, .. } => {
+                                out.push(char::from_u32(*charcode).unwrap_or('?'))
+                            }
+                            Node::Box(b) => walk(&b.children, out),
+                            _ => {}
+                        }
+                    }
+                }
+                walk(&p.children, &mut s);
+                s
+            })
+            .collect();
+        let all: String = texts.concat();
+        for row in [
+            "AAA", "BBB", "CCC", "DDD", "EEE", "FFF", "GGG", "HHH", "III", "JJJ", "KKK", "LLL",
+        ] {
+            assert_eq!(
+                all.matches(row).count(),
+                1,
+                "数据行 {row} 应恰好出现一次：{texts:?}"
+            );
+        }
+        for (i, text) in texts.iter().enumerate().skip(1) {
+            assert!(
+                text.starts_with("HEAD"),
+                "第 {} 页应把例程回投表头排在续页数据行之前：{texts:?}",
+                i + 1
+            );
+        }
+    }
+
+    #[test]
     fn box255_setbox_stores_back_into_page_queue() {
         // P4 对照（latex.ltx L20914 `\setbox\@cclv\vbox{\box\@cclv\vfil}` 同形）：
         // 体内 \box255 弹出原页 → 追加 \vfil → 结果存回 255（write_box 替换队首）

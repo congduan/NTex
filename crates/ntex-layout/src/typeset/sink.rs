@@ -317,12 +317,20 @@ impl CoreSink for NodeBuilder {
             // 经 write_box 路由：寄存器 255 的回滚落在页面队列队首（trip.tex
             // 第二例程 `\setbox255\copy255` ——「at end of group, \box255 reverts
             // to former value」tex.web eq_restore 语义）
+            let restored_page = old.is_some();
             self.write_box(idx, old);
-            if idx == PAGE_BOX {
+            if idx == PAGE_BOX && restored_page {
                 // A local assignment such as TRIP's `\setbox255=\copy255` can be
                 // split or unboxed inside the output group and then restored here.
                 // The net effect is that box255 was not consumed; do not let the
                 // transient `\vsplit255` keep reinjecting the same pending page.
+                //
+                // 只在其**真的把页面写回队列**（旧值非 void）时清消费计数：
+                // 旧值为 void 的恢复只是撤掉组内的局部赋值，页早已被例程合法
+                // 消费（LaTeX `\@doclearpage` else 支：`\setbox\@cclv\vbox{\box
+                // \@cclv\vfil}` 的 `\box\@cclv` 先取走页 → old=None；组尾恢复
+                // 清计数会把真消费抹掉，后续 `\clearpage` 递归新页被误判成
+                // 「Output routine didn't use all of \box255」并丢弃）。
                 self.page_state.output_consumed_count = 0;
             }
         }
@@ -605,11 +613,27 @@ impl CoreSink for NodeBuilder {
                 }
             }
             GroupKind::Output => {
-                let nodes = self.lists.pop().unwrap_or_default();
+                let mut nodes = self.lists.pop().unwrap_or_default();
                 self.list_modes.pop();
                 let returned = !nodes.is_empty();
                 self.note_insert_classes(&nodes);
-                self.lists[0].extend(nodes);
+                // tex.web `resume_after_output`（L19937-19953）：
+                // ① fire_up 留下的 held-over insertions 在新页前端（这里由
+                //    [`PageBuilder::take_new_page_prefix`] 持有）；
+                // ② 输出例程构建的内部竖表接在 heldover **之后**
+                //    （`if tail<>head then link(page_tail):=link(head)`）；
+                // ③ 整体再置于贡献列表余料之前
+                //    （`link(page_tail):=link(contrib_head); link(contrib_head):=link(page_head)`）。
+                // 旧实现 `extend` 追加会让 `\copy\LT@head\nobreak` 续页表头
+                // 掉到数据行之后，且回投材料越过 heldover 插入余量。
+                let mut rest = std::mem::take(&mut self.lists[0]);
+                let mut prefix = self.page_state.page.take_new_page_prefix();
+                if !prefix.is_empty() {
+                    prefix.append(&mut nodes);
+                    nodes = prefix;
+                }
+                nodes.append(&mut rest);
+                self.lists[0] = nodes;
                 self.page_state.in_output_group = false;
                 if returned {
                     self.resume_after_output_routine();

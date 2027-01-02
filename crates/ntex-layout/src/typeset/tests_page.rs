@@ -256,6 +256,33 @@ fn tracingoutput_shipout_embeds_label_in_title_without_duplicate_line() {
         assert_eq!(page_height("0pt") - page_height("10pt"), 10 * 65_536);
     }
 
+    /// tex.web `page_contents` 三态（L19144-19196）：页以 insert 开场冻到
+    /// `inserts_only`（目标已扣掉修正胶水/insert 高度），随后首个盒只置
+    /// `box_there`、**不得重冻页目标**——否则 insert 已扣减的页目标被 \vsize
+    /// 清零，页首盒的断点/打包高度全部偏大。对照：盒先行的页目标应与
+    /// insert 先行逐步一致（同页同材料）。
+    #[test]
+    fn inserts_only_page_keeps_reduced_pagegoal_for_first_box() {
+        fn goals(body: &str) -> Vec<String> {
+            let mut ts = Typesetter::with_metrics(metrics).plain_params();
+            ts.typeset_dvi(&format!(
+                r"\vsize=100pt \skip200=10pt \count200=1000 \dimen200=1000pt
+                   \output={{\showthe\pagegoal\shipout\box255}} {body} \vfil\penalty-10000\end"
+            ))
+            .unwrap();
+            showthe_values(&ts.take_transcript(), "pagegoal")
+        }
+        let box_first = goals(r"\hbox{x}\insert200{\hbox{y}}");
+        let insert_first = goals(r"\insert200{\hbox{y}}\hbox{x}");
+        assert_eq!(insert_first.len(), 1, "应产出 1 页：{insert_first:?}");
+        assert_eq!(
+            insert_first[0], "89.88556pt",
+            "inserts_only 页首个盒不得重冻页目标（应为 100pt−10pt 修正胶水−insert 高）：{insert_first:?}"
+        );
+        // 同页同材料两种到达顺序的页目标应一致（insert 先到不重冻、后到照常扣减）。
+        assert_eq!(box_first, insert_first, "{box_first:?}");
+    }
+
     #[test]
     fn holdinginserts_keeps_insert_out_of_box_register() {
         let mut ts = Typesetter::with_metrics(metrics).plain_params();

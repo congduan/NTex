@@ -34,7 +34,23 @@ enum LastContribution {
     Penalty(i64),
 }
 
-/// 无穷惩罚 / badness 常量（tex.web §3258、§18983）。
+/// tex.web `page_contents` 三态（L19144-19146）。
+///
+/// 顺序敏感：tex.web 用 `page_contents<box_there` 比较判定「空页/仅 insert」，
+/// 两个区间语义不同——empty 上首盒走 `freeze_page_specs(box_there)`；inserts_only
+/// 上首盒**只置 box_there 不重冻页**（页目标已被 insert 扣减、拉伸/收缩账已记），
+/// 但仍照常插入 `\topskip` 胶水（tex.web L19509-19516）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PageContents {
+    /// 空页：尚无贡献冻定页规格。
+    Empty = 0,
+    /// 只有 insert/free 贡献（`freeze_page_specs(inserts_only)`）。
+    InsertsOnly = 1,
+    /// 页上已有盒或规则（`freeze_page_specs(box_there)`）。
+    BoxThere = 2,
+}
+
+/// 无穷惩罚 / badness 常量（tex.web §3258、§18903）。
 const INF_PENALTY: i64 = 10_000;
 const EJECT_PENALTY: i64 = -INF_PENALTY;
 const INF_BAD: i64 = 10_000;
@@ -186,8 +202,8 @@ pub struct PageBuilder {
     goal: i64,
     /// 页最大深度（freeze 时 `\maxdepth`）。
     max_depth: i64,
-    /// 是否已有盒子（`freeze_page_specs(box_there)` 已执行）。
-    has_box: bool,
+    /// tex.web `page_contents`（empty / inserts_only / box_there）。
+    contents: PageContents,
     /// 最佳断点（`page` 下标；= page.len() 表示"触发节点处"即页末端）。
     best: Option<usize>,
     /// 最佳断点是否惩罚节点及其惩罚值（tex.web `fire_up` 的
@@ -264,6 +280,14 @@ pub struct PageBuilder {
     /// 仅在当前页打包以后才成为新页材料；若立刻塞回 contribution，同一类的
     /// `split_up` 快路径会把 remainder 又吸回当前页。
     held_over_inserts: Vec<Node>,
+    /// `fire_up` 后、新页尚未开始消费前的前缀材料（tex.web：fire_up 把
+    /// hold_head 上的 held-over insertions 接到新一轮 `page_head` 前端）。
+    /// 输出例程闭组时由 sink 取走排到例程回投材料**之前**（tex.web
+    /// `resume_after_output` L19944-19953：heldover → 例程列表 → 贡献余料）；
+    /// 无输出例程（默认直通）时由 `feed_one` FireUp 分支立即回投贡献列表
+    /// 前端；dead-cycle 门限触发的默认输出（`default_output_routine`）同样
+    /// 取走回投（两条不经 Output 闭组的路径都不得把前缀留到收尾）。
+    new_page_prefix: Vec<Node>,
     insert_seen: bool,
     /// 累计页重置次数（`start_new_page` 不清零）。
     ///
@@ -304,7 +328,7 @@ impl PageBuilder {
             depth: 0,
             goal: 0,
             max_depth: 0,
-            has_box: false,
+            contents: PageContents::Empty,
             best: None,
             best_penalty: None,
             best_non_eject: None,
@@ -330,6 +354,7 @@ impl PageBuilder {
             insert_penalties: 0,
             split_up_classes: HashSet::new(),
             held_over_inserts: Vec::new(),
+            new_page_prefix: Vec::new(),
             insert_seen: false,
             page_resets: 0,
         }
@@ -373,14 +398,16 @@ impl PageBuilder {
         self.vsize_live.unwrap_or(params.vsize)
     }
 
-    /// 当前页是否为空（供收尾 eject 判断）。
+    /// 当前页是否为空（tex.web `page_contents=empty`；供收尾 eject 判断与
+    /// `\pagegoal` 等内部量的读回口径）。
     pub fn is_empty(&self) -> bool {
-        !self.has_box
+        self.contents == PageContents::Empty
     }
 
-    /// 页装配状态（段入口尾部读取指纹用）。
-    pub fn has_box(&self) -> bool {
-        self.has_box
+    /// tex.web `page_contents` 三态标签（段入口尾部读取指纹用）：0=empty、
+    /// 1=inserts_only、2=box_there。
+    pub fn page_contents_tag(&self) -> u8 {
+        self.contents as u8
     }
 
     pub fn insert_fingerprint(&self) -> (Vec<(usize, i64)>, Vec<usize>, Vec<usize>) {
@@ -454,7 +481,7 @@ impl PageBuilder {
         self.page
             .iter()
             .any(|n| matches!(n, Node::Box(_) | Node::Rule { .. }))
-            || self.has_box
+            || self.contents != PageContents::Empty
     }
 
     /// 页面最后盒子的深度（push_box 的 interline glue 用；tex.web `prev_depth`）。
@@ -484,6 +511,11 @@ impl PageBuilder {
         if self.tracing && std::env::var("NTEX_DEBUG_TRACINGPAGES").is_ok() {
             eprintln!("[tracingpages] feed_one: tracing={}", self.tracing);
         }
+        // 没有输出例程消费时（默认直通路径 / 例程未点火边界），held-over
+        // 前缀材料在此回投贡献列表前端，等价于旧实现 fire_up 末尾的 splice。
+        if !self.new_page_prefix.is_empty() {
+            contrib.splice(0..0, std::mem::take(&mut self.new_page_prefix));
+        }
         loop {
             // LaTeX 浮体契约的页构建器侧落点：`\@addtocurcol` 把浮体放上**当前**
             // 页时经 `\@flupdates` 缩小 `\@colroom`，输出例程尾的 `\global\vsize
@@ -493,10 +525,10 @@ impl PageBuilder {
             // 成形再退回会在例程里丢材料），故这里在页构建器入口补同一效果：
             // **目标在页中途被收紧 → 半成品页整表退回贡献、按新目标重冻**。
             // 只认收紧（`\vsize\maxdimen` 的「本页不再断」臂与 `\enlargethispage`
-            // 的放宽不触发），且只认已冻页（has_box）——页空时下一次 freeze 自然
-            // 取到新值。每轮收紧至多触发一次（退回后 has_box=false）。
+            // 的放宽不触发），且只认已冻页（page_contents != empty）——页空时下一次 freeze 自然
+            // 取到新值。每轮收紧至多触发一次（退回后 page_contents 回 empty）。
             let vsize = self.live_vsize(params);
-            if self.has_box && self.goal > vsize {
+            if self.contents != PageContents::Empty && self.goal > vsize {
                 contrib.splice(0..0, self.page.drain(..));
                 self.start_new_page();
             }
@@ -545,10 +577,71 @@ impl PageBuilder {
                 Outcome::Continue => {}
                 Outcome::FireUp => {
                     // fire_up 已把页内剩余节点拼回贡献前端，由调用方继续处理
-                    return Some(self.fire_up(contrib));
+                    let page = self.fire_up(contrib);
+                    if !output_defined && !self.new_page_prefix.is_empty() {
+                        // 默认直通路径（无输出例程消费）：held-over insert 前缀
+                        // 立即回投贡献前端（排在 fire_up 余料之前，即 tex.web
+                        // resume_after_output 的 heldover 先于贡献余料）。否则
+                        // 收尾判据（页空 + 贡献无可冲材料）看不见它，末次出页
+                        // 后的余量会随提前结束静默丢失。
+                        contrib.splice(0..0, std::mem::take(&mut self.new_page_prefix));
+                    }
+                    return Some(page);
                 }
             }
         }
+    }
+
+    /// tex.web `@<Initialize the current page, insert the \topskip glue ahead
+    /// of p, and goto continue@>`（L19509-19516）：页以 empty/inserts_only 接收
+    /// 首个盒或规则时调用。
+    ///
+    /// - empty → `freeze_page_specs(box_there)`；
+    /// - inserts_only → **只置 box_there，不重冻页**（页目标已被 insert 扣减、
+    ///   修正胶水的拉伸/收缩账已记）。旧实现把两者都当空页 freeze，insert 页上
+    ///   的目标/账目因此被清零、首个盒跳过 topskip 与断点尝试。
+    ///
+    /// 随后 \topskip 胶水插在盒前，走普通 glue 节点通路：页尾可断
+    /// （`precedes_break`，如仅 insert 页尾的 ins 节点）时以**加 topskip 前**
+    /// 的页高做一次 pi=0 的断点尝试，再 update_heights 记入胶水。
+    ///
+    /// 返回 `true` 表示该断点触发 fire_up（触发节点是尚未入页的胶水，调用方
+    /// 须让当前盒/规则留在贡献列表前端）。
+    fn initialize_page_with_topskip(
+        &mut self,
+        params: &Params,
+        height: i64,
+        suppress_topskip: bool,
+    ) -> bool {
+        if self.contents == PageContents::Empty {
+            self.freeze(params, PageContents::BoxThere);
+        } else {
+            self.contents = PageContents::BoxThere;
+        }
+        if suppress_topskip {
+            return false;
+        }
+        if self.precedes_break() && self.try_break(0, false) == Some(Outcome::FireUp) {
+            return true;
+        }
+        let w = (params.topskip.width - height).max(0);
+        if w > 0 {
+            // update_heights（tex.web L19531-19550）+ contribute
+            self.total += self.depth + w;
+            self.depth = 0;
+            self.stretch[params.topskip.stretch_order as usize] += params.topskip.stretch;
+            self.shrink += params.topskip.shrink;
+            self.page.push(Node::Glue {
+                name: None,
+                width: w,
+                stretch: params.topskip.stretch,
+                shrink: params.topskip.shrink,
+                stretch_order: params.topskip.stretch_order,
+                shrink_order: params.topskip.shrink_order,
+            });
+            self.last_is_box = false;
+        }
+        false
     }
 
     /// 处理贡献列表头节点（tex.web "Move node p to the current page"）。
@@ -560,8 +653,9 @@ impl PageBuilder {
         params: &Params,
         inserts: &InsertRegs,
     ) -> Outcome {
-        // 头节点所有权：**盒子走摘出、不走克隆**。盒臂必定摘头（入页 / 持有后
-        // 丢弃），不存在 fire_up 保头分支，故可先 `remove(0)` 再按值用；`BoxNode`
+        // 头节点所有权：**盒子走摘出、不走克隆**。盒臂总是先摘头（入页 / 持有后
+        // 丢弃），需要 fire_up 时（`\topskip` 处 p=0 断点触发）再把盒按值放回
+        // 贡献前端（tex.web 此时触发节点仍在贡献列表），因此无需克隆；`BoxNode`
         // 的 `children` 是整棵行盒子树，深拷贝是页面装配的热点（段节点流重注入
         // 时每行盒必付一次，M5 阶段六第三刀）。其余节点保留 clone：insert/glue
         // 等臂在 fire_up 时需要头节点仍在贡献列表前端（`try_break` 失败即返回），
@@ -610,50 +704,23 @@ impl PageBuilder {
                 // -10002/-10003 → 放行入页（二击成立）；其余 → 丢弃（原语义）。
                 // `eject_one_page` 自造的 `\hbox to \hsize{}` 有宽度，不走此臂，
                 // M5 防空页死循环不变量不变。
-                if !self.has_box && b.is_zero_empty() && !std::mem::take(&mut self.keep_zero_empty)
+                if self.contents == PageContents::Empty
+                    && b.is_zero_empty()
+                    && !std::mem::take(&mut self.keep_zero_empty)
                 {
                     self.held_zero_empty = Some(Node::Box(b));
                     return Outcome::Continue;
                 }
                 let suppress_topskip =
                     b.is_zero_empty() && std::mem::take(&mut self.release_zero_without_topskip);
-                if !self.has_box && !suppress_topskip {
-                    // 页面初始化 + 首盒前插入 \topskip 胶水（tex.web §509）。
-                    // topskip 的断点尝试（p=0，t=0）只输出追踪行，不作为断点候选
-                    // （避免 \vsize 极小 + topskip 超页时空页 fire_up 死循环）。
-                    self.freeze(params);
-                    let w = (params.topskip.width - b.height).max(0);
-                    if w > 0 {
-                        if self.tracing {
-                            let b_now = self.badness_now();
-                            let c = if b_now < AWFUL_BAD {
-                                if b_now < INF_BAD {
-                                    b_now
-                                } else {
-                                    DEPLORABLE
-                                }
-                            } else {
-                                b_now
-                            };
-                            self.trace_buf.push_str(&self.trace_break_line(0, b_now, c));
-                        }
-                        self.page.push(Node::Glue {
-                            name: None,
-                            width: w,
-                            stretch: params.topskip.stretch,
-                            shrink: params.topskip.shrink,
-                            stretch_order: params.topskip.stretch_order,
-                            shrink_order: params.topskip.shrink_order,
-                        });
-                        // topskip 胶水 update_heights（前驱为 glue 非断点）
-                        self.total += w;
-                        self.stretch[params.topskip.stretch_order as usize] +=
-                            params.topskip.stretch;
-                        self.shrink += params.topskip.shrink;
-                        self.last_is_box = false;
-                    }
-                } else if !self.has_box {
-                    self.freeze(params);
+                if self.contents < PageContents::BoxThere
+                    && self.initialize_page_with_topskip(params, b.height, suppress_topskip)
+                {
+                    // topskip 胶水处的 p=0 断点触发 fire_up：盒尚未入页，放回
+                    // 贡献前端由 fire_up 切分（tex.web 此时胶水亦留在贡献列表
+                    // 前端，新页上是空页→被回收，故不回投胶水）。
+                    contrib.insert(0, Node::Box(b));
+                    return Outcome::FireUp;
                 }
                 self.page.push(Node::Box(b));
                 self.add_box_dims();
@@ -666,24 +733,10 @@ impl PageBuilder {
                 depth,
             } => {
                 self.insert_seen = true;
-                if !self.has_box {
-                    self.freeze(params);
-                    let w = (params.topskip.width - height).max(0);
-                    if w > 0 {
-                        self.page.push(Node::Glue {
-                            name: None,
-                            width: w,
-                            stretch: params.topskip.stretch,
-                            shrink: params.topskip.shrink,
-                            stretch_order: params.topskip.stretch_order,
-                            shrink_order: params.topskip.shrink_order,
-                        });
-                        self.total += w;
-                        self.stretch[params.topskip.stretch_order as usize] +=
-                            params.topskip.stretch;
-                        self.shrink += params.topskip.shrink;
-                        self.last_is_box = false;
-                    }
+                if self.contents < PageContents::BoxThere
+                    && self.initialize_page_with_topskip(params, height, false)
+                {
+                    return Outcome::FireUp;
                 }
                 contrib.remove(0);
                 self.page.push(Node::Rule {
@@ -703,8 +756,8 @@ impl PageBuilder {
                 stretch_order,
                 shrink_order,
             } => {
-                // 空页上的胶水直接丢弃（tex.web §495）
-                if !self.has_box {
+                // 空页/仅 insert 页上的胶水直接丢弃（tex.web L19495 `page_contents<box_there`）
+                if self.contents < PageContents::BoxThere {
                     contrib.remove(0);
                     return Outcome::Continue;
                 }
@@ -737,7 +790,7 @@ impl PageBuilder {
                 Outcome::Continue
             }
             Node::Kern { width } => {
-                if !self.has_box {
+                if self.contents < PageContents::BoxThere {
                     contrib.remove(0);
                     return Outcome::Continue;
                 }
@@ -754,7 +807,7 @@ impl PageBuilder {
                 Outcome::Continue
             }
             Node::Penalty { penalty } => {
-                if !self.has_box {
+                if self.contents < PageContents::BoxThere {
                     contrib.remove(0);
                     return Outcome::Continue;
                 }
@@ -784,8 +837,8 @@ impl PageBuilder {
                 split_max_depth,
                 ..
             } => {
-                if !self.has_box {
-                    self.freeze(params);
+                if self.contents == PageContents::Empty {
+                    self.freeze(params, PageContents::InsertsOnly);
                 }
                 // tex.web: the first insertion of each class contributes its
                 // correction glue before the fit/split decision, including
@@ -983,8 +1036,10 @@ impl PageBuilder {
     /// tex.web `precedes_break`（L3109）：`type(#)<math_node` —— 盒/规则/ins/
     /// mark/adjust/disc/whatsit（type 0-8）后可断；glue(10)/kern(11)/math(9)/
     /// penalty(12) 后不可断（连续 glue 只有贴着盒/ins 等的第一个是断点）。
-    /// 注意：topskip 不参与（它直接入页，仅手动输出追踪行），避免 \vsize 极小
-    /// 时 topskip 成为空页断点候选 → fire_up 空页死循环。
+    /// 注意：`\topskip` 胶水是唯一例外——页首盒/规则入页时由
+    /// [`Self::initialize_page_with_topskip`] 以**加 topskip 前**的页高显式做
+    /// 一次 pi=0 断点尝试（tex.web L19512-19516），其余 topskip 节点本身不参与
+    /// `precedes_break`。
     fn precedes_break(&self) -> bool {
         matches!(
             self.page.last(),
@@ -1174,7 +1229,16 @@ impl PageBuilder {
     /// insert 处理状态指纹（复用闸用，只读）：`(insert_seen, hold-over 数)`。
     /// hold-over 的 insert 会在后续贡献到达时重试拆分，影响页断点落位。
     pub fn insert_state(&self) -> (bool, usize) {
-        (self.insert_seen, self.held_over_inserts.len())
+        (
+            self.insert_seen,
+            self.held_over_inserts.len() + self.new_page_prefix.len(),
+        )
+    }
+
+    /// 取走 fire_up 留给新页的 held-over 前缀材料（tex.web resume_after_output
+    /// 把 heldover insertions 置于例程回投列表之前）。输出例程闭组时调用。
+    pub fn take_new_page_prefix(&mut self) -> Vec<Node> {
+        std::mem::take(&mut self.new_page_prefix)
     }
 
     /// 累计页重置次数（复用闸用，只读）。
@@ -1201,6 +1265,23 @@ impl PageBuilder {
         self.fired_insert_penalties.push_back(0);
         self.insert_penalties = 0;
         let cut = self.best.unwrap_or(self.page.len());
+        // tex.web L19737-19741（`@<Set the value of |output_penalty|@>`，在打包
+        // 页面之前执行）：若最佳断点 `best_page_break` 是惩罚节点，则
+        // `\outputpenalty` 记其原值，同时把**该节点自身**的 penalty 改为
+        // `inf_penalty`（`penalty(best_page_break):=inf_penalty`）。
+        // NTex 的 try_break 在当前触发节点入页之前执行，因此断点分两种形态：
+        // ①此前已入页的节点（best 下标 < page.len()）——由下方 drain 从余量
+        //   中剥离，不会回到贡献列表；
+        // ②就是本次触发节点（尚未入页，best == page.len()）——仍停在
+        //   `contrib[0]`，必须就地改写，否则原值（如强制断页的 -30000）会在
+        //   新页上再次点火，输出例程反复输出同一页 →
+        //   `Output loop---100 consecutive dead cycles`。
+        // 归属判据必须是**下标恒等**（best == page.len()），不能按 penalty
+        // 值匹配：值匹配会在「断点是页内最后一节点（余料为空）」时误改紧随
+        // 其后的强制惩罚（footnote-multipage 回归实锤：-10001 被改成 10000
+        // → `Output routine didn't use all of \box255`）。
+        let pending_penalty_break =
+            self.best_penalty.is_some() && self.best == Some(self.page.len());
         let resume = self.resume_after_break(cut);
         let page = self.package(cut);
         // 余下节点拼回贡献列表前端（触发节点之前）。若最佳断点来自此前
@@ -1208,12 +1289,21 @@ impl PageBuilder {
         // page builder 消费，不能在 insert 重试时再次作为下一页贡献处理。
         // `package` 已把 `page[0..cut]` 的所有权搬进 box255（无深拷贝），故
         // 此处页内下标整体左移 `cut`：`resume - cut` ∈ {0,1}。
-        contrib.splice(0..0, self.page.drain((resume - cut)..));
+        let remainder: Vec<Node> = self.page.drain((resume - cut)..).collect();
+        if pending_penalty_break {
+            if let Some(Node::Penalty { penalty }) = contrib.first_mut() {
+                *penalty = INF_PENALTY;
+            }
+        }
+        contrib.splice(0..0, remainder);
         self.start_new_page();
         // tex.web 在 start_new_page 后把 hold_head 接回 page_head；这里等价为
-        // 新页贡献的前缀，顺序在触发断点及原有剩余材料之前。
+        // 新页的前缀材料（[`Self::new_page_prefix`]），顺序在触发断点及原有
+        // 剩余材料之前。不直接回投贡献列表：输出例程闭组时要把它排在例程
+        // 回投材料之前（tex.web resume_after_output 的三段序）。
         if !self.held_over_inserts.is_empty() {
-            contrib.splice(0..0, std::mem::take(&mut self.held_over_inserts));
+            self.new_page_prefix
+                .splice(0..0, std::mem::take(&mut self.held_over_inserts));
         }
         page
     }
@@ -1289,9 +1379,10 @@ impl PageBuilder {
         }
     }
 
-    /// `freeze_page_specs(box_there)`（tex.web §519）：首盒到达时定格页规格。
-    fn freeze(&mut self, params: &Params) {
-        self.has_box = true;
+    /// `freeze_page_specs(s)`（tex.web §519）：从 empty 冻结页规格。
+    /// `contents` 写明冻结到哪个状态（`box_there` 或 `inserts_only`）。
+    fn freeze(&mut self, params: &Params, contents: PageContents) {
+        self.contents = contents;
         self.goal = self.live_vsize(params);
         self.max_depth = params.maxdepth;
         self.depth = 0;
@@ -1327,7 +1418,7 @@ impl PageBuilder {
         self.page_resets = self.page_resets.saturating_add(1);
         self.page.clear();
         self.last_contribution = None;
-        self.has_box = false;
+        self.contents = PageContents::Empty;
         self.depth = 0;
         self.max_depth = 0;
         self.total = 0;
